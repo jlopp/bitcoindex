@@ -6,6 +6,9 @@ target-dir = "target"
 rustflags = ["-C", "target-cpu=native"]
 
 [env]
+# GCC 13+ no longer transitively includes `<cstdint>` in standard headers;
+# older RocksDB C++ files (`blob_file_meta.h`, `trace_record.h`, etc.) need it.
+CXXFLAGS = "-include cstdint"
 # Force temporary files (rustc, linkers, build scripts, and std::env::temp_dir()
 # in tests) into the repository instead of /tmp (which is often a small tmpfs
 # and is write-disabled by .cursor/sandbox.json).

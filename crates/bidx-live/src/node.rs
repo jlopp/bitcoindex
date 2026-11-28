@@ -57,6 +57,31 @@ pub struct ChainTip {
     pub status: String,
 }
 
+/// Subset of `getblockchaininfo` consulted by startup pre-flight checks.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct BlockchainInfo {
+    /// Chain identifier: `"main"`, `"test"`, `"testnet4"`, `"signet"`, `"regtest"`.
+    pub chain: String,
+    pub blocks: u32,
+    pub headers: u32,
+    #[serde(default)]
+    pub pruned: bool,
+    #[serde(rename = "pruneheight", default)]
+    pub prune_height: Option<u32>,
+    #[serde(rename = "initialblockdownload", default)]
+    pub initial_block_download: bool,
+}
+
+/// Entry in Bitcoin Core's `getzmqnotifications` response.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ZmqNotification {
+    #[serde(rename = "type")]
+    pub notification_type: String,
+    pub address: String,
+    #[serde(default)]
+    pub hwm: Option<u64>,
+}
+
 #[derive(Deserialize)]
 struct RpcResp<T> {
     result: Option<T>,
@@ -180,6 +205,18 @@ impl NodeClient {
     /// back `branch_len` hashes per stale branch to compute the orphan set.
     pub fn chain_tips(&self) -> Result<Vec<ChainTip>, RpcError> {
         self.call("getchaintips", serde_json::json!([]))
+    }
+
+    /// `getblockchaininfo` — chain network, block/header heights, IBD, and
+    /// pruning status.
+    pub fn get_blockchain_info(&self) -> Result<BlockchainInfo, RpcError> {
+        self.call("getblockchaininfo", serde_json::json!([]))
+    }
+
+    /// `getzmqnotifications` — active ZMQ publisher topics and bind addresses
+    /// configured on Bitcoin Core (`pubhashblock`, `pubrawblock`, etc.).
+    pub fn get_zmq_notifications(&self) -> Result<Vec<ZmqNotification>, RpcError> {
+        self.call("getzmqnotifications", serde_json::json!([]))
     }
 
     /// Return the set of block hashes that are NOT on the active chain and
@@ -584,5 +621,54 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(c.get_block_count(), Err(RpcError::Http(_))));
+    }
+
+    #[test]
+    fn get_blockchain_info_and_zmq_notifications_roundtrip_and_surface_rpc_errors() {
+        let c = client_with(vec![
+            serde_json::json!({
+                "result": {
+                    "chain": "main",
+                    "blocks": 840_000u32,
+                    "headers": 840_000u32,
+                    "pruned": true,
+                    "pruneheight": 800_000u32,
+                    "initialblockdownload": false
+                },
+                "error": null
+            }),
+            serde_json::json!({
+                "result": [{
+                    "type": "pubhashblock",
+                    "address": "tcp://127.0.0.1:28332",
+                    "hwm": 1000u64
+                }],
+                "error": null
+            }),
+            serde_json::json!({
+                "result": null,
+                "error": { "code": -32601, "message": "Method not found" }
+            }),
+        ]);
+        let info = c.get_blockchain_info().unwrap();
+        assert_eq!(info.chain, "main");
+        assert_eq!(info.blocks, 840_000);
+        assert_eq!(info.headers, 840_000);
+        assert!(info.pruned);
+        assert_eq!(info.prune_height, Some(800_000));
+        assert!(!info.initial_block_download);
+
+        let zmq = c.get_zmq_notifications().unwrap();
+        assert_eq!(
+            zmq,
+            vec![ZmqNotification {
+                notification_type: "pubhashblock".into(),
+                address: "tcp://127.0.0.1:28332".into(),
+                hwm: Some(1000),
+            }]
+        );
+
+        let err = c.get_zmq_notifications().unwrap_err();
+        assert!(matches!(err, RpcError::Rpc { code: -32601, .. }));
     }
 }

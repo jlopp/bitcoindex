@@ -314,6 +314,7 @@ fn write_report(path: &Path, trials: &[TrialReport]) -> Result<()> {
 }
 
 pub fn run_bench(cfg: BenchConfig) -> Result<()> {
+    crate::preflight::check_and_raise_nofile()?;
     if cfg.blocks_dir.read_dir()?.next().is_none() {
         anyhow::bail!("{} has no block files", cfg.blocks_dir.display());
     }

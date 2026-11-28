@@ -32,6 +32,8 @@ pub struct LiveConfig {
     pub network: Option<bidx_core::Network>,
     /// Skip the disk-space startup check entirely.
     pub skip_disk_check: bool,
+    /// Skip Bitcoin Core local process & ZMQ `getzmqnotifications` startup checks.
+    pub skip_preflight: bool,
     /// Override disk-check checkpoint file. Default:
     /// `<parent-of-utxo>/bidx-disk-checkpoints.txt`.
     pub checkpoint_file: Option<PathBuf>,
@@ -648,6 +650,10 @@ mod tests {
 // disk pre-flight, output construction, and event handling below need a real
 // node and so are not reachable in a unit fixture.
 pub fn run_live(cfg: LiveConfig) -> Result<()> {
+    if cfg.ch_live && cfg.out.is_some() {
+        anyhow::bail!("--ch-live and --out are mutually exclusive");
+    }
+
     let node = NodeClient::new(RpcConfig {
         url: cfg.rpc_url.clone(),
         cookie_path: cfg.cookie.clone(),
@@ -656,7 +662,39 @@ pub fn run_live(cfg: LiveConfig) -> Result<()> {
     })
     .context("failed to init RPC client")?;
 
-    let zmq = match &cfg.zmq {
+    let preflight_ch_loader = if cfg.ch_live {
+        Some(ChLoader::new(cfg.ch.clone()).context("init ClickHouse client for live inserts")?)
+    } else {
+        None
+    };
+
+    let (network, resolved_zmq) = if !cfg.skip_preflight {
+        let (net, ep) = crate::preflight::run_live_preflight(
+            Path::new("/proc"),
+            &cfg.rpc_url,
+            &node,
+            cfg.zmq.as_deref(),
+            &cfg.utxo,
+            cfg.out.as_deref(),
+            cfg.blocks_dir.as_deref(),
+            cfg.network,
+            cfg.skip_disk_check,
+            preflight_ch_loader.as_ref(),
+        )?;
+        (net, Some(ep))
+    } else {
+        let net = cfg
+            .network
+            .or_else(|| {
+                cfg.blocks_dir
+                    .as_deref()
+                    .and_then(bidx_core::Network::detect_from_blocks_dir)
+            })
+            .unwrap_or(bidx_core::Network::Mainnet);
+        (net, cfg.zmq.clone())
+    };
+
+    let zmq = match &resolved_zmq {
         Some(ep) => {
             info!(endpoint = %ep, "connecting ZMQ hashblock subscriber");
             Some(ZmqSubscriber::connect(&ZmqConfig {
@@ -664,7 +702,7 @@ pub fn run_live(cfg: LiveConfig) -> Result<()> {
             })?)
         }
         None => {
-            warn!("no --zmq endpoint given; using RPC poll fallback");
+            warn!("no --zmq endpoint given and pre-flight skipped; using RPC poll fallback");
             None
         }
     };
@@ -673,14 +711,6 @@ pub fn run_live(cfg: LiveConfig) -> Result<()> {
     let utxo = Arc::new(UtxoStore::open_live(&cfg.utxo)?);
 
     // ---- disk-space startup check (always possible: we have RPC) ----
-    let network = cfg
-        .network
-        .or_else(|| {
-            cfg.blocks_dir
-                .as_deref()
-                .and_then(bidx_core::Network::detect_from_blocks_dir)
-        })
-        .unwrap_or(bidx_core::Network::Mainnet);
     let parent_of_utxo = cfg
         .utxo
         .parent()
@@ -738,9 +768,7 @@ pub fn run_live(cfg: LiveConfig) -> Result<()> {
     );
 
     // Optional output: rolling Parquet parts and/or direct ClickHouse inserts.
-    let mut output: Option<LiveOutput> = if cfg.ch_live {
-        let loader =
-            ChLoader::new(cfg.ch.clone()).context("init ClickHouse client for live inserts")?;
+    let mut output: Option<LiveOutput> = if let Some(loader) = preflight_ch_loader {
         let writer = LiveChWriter::open(&cfg.ch, loader.client_path(), cfg.capture_witness)
             .context("open ClickHouse live insert pipes")?;
         Some(LiveOutput::ClickHouse { writer, loader })

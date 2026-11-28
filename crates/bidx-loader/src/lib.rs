@@ -241,6 +241,21 @@ impl ChLoader {
         Ok(out.trim().parse().unwrap_or(0))
     }
 
+    /// Startup health check: verify ClickHouse is reachable (`SELECT 1`) and
+    /// that the target database schema has been initialized (`blocks` base
+    /// table exists).
+    pub fn preflight_check(&self) -> Result<(), LoadError> {
+        self.run_query("SELECT 1")?;
+        let exists = self.query_scalar(&schema::table_exists(&self.cfg.database, "blocks"))?;
+        if exists.trim() == "0" {
+            return Err(LoadError::Client(format!(
+                "ClickHouse database '{}' is missing base table 'blocks' — run `bidx init-db` first",
+                self.cfg.database
+            )));
+        }
+        Ok(())
+    }
+
     /// Apply any migrations newer than the recorded schema version, in order,
     /// then record the new version. Idempotent: re-running with the version
     /// already current applies nothing.
@@ -2558,5 +2573,51 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}.bin", pf.display()));
             let _ = std::fs::remove_file(&pf);
         }
+    }
+
+    #[test]
+    fn preflight_check_verifies_connectivity_and_schema_presence() {
+        let _g = fork_guard();
+        fn write_script(tag: &str, body: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path =
+                std::env::temp_dir().join(format!("bidx-ch-pf-{tag}-{}", std::process::id()));
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, body).unwrap();
+            let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tmp, perms).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+            path
+        }
+        // 1) Reachable + schema initialized ("1").
+        let ok_script = write_script(
+            "preflight-ok",
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *system.tables*) echo 1; exit 0;; esac; done\nexit 0\n",
+        );
+        assert!(loader_with(ok_script.clone()).preflight_check().is_ok());
+        let _ = std::fs::remove_file(&ok_script);
+
+        // 2) Reachable, but `blocks` table missing ("0") -> actionable init-db error.
+        let missing_tbl = write_script(
+            "preflight-notbl",
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *system.tables*) echo 0; exit 0;; esac; done\nexit 0\n",
+        );
+        let err = loader_with(missing_tbl.clone())
+            .preflight_check()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("bidx init-db"),
+            "expected init-db hint, got: {err}"
+        );
+        let _ = std::fs::remove_file(&missing_tbl);
+
+        // 3) Unreachable (`SELECT 1` fails).
+        let down = write_script(
+            "preflight-down",
+            "#!/bin/sh\necho 'conn refused' >&2\nexit 1\n",
+        );
+        assert!(loader_with(down.clone()).preflight_check().is_err());
+        let _ = std::fs::remove_file(&down);
     }
 }

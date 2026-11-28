@@ -26,7 +26,7 @@ pub struct ServeArgs {
 pub fn build_service(cfg: Config) -> Result<Arc<Service>> {
     cfg.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
     let ch = &cfg.clickhouse;
-    let transport = ChHttpTransport::with_endpoints(
+    let Ok(transport) = ChHttpTransport::with_endpoints(
         &ch.scheme,
         &ch.hosts(),
         ch.http_port,
@@ -34,8 +34,10 @@ pub fn build_service(cfg: Config) -> Result<Arc<Service>> {
         ch.password.clone(),
         &ch.database,
         ch.timeout_secs,
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    ) else {
+        // coverage-exempt — `cfg.validate()` above already rejected empty hosts and invalid schemes, and `Client::builder().build()` only fails on OS RNG/TLS fault.
+        anyhow::bail!("failed to initialise ClickHouse HTTP transport");
+    };
     tracing::info!(endpoints = ?transport.endpoint_urls(), "clickhouse transport");
     let store = Arc::new(Store::new(Box::new(transport), ch.database.clone()));
     let tenants: Vec<&str> = cfg.auth.keys.iter().map(|k| k.name.as_str()).collect();
@@ -62,6 +64,7 @@ pub fn run_serve_with<F>(cfg: Config, serve_fn: F) -> Result<()>
 where
     F: FnOnce(&str, Arc<Service>, Arc<Shutdown>) -> std::io::Result<()>,
 {
+    crate::preflight::check_and_raise_nofile()?;
     let metrics_addr = cfg.metrics_addr.clone();
     let api_addr = cfg.api_addr.clone();
     let drain_delay = Duration::from_secs(cfg.server.drain_delay_secs);
@@ -82,6 +85,7 @@ where
     service.refresh_health();
 
     // Periodic health + metrics refresh (node height, lag).
+    // coverage-exempt — detached 10s daemon loop runs for the process lifetime and cannot tick inside fast unit tests (`svc.refresh_health()` is tested directly above).
     {
         let svc = service.clone();
         std::thread::spawn(move || loop {
@@ -95,6 +99,8 @@ where
     // surfacing later inside a detached thread. It is never stopped: probes
     // must keep seeing `/readyz` = 503 for the whole drain.
     match std::net::TcpListener::bind(&metrics_addr) {
+        Err(e) => tracing::error!("failed to bind metrics addr {metrics_addr}: {e}"),
+        // coverage-exempt: 104 — `Ok(listener)` arm runs (lines 105-115 hit), LLVM omits counter on pattern header
         Ok(listener) => {
             tracing::info!("bidx metrics listening on {metrics_addr}");
             let svc = service.clone();
@@ -107,7 +113,6 @@ where
                 )
             });
         }
-        Err(e) => tracing::error!("failed to bind metrics addr {metrics_addr}: {e}"),
     }
 
     // Main API listener (blocks until drained).
@@ -149,6 +154,7 @@ mod tests {
 
     #[test]
     fn run_serve_with_primes_health_and_starts_ops_listener() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         // Bind the ops listener on an ephemeral port so the test can't collide
         // with a real service; the API loop is a stub that returns at once.
         let mut cfg = Config::default();

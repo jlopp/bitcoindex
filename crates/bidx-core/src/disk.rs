@@ -77,6 +77,28 @@ impl Network {
         }
     }
 
+    /// Bitcoin Core `getblockchaininfo.chain` string for this network.
+    pub fn rpc_chain_name(&self) -> &'static str {
+        match self {
+            Network::Mainnet => "main",
+            Network::Testnet3 => "test",
+            Network::Testnet4 => "testnet4",
+            Network::Signet => "signet",
+            Network::Regtest => "regtest",
+        }
+    }
+
+    pub fn from_rpc_chain_name(chain: &str) -> Option<Self> {
+        match chain {
+            "main" => Some(Network::Mainnet),
+            "test" => Some(Network::Testnet3),
+            "testnet4" => Some(Network::Testnet4),
+            "signet" => Some(Network::Signet),
+            "regtest" => Some(Network::Regtest),
+            _ => None,
+        }
+    }
+
     /// Detect the network a `blocks_dir` belongs to by reading the first
     /// blk record's magic. Returns `None` if no blk file can be read.
     pub fn detect_from_blocks_dir(blocks_dir: &Path) -> Option<Self> {
@@ -130,26 +152,75 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     inner(path)
 }
 
-/// Free bytes available to an unprivileged user on the filesystem containing `path`.
-pub fn free_space_bytes(path: &Path) -> Option<u64> {
+/// Sum of all `blk*.dat` files directly inside `blocks_dir` (the raw Bitcoin
+/// blockchain payload we ingest, excluding `rev*.dat` undo logs and `index/`
+/// LevelDB files). Returns `0` if `blocks_dir` does not exist or has no
+/// `blk*.dat` files.
+pub fn blocks_dir_chain_bytes(blocks_dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(blocks_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() || ft.is_dir() {
+            continue;
+        }
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if name.starts_with("blk") && name.ends_with(".dat") {
+            if let Ok(m) = entry.metadata() {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+/// Filesystem device ID and free space available to unprivileged callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsStat {
+    /// Device ID (`st_dev`) of the existing mount/directory ancestor, used to
+    /// determine whether two output paths share the same underlying volume.
+    pub dev_id: u64,
+    /// Unprivileged available bytes (`f_bavail * f_bsize`).
+    pub free_bytes: u64,
+}
+
+/// Query filesystem device ID and free space for `path` (walking up to the
+/// nearest existing parent directory when `path` does not exist yet).
+pub fn fs_stat(path: &Path) -> Option<FsStat> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    // statfs fails on non-existent paths; walk up to an existing parent.
+    use std::os::unix::fs::MetadataExt;
+
     let mut p: &Path = path;
     loop {
-        let s = CString::new(p.as_os_str().as_bytes()).ok()?;
-        let mut b: libc::statfs = unsafe { std::mem::zeroed() };
-        let r = unsafe { libc::statfs(s.as_ptr(), &mut b) };
-        if r == 0 {
-            let avail = b.f_bavail as u64;
-            let size = b.f_bsize as u64;
-            return Some(avail.saturating_mul(size));
+        if let Ok(meta) = fs::metadata(p) {
+            let s = CString::new(p.as_os_str().as_bytes()).ok()?;
+            let mut b: libc::statfs = unsafe { std::mem::zeroed() };
+            let r = unsafe { libc::statfs(s.as_ptr(), &mut b) };
+            if r == 0 {
+                let avail = b.f_bavail as u64;
+                let size = b.f_bsize as u64;
+                return Some(FsStat {
+                    dev_id: meta.dev(),
+                    free_bytes: avail.saturating_mul(size),
+                });
+            }
         }
         match p.parent() {
             Some(parent) => p = parent,
             None => return None,
         }
     }
+}
+
+/// Free bytes available to an unprivileged user on the filesystem containing `path`.
+pub fn free_space_bytes(path: &Path) -> Option<u64> {
+    fs_stat(path).map(|s| s.free_bytes)
 }
 
 /// A single recorded (height, total_bytes) checkpoint.
@@ -407,14 +478,16 @@ mod tests {
     fn every_network_has_a_stable_name() {
         // `name()` is written into the checkpoint file and matched when reading
         // it back, so every variant must round-trip through its own string.
-        for (net, want) in [
-            (Network::Mainnet, "mainnet"),
-            (Network::Testnet3, "testnet3"),
-            (Network::Testnet4, "testnet4"),
-            (Network::Signet, "signet"),
-            (Network::Regtest, "regtest"),
+        for (net, want, rpc_chain) in [
+            (Network::Mainnet, "mainnet", "main"),
+            (Network::Testnet3, "testnet3", "test"),
+            (Network::Testnet4, "testnet4", "testnet4"),
+            (Network::Signet, "signet", "signet"),
+            (Network::Regtest, "regtest", "regtest"),
         ] {
             assert_eq!(net.name(), want);
+            assert_eq!(net.rpc_chain_name(), rpc_chain);
+            assert_eq!(Network::from_rpc_chain_name(rpc_chain), Some(net));
             // And the name maps back to the same magic-derived network.
             assert_eq!(
                 Network::from_magic(match net {
@@ -427,6 +500,38 @@ mod tests {
                 Some(net)
             );
         }
+        assert_eq!(Network::from_rpc_chain_name("unknown-chain"), None);
+    }
+
+    #[test]
+    fn blocks_dir_chain_bytes_counts_only_blk_dat_files_and_skips_symlinks() {
+        let missing =
+            std::env::temp_dir().join(format!("bidx-blkbytes-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert_eq!(blocks_dir_chain_bytes(&missing), 0);
+
+        let tmp = std::env::temp_dir().join(format!("bidx-blkbytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("blk99999.dat")).unwrap(); // directory named blk*.dat ignored
+        std::fs::write(tmp.join("blk00000.dat"), [0u8; 40]).unwrap();
+        std::fs::write(tmp.join("blk00001.dat"), [0u8; 60]).unwrap();
+        std::fs::write(tmp.join("rev00000.dat"), [0u8; 999]).unwrap(); // undo log ignored
+        std::fs::write(tmp.join("xor.dat"), [0u8; 8]).unwrap();
+        let _ = std::os::unix::fs::symlink(tmp.join("blk00000.dat"), tmp.join("blk00002.dat"));
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let _ = std::fs::write(tmp.join(OsStr::from_bytes(b"blk\xff.dat")), [0u8; 12]);
+        }
+        assert_eq!(blocks_dir_chain_bytes(&tmp), 100);
+
+        // `fs_stat` reports identical device IDs for two subdirectories on the same mount.
+        let s1 = fs_stat(&tmp.join("sub1/nested")).unwrap();
+        let s2 = fs_stat(&tmp.join("sub2/nested")).unwrap();
+        assert_eq!(s1.dev_id, s2.dev_id);
+        assert!(s1.free_bytes > 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -177,6 +177,25 @@ pub(crate) enum WorkItem {
 }
 
 pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
+    let uses_parquet_out = !matches!(
+        cfg.stream_clickhouse.as_ref().map(|s| s.mode),
+        Some(StreamChMode::DirectRowBinary)
+    ) && !cfg.out.as_os_str().is_empty();
+    let preflight_out = if uses_parquet_out {
+        cfg.out.as_path()
+    } else {
+        Path::new("")
+    };
+    crate::preflight::run_parse_preflight(
+        &cfg.blocks_dir,
+        &cfg.utxo,
+        preflight_out,
+        cfg.skip_disk_check,
+        cfg.block_cache_mb,
+        cfg.utxo_cache_mb,
+        cfg.stream_clickhouse.as_ref().map(|s| &s.loader),
+    )?;
+
     info!(?cfg.blocks_dir, "building chain index");
     let (mut index, stats) = bidx_parser::build_chain_index(&cfg.blocks_dir)?;
     info!(
@@ -3497,9 +3516,13 @@ mod tests {
         let _ = fs::remove_dir_all(&utxo);
         std::fs::create_dir_all(&utxo).unwrap();
 
-        // 1) Consumer fails without ClickHouse streaming (`out` is a regular file).
+        // 1) Consumer fails without ClickHouse streaming (`out/blocks` is a regular
+        //    file, so pre-flight passes on `out` itself while ParquetSink fails inside
+        //    the consumer thread).
         let bad_out = std::env::temp_dir().join(format!("bidx-cherr-file-{}", std::process::id()));
-        std::fs::write(&bad_out, "not-a-dir").unwrap();
+        let _ = fs::remove_dir_all(&bad_out);
+        std::fs::create_dir_all(&bad_out).unwrap();
+        std::fs::write(bad_out.join("blocks"), "not-a-dir").unwrap();
         assert!(run_parse(ParseConfig {
             blocks_dir: blocks_dir.clone(),
             out: bad_out.clone(),
@@ -3522,12 +3545,13 @@ mod tests {
             rpc_transport: None,
         })
         .is_err());
-        let _ = fs::remove_file(&bad_out);
+        let _ = fs::remove_dir_all(&bad_out);
 
-        // 2) `begin_streaming_load` fails before RocksDB opens.
+        // 2) `begin_streaming_load` fails before RocksDB opens (`SELECT 1` and
+        //    `system.tables` pass pre-flight, `DROP VIEW` fails).
         let fail_all = write_fake_ch_script(
             "begin-fail",
-            "#!/bin/sh\necho 'ch down' >&2\nexit 1\n".to_string(),
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *system.tables*) echo 1; exit 0;; *DROP*) echo 'ch down' >&2; exit 1;; esac; done\nexit 0\n".to_string(),
         );
         let out2 = std::env::temp_dir().join(format!("bidx-cherr-o2-{}", std::process::id()));
         let e2 = run_parse(ParseConfig {

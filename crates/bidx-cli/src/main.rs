@@ -88,6 +88,7 @@ mod diskguard;
 mod interval_stats;
 mod live;
 mod pipeline;
+mod preflight;
 mod serve;
 mod verify;
 
@@ -286,7 +287,7 @@ enum Cmd {
         #[arg(long, env = "BIDX_NODE__PASSWORD", hide_env_values = true)]
         rpc_password: Option<String>,
         /// ZMQ hashblock endpoint, e.g. tcp://127.0.0.1:28332. If omitted,
-        /// falls back to a 2s RPC poll loop.
+        /// auto-detected from Bitcoin Core's `getzmqnotifications` at startup.
         #[arg(long, env = "BIDX_LIVE__ZMQ")]
         zmq: Option<String>,
         /// RocksDB UTXO store path (must match the one used by `parse`).
@@ -310,6 +311,9 @@ enum Cmd {
         /// Skip the disk-space startup check.
         #[arg(long)]
         skip_disk_check: bool,
+        /// Skip Bitcoin Core local process & ZMQ `getzmqnotifications` startup checks.
+        #[arg(long)]
+        skip_preflight: bool,
         /// Override the disk-check checkpoint file path.
         #[arg(long)]
         checkpoint_file: Option<PathBuf>,
@@ -556,7 +560,18 @@ fn run(cli: Cli) -> Result<()> {
             network,
             ch,
         } => {
+            preflight::check_and_raise_nofile()?;
+            if !input.join("blocks").is_dir() {
+                anyhow::bail!(
+                    "Parquet input directory {} is missing `blocks/` subdirectory — \
+                     pass the `--out` directory written by `bidx parse`",
+                    input.display()
+                );
+            }
             let loader = bidx_loader::ChLoader::new(ch.into())?;
+            loader
+                .preflight_check()
+                .context("ClickHouse startup pre-flight failed")?;
             let mode = if upload {
                 bidx_loader::LoadMode::Upload
             } else {
@@ -662,6 +677,7 @@ fn run(cli: Cli) -> Result<()> {
             blocks_dir,
             network,
             skip_disk_check,
+            skip_preflight,
             checkpoint_file,
             capture_witness,
             ch_live,
@@ -684,6 +700,7 @@ fn run(cli: Cli) -> Result<()> {
                 blocks_dir,
                 network: network.map(Into::into),
                 skip_disk_check,
+                skip_preflight,
                 checkpoint_file,
                 capture_witness,
                 ch_live,
@@ -942,8 +959,16 @@ mod tests {
     #[test]
     fn run_load_fails_without_a_clickhouse_client() {
         let _g = testlock::fork_guard();
+        // Missing `blocks/` directory fails pre-flight immediately.
         let c = cli(&["bidx", "load", "--input", "/tmp/nope"]);
         assert!(run(c).is_err());
+
+        // Valid `blocks/` directory fails when no `clickhouse-client` is on PATH.
+        let dir = std::env::temp_dir().join(format!("bidx-load-noclient-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("blocks")).unwrap();
+        let c2 = cli(&["bidx", "load", "--input", dir.to_str().unwrap()]);
+        assert!(run(c2).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -971,16 +996,20 @@ mod tests {
         // With a fake client on BIDX_CLICKHOUSE_CLIENT every ClickHouse-backed
         // arm reaches its success println.
         with_fake_client("ok", || {
+            let load_dir =
+                std::env::temp_dir().join(format!("bidx-cli-load-ok-{}", std::process::id()));
+            std::fs::create_dir_all(load_dir.join("blocks")).unwrap();
             assert!(run(cli(&["bidx", "init-db"])).is_ok());
             assert!(run(cli(&[
                 "bidx",
                 "load",
                 "--input",
-                "/tmp/nope",
+                load_dir.to_str().unwrap(),
                 "--index-profile",
                 "full"
             ]))
             .is_ok());
+            let _ = std::fs::remove_dir_all(&load_dir);
             assert!(run(cli(&["bidx", "index", "rebuild", "coinstats_by_height"])).is_ok());
             // address_prefix routes through the Rust renderer (0 rows here).
             assert!(run(cli(&["bidx", "index", "rebuild", "address_prefix"])).is_ok());
@@ -1038,12 +1067,22 @@ mod tests {
     #[test]
     fn run_index_rebuild_address_prefix_renders_a_mainnet_address() {
         with_address_prefix_client("mainnet", || {
+            let load_dir =
+                std::env::temp_dir().join(format!("bidx-cli-load-ap-{}", std::process::id()));
+            std::fs::create_dir_all(load_dir.join("blocks")).unwrap();
             assert!(run(cli(&["bidx", "index", "rebuild", "address_prefix"])).is_ok());
             assert!(run(cli(
                 &["bidx", "index", "rebuild", "address_and_scripthash",]
             ))
             .is_ok());
-            assert!(run(cli(&["bidx", "load", "--input", "/tmp/nope",])).is_ok());
+            assert!(run(cli(&[
+                "bidx",
+                "load",
+                "--input",
+                load_dir.to_str().unwrap()
+            ]))
+            .is_ok());
+            let _ = std::fs::remove_dir_all(&load_dir);
             // An explicit network arg is accepted too.
             assert!(run(cli(&[
                 "bidx",
@@ -1242,13 +1281,26 @@ mod tests {
     #[test]
     fn run_live_arm_builds_config_then_fails_on_a_bad_utxo_path() {
         let _g = testlock::fork_guard();
-        // run_live fails fast when the UTXO store path cannot be created.
+        // Conflicting `--ch-live` + `--out` is rejected before RPC init.
+        let conflict = cli(&[
+            "bidx",
+            "live",
+            "--utxo",
+            "/tmp/bidx-live-utxo",
+            "--out",
+            "/tmp/bidx-live-out",
+            "--ch-live",
+        ]);
+        assert!(run(conflict).is_err());
+
+        // run_live fails fast when RPC credentials / UTXO store path are invalid.
         let c = cli(&[
             "bidx",
             "live",
             "--utxo",
             "/proc/definitely/not/writable",
             "--skip-disk-check",
+            "--skip-preflight",
         ]);
         assert!(run(c).is_err());
     }
