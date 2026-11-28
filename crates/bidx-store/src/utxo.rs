@@ -325,6 +325,22 @@ impl CacheEntry {
 
 const _: () = assert!(std::mem::size_of::<CacheEntry>() == 92);
 
+/// Issue a non-faulting read prefetch hint for `ptr` to hide DRAM latency
+/// across multi-GiB `RecentUtxoCache` bucket probes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn prefetch_read<T>(ptr: *const T) {
+    // SAFETY: `_mm_prefetch` is an architectural memory hint; it never faults
+    // even for invalid addresses and does not dereference `ptr`.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn prefetch_read<T>(_ptr: *const T) {}
+
 /// Fast 64-bit hash of a 36-byte outpoint with a SplitMix64 avalanche tail so
 /// both the lower-32 bucket index and upper-32 tag bits distribute uniformly
 /// even on single-byte synthetic keys, without chaining 5 sequential 64-bit
@@ -586,20 +602,7 @@ impl RecentUtxoCache {
     /// Look up a spent outpoint, unlinking it and recycling its slot on a hit.
     fn remove(&mut self, key: &[u8; 36]) -> Option<UtxoValue> {
         let h = hash_outpoint(key);
-        let Some((pos, slot)) = self.find(key, h) else {
-            self.misses += 1;
-            return None;
-        };
-        self.hits += 1;
-        self.remove_bucket(pos);
-        self.unlink_fifo(slot);
-        let e = &mut self.entries[slot as usize];
-        let val = e.value();
-        e.prev = SLOT_FREE_MARKER;
-        e.next = self.free_head;
-        self.free_head = slot;
-        self.len -= 1;
-        Some(val)
+        self.remove_hashed(key, h)
     }
 
     /// Pop up to `max_batch` oldest FIFO entries while `self.len > target_len`,
@@ -630,6 +633,37 @@ impl RecentUtxoCache {
             n += 1;
         }
         n
+    }
+
+    /// Look up a spent outpoint by precomputed hash, unlinking it and
+    /// recycling its slot on a hit.
+    #[inline]
+    fn remove_hashed(&mut self, key: &[u8; 36], h: u64) -> Option<UtxoValue> {
+        let Some((pos, slot)) = self.find(key, h) else {
+            self.misses += 1;
+            return None;
+        };
+        self.hits += 1;
+        self.remove_bucket(pos);
+        self.unlink_fifo(slot);
+        let e = &mut self.entries[slot as usize];
+        let val = e.value();
+        e.prev = SLOT_FREE_MARKER;
+        e.next = self.free_head;
+        self.free_head = slot;
+        self.len -= 1;
+        Some(val)
+    }
+
+    /// Hint the CPU to prefetch the bucket line for `h` into L1 before a
+    /// subsequent [`Self::remove_hashed`] or [`Self::insert`] probes it.
+    #[inline]
+    fn prefetch_bucket(&self, h: u64) {
+        if self.buckets.is_empty() {
+            return;
+        }
+        let pos = (h as usize) & (self.buckets.len() - 1);
+        prefetch_read(self.buckets.as_ptr().wrapping_add(pos));
     }
 
     /// Release backing vectors once completely drained.
@@ -858,6 +892,22 @@ pub struct WindowStats {
     pub db_nanos: u64,
     pub pending_hits: u64,
     pub cache_hits: u64,
+    /// Time spent resolving inputs against `pending` and `RecentUtxoCache`
+    /// plus building `pending` from outputs (Pass 1).
+    pub lookup_nanos: u64,
+    /// Time spent draining surviving `pending` entries into `RecentUtxoCache`
+    /// (and encoding cache evictions/bypasses into `WriteBatch`).
+    pub commit_cache_nanos: u64,
+    /// Time spent inside `db.write_opt(batch, &wo)` committing RocksDB deletes
+    /// and cache evictions/bypasses.
+    pub db_write_nanos: u64,
+    /// Surviving outputs admitted into `RecentUtxoCache`.
+    pub cache_inserts: u64,
+    /// Dirty entries evicted from `RecentUtxoCache` into RocksDB `WriteBatch`.
+    pub cache_evictions: u64,
+    /// Cold/dust/nonstandard outputs that bypassed `RecentUtxoCache` directly
+    /// to RocksDB.
+    pub cache_bypasses: u64,
 }
 
 #[derive(Default)]
@@ -873,6 +923,9 @@ struct ApplyScratch {
     window_resolved: Vec<Option<UtxoValue>>,
     /// Starting flat-input offset per block in `window_resolved`.
     window_offsets: Vec<usize>,
+    /// Pending inputs awaiting batched `RecentUtxoCache` lookup with software
+    /// prefetching: `(key, hash, block_idx, flat_input_idx)`.
+    cache_probes: Vec<([u8; 36], u64, u16, u32)>,
 }
 
 pub struct UtxoStore {
@@ -1044,7 +1097,16 @@ fn apply_write_tuning(opts: &mut Options, bulk: bool, memtable_budget_bytes: usi
     // every compaction single-threaded.
     opts.set_max_subcompactions(default_subcompactions());
     opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-    opts.set_bottommost_compression_type(rocksdb::DBCompressionType::Zstd);
+    // Bulk loads perform hundreds of millions of random point lookups against
+    // the bottommost LSM level where cold UTXOs live; LZ4 decompresses ~4x
+    // faster than Zstd while keeping SSTs compact (value encoding already
+    // strips trailing zero hash bytes). Live mode keeps Zstd on the bottommost
+    // level for smaller long-term disk footprint.
+    opts.set_bottommost_compression_type(if bulk {
+        rocksdb::DBCompressionType::Lz4
+    } else {
+        rocksdb::DBCompressionType::Zstd
+    });
     // Merge memtables in memory before flushing (bulk: two, live: one). See
     // `memtables_to_merge` for why a bulk load wants this.
     opts.set_min_write_buffer_number_to_merge(memtables_to_merge(bulk));
@@ -1181,6 +1243,11 @@ fn tuned_options(
     block_opts.set_pin_top_level_index_and_filter(true);
     block_opts.set_hybrid_ribbon_filter(10.0, 2);
     block_opts.set_whole_key_filtering(true);
+    // Embed a compact hash table at the end of every SST data block so point
+    // lookups jump straight to the matching restart interval instead of binary
+    // searching through 36-byte outpoint keys inside each decompressed block.
+    block_opts.set_data_block_index_type(rocksdb::DataBlockIndexType::BinaryAndHash);
+    block_opts.set_data_block_hash_ratio(0.75);
     opts.set_block_based_table_factory(&block_opts);
     if statistics {
         opts.enable_statistics();
@@ -1485,15 +1552,21 @@ impl UtxoStore {
         &self,
         pending: &mut FxHashMap<[u8; 36], (UtxoValue, u32)>,
         batch: &mut WriteBatch,
-    ) {
+    ) -> (u64, u64, u64) {
+        let mut cache_inserts = 0u64;
+        let mut cache_evictions = 0u64;
+        let mut cache_bypasses = 0u64;
         if let Some(ref cache) = self.recent {
             let mut c = cache.lock();
             for (key, (val, tx_out_cnt)) in pending.drain() {
                 if should_cache_utxo(&val, tx_out_cnt) {
+                    cache_inserts += 1;
                     if let Some((ev_k, ev_v)) = c.insert(key, val) {
+                        cache_evictions += 1;
                         batch.put(ev_k, ev_v.encode());
                     }
                 } else {
+                    cache_bypasses += 1;
                     batch.put(key, val.encode());
                 }
             }
@@ -1502,6 +1575,7 @@ impl UtxoStore {
                 batch.put(key, val.encode());
             }
         }
+        (cache_inserts, cache_evictions, cache_bypasses)
     }
 
     /// Apply a single block forward in place: enriches resolved `inputs[i]`
@@ -1537,6 +1611,7 @@ impl UtxoStore {
         let mut batch = WriteBatch::default();
         let mut missing = 0u64;
         let mut undo = BlockUndo::default();
+        let t_lookup = std::time::Instant::now();
 
         for out in outputs {
             if out.script_type == bidx_core::ScriptType::OpReturn as u8 {
@@ -1590,16 +1665,22 @@ impl UtxoStore {
                 }
             }
         }
+        let lookup_nanos = t_lookup.elapsed().as_nanos() as u64;
 
         if !misses.is_empty() {
             db_lookups = misses.len() as u64;
             misses.sort_unstable_by_key(|a| a.1);
             let sorted_unique = misses.windows(2).all(|w| w[0].1 < w[1].1);
             let cf = self.cf_utxo();
+            let mut ro = rocksdb::ReadOptions::default();
+            ro.set_async_io(true);
             let t0 = std::time::Instant::now();
-            let results =
-                self.db
-                    .batched_multi_get_cf(&cf, misses.iter().map(|(_, k)| k), sorted_unique);
+            let results = self.db.batched_multi_get_cf_opt(
+                &cf,
+                misses.iter().map(|(_, k)| k),
+                sorted_unique,
+                &ro,
+            );
             db_nanos = t0.elapsed().as_nanos() as u64;
             for (&(idx, key), got) in misses.iter().zip(results) {
                 match got? {
@@ -1630,12 +1711,16 @@ impl UtxoStore {
         }
 
         finalize_block_fees(block_row, txs, inputs, outputs);
-        self.commit_pending_utxos(pending, &mut batch);
+        let t_commit = std::time::Instant::now();
+        let (cache_inserts, cache_evictions, cache_bypasses) =
+            self.commit_pending_utxos(pending, &mut batch);
+        let commit_cache_nanos = t_commit.elapsed().as_nanos() as u64;
 
         if self.undo_enabled {
             batch.put_cf(&self.cf_undo(), undo_key(height), undo.encode());
         }
 
+        let mut db_write_nanos = 0u64;
         if !batch.is_empty() {
             let mut wo = rocksdb::WriteOptions::default();
             if self.undo_enabled {
@@ -1643,7 +1728,9 @@ impl UtxoStore {
             } else {
                 wo.disable_wal(true);
             }
+            let t_write = std::time::Instant::now();
             self.db.write_opt(batch, &wo)?;
+            db_write_nanos = t_write.elapsed().as_nanos() as u64;
         }
 
         Ok(WindowStats {
@@ -1652,6 +1739,12 @@ impl UtxoStore {
             db_nanos,
             pending_hits,
             cache_hits,
+            lookup_nanos,
+            commit_cache_nanos,
+            db_write_nanos,
+            cache_inserts,
+            cache_evictions,
+            cache_bypasses,
         })
     }
 
@@ -1680,6 +1773,12 @@ impl UtxoStore {
                 acc.db_nanos += s.db_nanos;
                 acc.pending_hits += s.pending_hits;
                 acc.cache_hits += s.cache_hits;
+                acc.lookup_nanos += s.lookup_nanos;
+                acc.commit_cache_nanos += s.commit_cache_nanos;
+                acc.db_write_nanos += s.db_write_nanos;
+                acc.cache_inserts += s.cache_inserts;
+                acc.cache_evictions += s.cache_evictions;
+                acc.cache_bypasses += s.cache_bypasses;
             }
             return Ok(acc);
         }
@@ -1690,11 +1789,13 @@ impl UtxoStore {
             window_misses,
             window_resolved,
             window_offsets,
+            cache_probes,
             ..
         } = &mut *scratch;
         pending.clear();
         window_misses.clear();
         window_offsets.clear();
+        cache_probes.clear();
 
         let mut total_inputs = 0usize;
         for b in window.iter_mut() {
@@ -1711,68 +1812,91 @@ impl UtxoStore {
 
         // Pass 1: step sequentially through all blocks in the window so both
         // intra-block AND cross-block spends within the window cancel in
-        // `pending` under a single `RecentUtxoCache` lock acquisition.
-        {
-            let mut recent_guard = self.recent.as_ref().map(|c| c.lock());
-            for (b_idx, b) in window.iter().enumerate() {
-                let height = b.height;
-                for out in b.outputs {
-                    if out.script_type == bidx_core::ScriptType::OpReturn as u8 {
-                        continue;
-                    }
-                    let Some(tx) = b.txs.get(out.tx_index as usize) else {
-                        continue;
-                    };
-                    let key = make_key(&tx.txid, out.output_index as u32);
-                    let tx_out_cnt = tx.output_count;
-                    pending.insert(
-                        key,
-                        (
-                            UtxoValue {
-                                value_sat: out.value_sat,
-                                script_type: out.script_type,
-                                height,
-                                address_hash: out.address_hash,
-                            },
-                            tx_out_cnt,
-                        ),
-                    );
+        // `pending`. Inputs that miss `pending` are queued into `cache_probes`
+        // (with precomputed hashes) when `RecentUtxoCache` is enabled, then
+        // probed in one tight prefetch-pipelined sweep under a single lock so
+        // DRAM latency across the multi-GiB bucket table overlaps across probes.
+        let t_lookup = std::time::Instant::now();
+        let has_recent = self.recent.is_some();
+        for (b_idx, b) in window.iter().enumerate() {
+            let height = b.height;
+            for out in b.outputs {
+                if out.script_type == bidx_core::ScriptType::OpReturn as u8 {
+                    continue;
                 }
+                let Some(tx) = b.txs.get(out.tx_index as usize) else {
+                    continue;
+                };
+                let key = make_key(&tx.txid, out.output_index as u32);
+                let tx_out_cnt = tx.output_count;
+                pending.insert(
+                    key,
+                    (
+                        UtxoValue {
+                            value_sat: out.value_sat,
+                            script_type: out.script_type,
+                            height,
+                            address_hash: out.address_hash,
+                        },
+                        tx_out_cnt,
+                    ),
+                );
+            }
 
-                let base = window_offsets[b_idx];
-                for (inp_idx, inp) in b.inputs.iter().enumerate() {
-                    if inp.is_coinbase {
-                        continue;
-                    }
-                    let key = make_key(&inp.prev_txid, inp.prev_vout);
-                    let flat_idx = base + inp_idx;
-                    if let Some((v, _)) = pending.remove(&key) {
-                        stats.pending_hits += 1;
-                        window_resolved[flat_idx] = Some(v);
-                    } else if let Some(v) = recent_guard.as_mut().and_then(|c| c.remove(&key)) {
-                        stats.cache_hits += 1;
-                        window_resolved[flat_idx] = Some(v);
-                    } else {
-                        window_misses.push((key, b_idx as u16, flat_idx as u32));
-                    }
+            let base = window_offsets[b_idx];
+            for (inp_idx, inp) in b.inputs.iter().enumerate() {
+                if inp.is_coinbase {
+                    continue;
+                }
+                let key = make_key(&inp.prev_txid, inp.prev_vout);
+                let flat_idx = base + inp_idx;
+                if let Some((v, _)) = pending.remove(&key) {
+                    stats.pending_hits += 1;
+                    window_resolved[flat_idx] = Some(v);
+                } else if has_recent {
+                    cache_probes.push((key, hash_outpoint(&key), b_idx as u16, flat_idx as u32));
+                } else {
+                    window_misses.push((key, b_idx as u16, flat_idx as u32));
                 }
             }
         }
 
+        if let Some(ref recent) = self.recent {
+            const PREFETCH_DIST: usize = 8;
+            let mut c = recent.lock();
+            let n = cache_probes.len();
+            for i in 0..n {
+                if i + PREFETCH_DIST < n {
+                    c.prefetch_bucket(cache_probes[i + PREFETCH_DIST].1);
+                }
+                let (key, h, b_idx, flat_idx) = cache_probes[i];
+                if let Some(v) = c.remove_hashed(&key, h) {
+                    stats.cache_hits += 1;
+                    window_resolved[flat_idx as usize] = Some(v);
+                } else {
+                    window_misses.push((key, b_idx, flat_idx));
+                }
+            }
+        }
+        stats.lookup_nanos = t_lookup.elapsed().as_nanos() as u64;
+
         let mut batch = WriteBatch::default();
 
-        // Pass 2: one coalesced key-sorted `batched_multi_get_cf` across all
-        // misses in the window.
+        // Pass 2: one coalesced key-sorted `batched_multi_get_cf_opt` with
+        // async I/O across all misses in the window.
         if !window_misses.is_empty() {
             stats.db_lookups = window_misses.len() as u64;
             window_misses.sort_unstable();
             let sorted_unique = window_misses.windows(2).all(|w| w[0].0 < w[1].0);
             let cf = self.cf_utxo();
+            let mut ro = rocksdb::ReadOptions::default();
+            ro.set_async_io(true);
             let t0 = std::time::Instant::now();
-            let results = self.db.batched_multi_get_cf(
+            let results = self.db.batched_multi_get_cf_opt(
                 &cf,
                 window_misses.iter().map(|(k, _, _)| k),
                 sorted_unique,
+                &ro,
             );
             stats.db_nanos = t0.elapsed().as_nanos() as u64;
 
@@ -1811,12 +1935,20 @@ impl UtxoStore {
             finalize_block_fees(b.block_row, b.txs, b.inputs, b.outputs);
         }
 
-        self.commit_pending_utxos(pending, &mut batch);
+        let t_commit = std::time::Instant::now();
+        let (cache_inserts, cache_evictions, cache_bypasses) =
+            self.commit_pending_utxos(pending, &mut batch);
+        stats.commit_cache_nanos = t_commit.elapsed().as_nanos() as u64;
+        stats.cache_inserts = cache_inserts;
+        stats.cache_evictions = cache_evictions;
+        stats.cache_bypasses = cache_bypasses;
 
         if !batch.is_empty() {
             let mut wo = rocksdb::WriteOptions::default();
             wo.disable_wal(true);
+            let t_write = std::time::Instant::now();
             self.db.write_opt(batch, &wo)?;
+            stats.db_write_nanos = t_write.elapsed().as_nanos() as u64;
         }
 
         Ok(stats)
@@ -2201,17 +2333,27 @@ impl UtxoStore {
                 "block_cache_capacity",
             ),
             (rocksdb::properties::BLOCK_CACHE_USAGE, "block_cache_usage"),
+            (
+                rocksdb::properties::BLOCK_CACHE_PINNED_USAGE,
+                "block_cache_pinned_usage",
+            ),
+            (
+                rocksdb::properties::ESTIMATE_PENDING_COMPACTION_BYTES,
+                "estimate_pending_compaction_bytes",
+            ),
         ];
 
-        let mut out: Vec<(String, String)> = Vec::with_capacity(KEYS.len() + 2);
+        let mut out: Vec<(String, String)> = Vec::with_capacity(KEYS.len() + 8);
         for &(prop, name) in KEYS {
             out.push((name.to_string(), self.property_or_unavailable(prop)));
         }
-        // "num-files-at-level0" is generated, not a const.
-        out.push((
-            "num_files_at_level0".to_string(),
-            self.property_or_unavailable(rocksdb::properties::num_files_at_level(0)),
-        ));
+        // Per-level SST file counts (L0..L6) show LSM depth and read amplification.
+        for level in 0..7 {
+            out.push((
+                format!("num_files_at_level{level}"),
+                self.property_or_unavailable(rocksdb::properties::num_files_at_level(level)),
+            ));
+        }
         out
     }
 
@@ -2247,6 +2389,24 @@ impl UtxoStore {
             .unwrap_or_default()
     }
 
+    /// Selected diagnostic counters extracted from `rocksdb.options-statistics`
+    /// (block cache hit/miss by block type, bloom filter effectiveness, LSM
+    /// read level distribution, flush/compaction write bytes).
+    ///
+    /// Returns empty unless the store was opened with `statistics = true`.
+    pub fn statistics_counters(&self) -> Vec<(String, String)> {
+        if !self.statistics {
+            return Vec::new();
+        }
+        let raw = self
+            .db
+            .property_value(rocksdb::properties::OPTIONS_STATISTICS)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        parse_options_statistics(&raw)
+    }
+
     /// True when this store was opened with RocksDB statistics enabled, i.e.
     /// when `stall_report` can say anything meaningful.
     pub fn statistics_enabled(&self) -> bool {
@@ -2279,6 +2439,61 @@ impl Drop for UtxoStore {
 /// arm — a property RocksDB declines to answer — is directly testable.
 fn format_property(value: Option<String>) -> String {
     value.unwrap_or_else(|| "unavailable".to_string())
+}
+
+/// Extract the key ingest/lookup counters from RocksDB's
+/// `rocksdb.options-statistics` text dump (`"rocksdb.foo COUNT : 123"`).
+fn parse_options_statistics(raw: &str) -> Vec<(String, String)> {
+    const WANTED: &[(&str, &str)] = &[
+        ("rocksdb.block.cache.data.hit", "stat_block_cache_data_hit"),
+        (
+            "rocksdb.block.cache.data.miss",
+            "stat_block_cache_data_miss",
+        ),
+        (
+            "rocksdb.block.cache.index.hit",
+            "stat_block_cache_index_hit",
+        ),
+        (
+            "rocksdb.block.cache.index.miss",
+            "stat_block_cache_index_miss",
+        ),
+        (
+            "rocksdb.block.cache.filter.hit",
+            "stat_block_cache_filter_hit",
+        ),
+        (
+            "rocksdb.block.cache.filter.miss",
+            "stat_block_cache_filter_miss",
+        ),
+        ("rocksdb.bloom.filter.useful", "stat_bloom_filter_useful"),
+        (
+            "rocksdb.bloom.filter.full.positive",
+            "stat_bloom_filter_positive",
+        ),
+        (
+            "rocksdb.bloom.filter.full.true.positive",
+            "stat_bloom_filter_true_positive",
+        ),
+        ("rocksdb.memtable.hit", "stat_memtable_hit"),
+        ("rocksdb.memtable.miss", "stat_memtable_miss"),
+        ("rocksdb.l0.hit", "stat_l0_hit"),
+        ("rocksdb.l1.hit", "stat_l1_hit"),
+        ("rocksdb.l2andup.hit", "stat_l2andup_hit"),
+        ("rocksdb.flush.write.bytes", "stat_flush_write_bytes"),
+        ("rocksdb.compact.read.bytes", "stat_compact_read_bytes"),
+        ("rocksdb.compact.write.bytes", "stat_compact_write_bytes"),
+    ];
+    let mut out = Vec::with_capacity(WANTED.len());
+    for line in raw.lines() {
+        let Some((key, rest)) = line.split_once(" COUNT : ") else {
+            continue;
+        };
+        if let Some(&(_, label)) = WANTED.iter().find(|&&(k, _)| k == key) {
+            out.push((label.to_string(), rest.trim().to_string()));
+        }
+    }
+    out
 }
 
 #[inline]
@@ -4462,14 +4677,20 @@ mod tests {
             vec![],
             vec![p2wpkh0, p2wpkh1, dust_out],
         );
-        tiny.apply_window_in_place(&mut [WindowBlock {
-            height: 0,
-            block_row: &mut eb0.0,
-            txs: &mut eb0.1,
-            inputs: &mut eb0.2,
-            outputs: &eb0.3,
-        }])
-        .unwrap();
+        let ev_stats = tiny
+            .apply_window_in_place(&mut [WindowBlock {
+                height: 0,
+                block_row: &mut eb0.0,
+                txs: &mut eb0.1,
+                inputs: &mut eb0.2,
+                outputs: &eb0.3,
+            }])
+            .unwrap();
+        assert_eq!(ev_stats.cache_inserts, 2);
+        assert_eq!(ev_stats.cache_evictions, 1);
+        assert_eq!(ev_stats.cache_bypasses, 1);
+        assert!(ev_stats.commit_cache_nanos > 0);
+        assert!(ev_stats.db_write_nanos > 0);
         assert_eq!(tiny.cache_stats().unwrap().entries, 1);
         // The evicted output AND the cache-bypassed dust output were written to RocksDB.
         assert!(
@@ -4478,5 +4699,240 @@ mod tests {
         );
         assert!(tiny.db.get_pinned(make_key(&t4, 2)).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir_evict);
+    }
+
+    #[test]
+    fn statistics_counters_parses_known_metrics_and_handles_disabled() {
+        let dir_off = tmp_path("stats_off");
+        let off = UtxoStore::open(&dir_off).unwrap();
+        assert!(off.statistics_counters().is_empty());
+        let _ = std::fs::remove_dir_all(&dir_off);
+
+        let dir_on = tmp_path("stats_on");
+        let on = UtxoStore::open_statistics(&dir_on).unwrap();
+        let mut blk = (
+            bidx_core::BlockRow::default(),
+            vec![tx_row(0, 0, [0x42u8; 32])],
+            vec![],
+            vec![out_row(0, 0, 0, [0x42u8; 32], 50_000)],
+        );
+        on.apply_window_in_place(&mut [WindowBlock {
+            height: 0,
+            block_row: &mut blk.0,
+            txs: &mut blk.1,
+            inputs: &mut blk.2,
+            outputs: &blk.3,
+        }])
+        .unwrap();
+        let props = on.perf_properties();
+        assert!(props.iter().any(|(k, _)| k == "block_cache_pinned_usage"));
+        assert!(props
+            .iter()
+            .any(|(k, _)| k == "estimate_pending_compaction_bytes"));
+        assert!(props.iter().any(|(k, _)| k == "num_files_at_level0"));
+        assert!(props.iter().any(|(k, _)| k == "num_files_at_level6"));
+
+        let counters = on.statistics_counters();
+        assert!(
+            counters
+                .iter()
+                .any(|(k, _)| k == "stat_block_cache_data_hit"),
+            "expected parsed statistics counters, got {counters:?}"
+        );
+        assert!(counters
+            .iter()
+            .any(|(k, _)| k == "stat_bloom_filter_useful"));
+        let _ = std::fs::remove_dir_all(&dir_on);
+
+        // Exercise synthetic edge lines in `parse_options_statistics` (missing
+        // separator, non-wanted counter, histogram line, wanted counter).
+        let sample = "\
+invalid line without separator\n\
+rocksdb.unrelated.metric COUNT : 999\n\
+rocksdb.block.cache.data.hit COUNT : 1234\n\
+rocksdb.block.cache.data.miss COUNT : 56\n\
+rocksdb.bloom.filter.useful COUNT : 789\n\
+rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
+";
+        let parsed = parse_options_statistics(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                ("stat_block_cache_data_hit".to_string(), "1234".to_string()),
+                ("stat_block_cache_data_miss".to_string(), "56".to_string()),
+                ("stat_bloom_filter_useful".to_string(), "789".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn pipelined_cache_prefetch_resolves_more_than_prefetch_distance_probes() {
+        // 1. Multi-block window against an *empty* RecentUtxoCache with > 8
+        // probes exercises `prefetch_bucket`'s empty-buckets early return.
+        let dir = tmp_path("prefetch_dist");
+        let db = UtxoStore::open_cached(&dir, 4 * 1024 * 1024).unwrap();
+        let miss_txid = [0x60u8; 32];
+        let miss_inps: Vec<InputRow> = (0..10u32)
+            .map(|i| inp_row(0, 0, i, miss_txid, [0x59u8; 32], i, false))
+            .collect();
+        let mut e0 = (
+            bidx_core::BlockRow {
+                height: 0,
+                ..Default::default()
+            },
+            vec![tx_row(0, 0, miss_txid)],
+            miss_inps,
+            vec![],
+        );
+        let mut e1 = (
+            bidx_core::BlockRow {
+                height: 1,
+                ..Default::default()
+            },
+            vec![tx_row(1, 0, [0x58u8; 32])],
+            vec![],
+            vec![],
+        );
+        let se = db
+            .apply_window_in_place(&mut [
+                WindowBlock {
+                    height: 0,
+                    block_row: &mut e0.0,
+                    txs: &mut e0.1,
+                    inputs: &mut e0.2,
+                    outputs: &e0.3,
+                },
+                WindowBlock {
+                    height: 1,
+                    block_row: &mut e1.0,
+                    txs: &mut e1.1,
+                    inputs: &mut e1.2,
+                    outputs: &e1.3,
+                },
+            ])
+            .unwrap();
+        assert_eq!(se.missing, 10);
+        assert_eq!(se.db_lookups, 10);
+
+        // 2. Populate 12 UTXOs in the cache, then spend all 12 in a 2-block
+        // window to exercise `prefetch_bucket` + `prefetch_read` with > 8 probes.
+        let txid = [0x61u8; 32];
+        let mut outs = Vec::new();
+        for vout in 0..12u32 {
+            let mut o = out_row(2, 0, vout, txid, 50_000 + vout as u64);
+            o.script_type = bidx_core::ScriptType::P2WPKH as u8;
+            outs.push(o);
+        }
+        let mut tx0 = tx_row(2, 0, txid);
+        tx0.output_count = 12;
+        let mut b0 = (
+            bidx_core::BlockRow {
+                height: 2,
+                ..Default::default()
+            },
+            vec![tx0],
+            vec![],
+            outs,
+        );
+        let s0 = db
+            .apply_window_in_place(&mut [WindowBlock {
+                height: 2,
+                block_row: &mut b0.0,
+                txs: &mut b0.1,
+                inputs: &mut b0.2,
+                outputs: &b0.3,
+            }])
+            .unwrap();
+        assert_eq!(s0.cache_inserts, 12);
+
+        let spend_txid = [0x62u8; 32];
+        let inps: Vec<InputRow> = (0..12u32)
+            .map(|i| inp_row(3, 0, i, spend_txid, txid, i, false))
+            .collect();
+        let mut b1 = (
+            bidx_core::BlockRow {
+                height: 3,
+                ..Default::default()
+            },
+            vec![tx_row(3, 0, spend_txid)],
+            inps,
+            vec![],
+        );
+        let mut b2 = (
+            bidx_core::BlockRow {
+                height: 4,
+                ..Default::default()
+            },
+            vec![tx_row(4, 0, [0x63u8; 32])],
+            vec![],
+            vec![],
+        );
+        let s1 = db
+            .apply_window_in_place(&mut [
+                WindowBlock {
+                    height: 3,
+                    block_row: &mut b1.0,
+                    txs: &mut b1.1,
+                    inputs: &mut b1.2,
+                    outputs: &b1.3,
+                },
+                WindowBlock {
+                    height: 4,
+                    block_row: &mut b2.0,
+                    txs: &mut b2.1,
+                    inputs: &mut b2.2,
+                    outputs: &b2.3,
+                },
+            ])
+            .unwrap();
+        assert_eq!(s1.cache_hits, 12);
+        assert_eq!(s1.db_lookups, 0);
+        assert_eq!(s1.missing, 0);
+        assert!(s1.lookup_nanos > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. Multi-block window on a no-cache store with a non-coinbase miss
+        // exercises the `has_recent == false` direct `window_misses` branch.
+        let dir_nc = tmp_path("prefetch_nocache");
+        let nc = UtxoStore::open(&dir_nc).unwrap();
+        let mut n0 = (
+            bidx_core::BlockRow {
+                height: 0,
+                ..Default::default()
+            },
+            vec![tx_row(0, 0, [0x64u8; 32])],
+            vec![inp_row(0, 0, 0, [0x64u8; 32], [0x65u8; 32], 0, false)],
+            vec![],
+        );
+        let mut n1 = (
+            bidx_core::BlockRow {
+                height: 1,
+                ..Default::default()
+            },
+            vec![tx_row(1, 0, [0x66u8; 32])],
+            vec![],
+            vec![],
+        );
+        let sn = nc
+            .apply_window_in_place(&mut [
+                WindowBlock {
+                    height: 0,
+                    block_row: &mut n0.0,
+                    txs: &mut n0.1,
+                    inputs: &mut n0.2,
+                    outputs: &n0.3,
+                },
+                WindowBlock {
+                    height: 1,
+                    block_row: &mut n1.0,
+                    txs: &mut n1.1,
+                    inputs: &mut n1.2,
+                    outputs: &n1.3,
+                },
+            ])
+            .unwrap();
+        assert_eq!(sn.db_lookups, 1);
+        assert_eq!(sn.missing, 1);
+        let _ = std::fs::remove_dir_all(&dir_nc);
     }
 }

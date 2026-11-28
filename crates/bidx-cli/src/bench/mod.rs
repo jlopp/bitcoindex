@@ -34,7 +34,7 @@
 pub mod metrics;
 
 use anyhow::{Context, Result};
-use bidx_store::{ParquetSink, SinkConfig, UtxoStore};
+use bidx_store::{ParquetSink, SinkConfig, UtxoStore, WindowBlock, DEFAULT_UTXO_WINDOW_BLOCKS};
 use indicatif::{ProgressBar, ProgressStyle};
 use metrics::{peak_rss_kb, ResourceSample, StageTimer};
 use rayon::prelude::*;
@@ -241,14 +241,28 @@ struct TrialReport {
     missing_utxos: u64,
     /// H2 instrumentation. `db_lookups` is the number of non-coinbase inputs
     /// that had to be read from RocksDB (i.e. were not resolved from the
-    /// in-block `pending` map) — the exact set a batched prefetch would cover.
-    /// `db_nanos` is the time spent inside those point lookups. If
-    /// `db_lookups == 0`, no prefetch could help this run at all.
+    /// in-block/window `pending` map or `RecentUtxoCache`). `db_nanos` is the
+    /// time spent inside those RocksDB `batched_multi_get_cf_opt` reads.
     db_lookups: u64,
     db_nanos: u64,
     pending_hits: u64,
     /// Inputs resolved from the in-memory recent-UTXO cache (0 when disabled).
     cache_hits: u64,
+    /// Detailed `utxo_apply` sub-phase breakdown and cache/window telemetry.
+    #[serde(default)]
+    lookup_nanos: u64,
+    #[serde(default)]
+    commit_cache_nanos: u64,
+    #[serde(default)]
+    db_write_nanos: u64,
+    #[serde(default)]
+    cache_inserts: u64,
+    #[serde(default)]
+    cache_evictions: u64,
+    #[serde(default)]
+    cache_bypasses: u64,
+    #[serde(default)]
+    apply_windows: u64,
     stages: Vec<StageReport>,
     parse_latency: LatencyReport,
     utxo_latency: LatencyReport,
@@ -375,6 +389,54 @@ pub fn run_bench(cfg: BenchConfig) -> Result<()> {
     Ok(())
 }
 
+/// Shared atomic counters updated by [`bench_consume`] during a trial.
+#[derive(Default)]
+struct BenchCounters {
+    blocks_done: AtomicU64,
+    missing_utxos: AtomicU64,
+    db_lookups: AtomicU64,
+    db_nanos: AtomicU64,
+    pending_hits: AtomicU64,
+    cache_hits: AtomicU64,
+    lookup_nanos: AtomicU64,
+    commit_cache_nanos: AtomicU64,
+    db_write_nanos: AtomicU64,
+    cache_inserts: AtomicU64,
+    cache_evictions: AtomicU64,
+    cache_bypasses: AtomicU64,
+    apply_windows: AtomicU64,
+    sink_wall: AtomicU64,
+    utxo_wall: AtomicU64,
+}
+
+impl BenchCounters {
+    fn record_window(&self, stats: &bidx_store::WindowStats, dt_nanos: u64) {
+        self.utxo_wall.fetch_add(dt_nanos, Ordering::Relaxed);
+        self.missing_utxos
+            .fetch_add(stats.missing, Ordering::Relaxed);
+        self.db_lookups
+            .fetch_add(stats.db_lookups, Ordering::Relaxed);
+        self.db_nanos.fetch_add(stats.db_nanos, Ordering::Relaxed);
+        self.pending_hits
+            .fetch_add(stats.pending_hits, Ordering::Relaxed);
+        self.cache_hits
+            .fetch_add(stats.cache_hits, Ordering::Relaxed);
+        self.lookup_nanos
+            .fetch_add(stats.lookup_nanos, Ordering::Relaxed);
+        self.commit_cache_nanos
+            .fetch_add(stats.commit_cache_nanos, Ordering::Relaxed);
+        self.db_write_nanos
+            .fetch_add(stats.db_write_nanos, Ordering::Relaxed);
+        self.cache_inserts
+            .fetch_add(stats.cache_inserts, Ordering::Relaxed);
+        self.cache_evictions
+            .fetch_add(stats.cache_evictions, Ordering::Relaxed);
+        self.cache_bypasses
+            .fetch_add(stats.cache_bypasses, Ordering::Relaxed);
+        self.apply_windows.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Runtime-tunable copy of the production pipeline constants, so the bench can
 /// sweep them without a rebuild. Defaults mirror `pipeline.rs`.
 #[derive(Debug, Clone, Copy)]
@@ -488,6 +550,13 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
             db_nanos: 0,
             pending_hits: 0,
             cache_hits: 0,
+            lookup_nanos: 0,
+            commit_cache_nanos: 0,
+            db_write_nanos: 0,
+            cache_inserts: 0,
+            cache_evictions: 0,
+            cache_bypasses: 0,
+            apply_windows: 0,
             stages,
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
@@ -539,14 +608,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
 
     // Stage accumulators, shared across worker + consumer threads.
     let parse_wall = Arc::new(AtomicU64::new(0)); // ns
-    let utxo_wall = Arc::new(AtomicU64::new(0));
-    let sink_wall = Arc::new(AtomicU64::new(0));
-    let blocks_done = Arc::new(AtomicU64::new(0));
-    let missing_utxos = Arc::new(AtomicU64::new(0));
-    let db_lookups = Arc::new(AtomicU64::new(0));
-    let db_nanos = Arc::new(AtomicU64::new(0));
-    let pending_hits = Arc::new(AtomicU64::new(0));
-    let cache_hits = Arc::new(AtomicU64::new(0));
+    let counters = Arc::new(BenchCounters::default());
     // Per-block samples for the latency distribution. Only populated on the
     // consumer thread, so a plain Vec behind a mutex would do; we keep them
     // in the closure and return them with the join handle.
@@ -596,14 +658,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
     // any); `None` when this mode spawns no consumer thread at all.
     let abort: Option<anyhow::Error> = if do_parse_stages {
         let (tx, rx) = crossbeam_channel::bounded::<WorkItem>(tuning.channel_depth);
-        let parsed = Arc::clone(&blocks_done);
-        let missing = Arc::clone(&missing_utxos);
-        let db_lookups_c = Arc::clone(&db_lookups);
-        let db_nanos_c = Arc::clone(&db_nanos);
-        let pending_hits_c = Arc::clone(&pending_hits);
-        let cache_hits_c = Arc::clone(&cache_hits);
-        let sink_wall_c = Arc::clone(&sink_wall);
-        let utxo_wall_c = Arc::clone(&utxo_wall);
+        let counters_c = Arc::clone(&counters);
         let utxo_c = utxo.clone();
         // Only allocate an output directory when a sink will actually write
         // into it. `parse`/`drain`/`utxo` never push rows, and creating a
@@ -636,14 +691,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
                 sink_cfg,
                 &out_dir,
                 utxo_c.as_deref(),
-                &parsed,
-                &missing,
-                &db_lookups_c,
-                &db_nanos_c,
-                &pending_hits_c,
-                &cache_hits_c,
-                &sink_wall_c,
-                &utxo_wall_c,
+                &counters_c,
                 &progress_c,
                 Some(&reorder_c),
                 Some(&next_h_c),
@@ -752,10 +800,10 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
     progress.finish_and_clear();
 
     let parse_ns = parse_wall.load(Ordering::Relaxed);
-    let utxo_ns = utxo_wall.load(Ordering::Relaxed);
-    let sink_ns = sink_wall.load(Ordering::Relaxed);
-    let blocks = blocks_done.load(Ordering::Relaxed);
-    let missing = missing_utxos.load(Ordering::Relaxed);
+    let utxo_ns = counters.utxo_wall.load(Ordering::Relaxed);
+    let sink_ns = counters.sink_wall.load(Ordering::Relaxed);
+    let blocks = counters.blocks_done.load(Ordering::Relaxed);
+    let missing = counters.missing_utxos.load(Ordering::Relaxed);
 
     // Parse runs on N workers in parallel and is interleaved with the
     // ordered consumer. We therefore report parse as the *sum of per-block
@@ -834,6 +882,12 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
                     .into_iter()
                     .map(|(name, value)| RocksDbProperty { name, value })
                     .collect();
+                // Parsed counter breakdown from `rocksdb.options-statistics`
+                // (block cache data/index/filter hits, bloom usefulness, LSM
+                // level hits, bytes read/written).
+                for (name, value) in u.statistics_counters() {
+                    props.push(RocksDbProperty { name, value });
+                }
                 // Statistics were enabled by open_statistics, so any stall
                 // lines are real. Surface them as their own entry so the
                 // report distinguishes "no stalls" from "not measured".
@@ -862,10 +916,17 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         ),
         peak_rss_mb: peak_rss_kb() as f64 / 1024.0,
         missing_utxos: missing,
-        db_lookups: db_lookups.load(Ordering::Relaxed),
-        db_nanos: db_nanos.load(Ordering::Relaxed),
-        pending_hits: pending_hits.load(Ordering::Relaxed),
-        cache_hits: cache_hits.load(Ordering::Relaxed),
+        db_lookups: counters.db_lookups.load(Ordering::Relaxed),
+        db_nanos: counters.db_nanos.load(Ordering::Relaxed),
+        pending_hits: counters.pending_hits.load(Ordering::Relaxed),
+        cache_hits: counters.cache_hits.load(Ordering::Relaxed),
+        lookup_nanos: counters.lookup_nanos.load(Ordering::Relaxed),
+        commit_cache_nanos: counters.commit_cache_nanos.load(Ordering::Relaxed),
+        db_write_nanos: counters.db_write_nanos.load(Ordering::Relaxed),
+        cache_inserts: counters.cache_inserts.load(Ordering::Relaxed),
+        cache_evictions: counters.cache_evictions.load(Ordering::Relaxed),
+        cache_bypasses: counters.cache_bypasses.load(Ordering::Relaxed),
+        apply_windows: counters.apply_windows.load(Ordering::Relaxed),
         stages,
         parse_latency: LatencyReport::from_samples(parse_samples),
         utxo_latency: LatencyReport::from_samples(utxo_samples),
@@ -1175,12 +1236,18 @@ impl Drop for OomWatchdog {
 
 /// The ordered consumer.
 ///
-/// Returns the per-block `apply_block` durations in nanoseconds, so the
-/// caller can report percentiles. `do_utxo` controls whether the store is
-/// consulted; `do_fees` whether fees are written back into the rows (requires
-/// `do_utxo`); `do_sink` whether Parquet rows are built. `reorder_depth` is
-/// the shared watermark counter the workers spin on; the consumer owns the
-/// increment/decrement side of that contract.
+/// Mirrors `pipeline::consume_ordered`: drains contiguous ready blocks into a
+/// lookahead window up to [`DEFAULT_UTXO_WINDOW_BLOCKS`] and applies the whole
+/// window via [`UtxoStore::apply_window_in_place`], so cross-block spends
+/// within the window cancel in RAM and all DB lookups across the window share a
+/// single sorted `batched_multi_get_cf_opt` call and one RocksDB `WriteBatch`.
+///
+/// Returns per-block `apply_window` durations (amortized across the window) in
+/// nanoseconds, so the caller can report percentiles. `do_utxo` controls
+/// whether the store is consulted; `do_fees` whether fees are written back into
+/// the rows (requires `do_utxo`); `do_sink` whether Parquet rows are built.
+/// `reorder_depth` is the shared watermark counter the workers spin on; the
+/// consumer owns the increment/decrement side of that contract.
 #[allow(clippy::too_many_arguments)]
 fn bench_consume(
     rx: crossbeam_channel::Receiver<WorkItem>,
@@ -1193,14 +1260,7 @@ fn bench_consume(
     sink_cfg: SinkConfig,
     out_dir: &Path,
     utxo: Option<&UtxoStore>,
-    blocks_done: &AtomicU64,
-    missing_utxos: &AtomicU64,
-    db_lookups: &AtomicU64,
-    db_nanos: &AtomicU64,
-    pending_hits: &AtomicU64,
-    cache_hits: &AtomicU64,
-    sink_wall: &AtomicU64,
-    utxo_wall: &AtomicU64,
+    counters: &BenchCounters,
     progress: &ProgressBar,
     // Shared reorder-buffer depth. The consumer increments it on insert and
     // decrements on drain; workers spin while it exceeds `reorder_high`. This
@@ -1234,6 +1294,8 @@ fn bench_consume(
     // block range so the consumer never reallocates on the hot path.
     let cap = (end.saturating_sub(start)) as usize;
     let mut utxo_samples: Vec<u64> = Vec::with_capacity(cap);
+    let mut window: Vec<(u32, bidx_parser::FullBlock)> =
+        Vec::with_capacity(DEFAULT_UTXO_WINDOW_BLOCKS);
 
     while let Ok(item) = rx.recv() {
         match item {
@@ -1247,13 +1309,25 @@ fn bench_consume(
                 anyhow::bail!("bench did not expect a skipped height {height}");
             }
         }
-        while let Some(block) = buffer.remove(&next) {
-            // Drained one from the reorder buffer — release the watermark so a
-            // worker blocked in its spin loop can produce the next block.
-            if let Some(d) = reorder_depth {
-                d.fetch_sub(1, Ordering::Relaxed);
+        loop {
+            window.clear();
+            while window.len() < DEFAULT_UTXO_WINDOW_BLOCKS && (next + window.len() as u32) < end {
+                let target_h = next + window.len() as u32;
+                let Some(block) = buffer.remove(&target_h) else {
+                    break;
+                };
+                window.push((target_h, block));
             }
-            // Poll the RSS watchdog once per block (a relaxed atomic load).
+            if window.is_empty() {
+                break;
+            }
+            let drained_n = window.len();
+            // Drained from the reorder buffer — release the watermark so workers
+            // blocked in their spin loop can produce the next blocks.
+            if let Some(d) = reorder_depth {
+                d.fetch_sub(drained_n, Ordering::Relaxed);
+            }
+            // Poll the RSS watchdog once per window (a relaxed atomic load).
             // Soft stage first, on the rising edge only (see the production
             // consumer for why): shed cache memory so the hard ceiling is not
             // reached. Hard stage second: abort only if it was anyway.
@@ -1269,64 +1343,73 @@ fn bench_consume(
                     return Err(w.tripped_error());
                 }
             }
-            if sink.is_some() {
-                let wanted_part = next / blocks_per_part;
-                if wanted_part != part_id {
-                    let s = sink.take().expect("sink present");
-                    s.finish()?;
-                    part_id = wanted_part;
-                    sink = Some(ParquetSink::create(out_dir, part_id, sink_cfg)?);
-                }
-            }
 
-            let mut block = block;
             if do_utxo {
                 if let Some(u) = utxo {
                     let t0 = std::time::Instant::now();
-                    let stats = u.apply_block_in_place(
-                        next,
-                        &mut block.block_row,
-                        &mut block.txs,
-                        &mut block.inputs,
-                        &block.outputs,
-                    )?;
+                    let stats = {
+                        let mut refs: Vec<WindowBlock<'_>> = window
+                            .iter_mut()
+                            .map(|(h, blk)| WindowBlock {
+                                height: *h,
+                                block_row: &mut blk.block_row,
+                                txs: &mut blk.txs,
+                                inputs: &mut blk.inputs,
+                                outputs: &blk.outputs,
+                            })
+                            .collect();
+                        u.apply_window_in_place(&mut refs)?
+                    };
                     let dt = t0.elapsed().as_nanos() as u64;
-                    utxo_wall.fetch_add(dt, Ordering::Relaxed);
-                    utxo_samples.push(dt);
-                    missing_utxos.fetch_add(stats.missing, Ordering::Relaxed);
-                    db_lookups.fetch_add(stats.db_lookups, Ordering::Relaxed);
-                    db_nanos.fetch_add(stats.db_nanos, Ordering::Relaxed);
-                    pending_hits.fetch_add(stats.pending_hits, Ordering::Relaxed);
-                    cache_hits.fetch_add(stats.cache_hits, Ordering::Relaxed);
+                    counters.record_window(&stats, dt);
+                    let per_block_dt = dt / (drained_n as u64).max(1);
+                    for _ in 0..drained_n {
+                        utxo_samples.push(per_block_dt);
+                    }
                     if !do_fees {
-                        for tx in &mut block.txs {
-                            tx.fee = 0;
+                        for (_, block) in &mut window {
+                            for tx in &mut block.txs {
+                                tx.fee = 0;
+                            }
+                            block.block_row.total_fee = 0;
                         }
-                        block.block_row.total_fee = 0;
                     }
                 }
             }
 
-            if let Some(sink) = sink.as_mut() {
-                let t0 = std::time::Instant::now();
-                sink.push_block_rows(
-                    &block.block_row,
-                    &block.txs,
-                    &block.inputs,
-                    &block.outputs,
-                    &block.witnesses,
-                )?;
-                sink_wall.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
+            for (h, block) in window.drain(..) {
+                if sink.is_some() {
+                    let wanted_part = h / blocks_per_part;
+                    if wanted_part != part_id {
+                        let s = sink.take().expect("sink present");
+                        s.finish()?;
+                        part_id = wanted_part;
+                        sink = Some(ParquetSink::create(out_dir, part_id, sink_cfg)?);
+                    }
+                }
+                if let Some(sink) = sink.as_mut() {
+                    let t0 = std::time::Instant::now();
+                    sink.push_block_rows(
+                        &block.block_row,
+                        &block.txs,
+                        &block.inputs,
+                        &block.outputs,
+                        &block.witnesses,
+                    )?;
+                    counters
+                        .sink_wall
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
 
-            blocks_done.fetch_add(1, Ordering::Relaxed);
-            progress.inc(1);
-            next += 1;
-            // Publish the new target so the worker that produces it stops
-            // being parked (and any worker parked on the old target resumes
-            // once the buffer drains below the watermark).
-            if let Some(n) = next_height {
-                n.store(next, Ordering::Relaxed);
+                counters.blocks_done.fetch_add(1, Ordering::Relaxed);
+                progress.inc(1);
+                next = h + 1;
+                // Publish the new target so the worker that produces it stops
+                // being parked (and any worker parked on the old target resumes
+                // once the buffer drains below the watermark).
+                if let Some(n) = next_height {
+                    n.store(next, Ordering::Relaxed);
+                }
             }
             if next >= end {
                 if let Some(s) = sink.take() {
@@ -1394,6 +1477,81 @@ fn cache_hits_line(cache_hits: u64) -> Option<String> {
     }
 }
 
+/// Format the `utxo_apply` sub-phase breakdown line when any sub-phase timing
+/// was recorded (so `headers`/`parse`/`drain` modes do not print noisy zeros).
+fn apply_breakdown_line(r: &TrialReport, apply_ns: u64) -> Option<String> {
+    if apply_ns == 0 || (r.lookup_nanos == 0 && r.commit_cache_nanos == 0 && r.db_write_nanos == 0)
+    {
+        return None;
+    }
+    let pct = |ns: u64| 100.0 * ns as f64 / apply_ns as f64;
+    let avg_us = if r.db_lookups > 0 {
+        (r.db_nanos as f64 / r.db_lookups as f64) / 1e3
+    } else {
+        0.0
+    };
+    let avg_win = if r.apply_windows > 0 {
+        r.blocks as f64 / r.apply_windows as f64
+    } else {
+        0.0
+    };
+    let cpu_other_ns = apply_ns.saturating_sub(
+        r.lookup_nanos
+            .saturating_add(r.db_nanos)
+            .saturating_add(r.commit_cache_nanos)
+            .saturating_add(r.db_write_nanos),
+    );
+    Some(format!(
+        "utxo apply breakdown: lookup {:.3}s ({:.1}%)  db_get {:.3}s ({:.1}%, {:.1}us/key)  \
+         commit_cache {:.3}s ({:.1}%)  db_write {:.3}s ({:.1}%)  other {:.3}s ({:.1}%)  \
+         avg_window {:.1} blks ({} windows)",
+        r.lookup_nanos as f64 / 1e9,
+        pct(r.lookup_nanos),
+        r.db_nanos as f64 / 1e9,
+        pct(r.db_nanos),
+        avg_us,
+        r.commit_cache_nanos as f64 / 1e9,
+        pct(r.commit_cache_nanos),
+        r.db_write_nanos as f64 / 1e9,
+        pct(r.db_write_nanos),
+        cpu_other_ns as f64 / 1e9,
+        pct(cpu_other_ns),
+        avg_win,
+        r.apply_windows,
+    ))
+}
+
+/// Format the recent-UTXO cache activity line (hits, hit rate of all
+/// non-coinbase inputs, inserts, evictions, and bypasses). Returns `None` when
+/// no cache activity occurred.
+fn cache_activity_line(r: &TrialReport) -> Option<String> {
+    if r.cache_hits == 0 && r.cache_inserts == 0 && r.cache_evictions == 0 && r.cache_bypasses == 0
+    {
+        return None;
+    }
+    let total_inputs = r.db_lookups + r.pending_hits + r.cache_hits;
+    let total_hit_pct = if total_inputs > 0 {
+        100.0 * r.cache_hits as f64 / total_inputs as f64
+    } else {
+        0.0
+    };
+    let post_pending = r.db_lookups + r.cache_hits;
+    let cache_eff_pct = if post_pending > 0 {
+        100.0 * r.cache_hits as f64 / post_pending as f64
+    } else {
+        0.0
+    };
+    Some(format!(
+        "utxo cache: hits {} ({:.1}% of all inputs, {:.1}% of non-pending)  inserts {}  evictions {}  bypasses {}",
+        r.cache_hits,
+        total_hit_pct,
+        cache_eff_pct,
+        r.cache_inserts,
+        r.cache_evictions,
+        r.cache_bypasses,
+    ))
+}
+
 fn print_trial(r: &TrialReport) {
     println!("\n=== trial {} ({}) ===", r.trial, r.mode);
     if !r.complete {
@@ -1433,7 +1591,7 @@ fn print_trial(r: &TrialReport) {
         0.0
     };
     println!(
-        "utxo lookups: {} db / {} pending ({}% db)  db_time: {:.3}s ({:.1}% of apply)",
+        "utxo lookups: {} db / {} pending ({:.2}% db)  db_time: {:.3}s ({:.1}% of apply)",
         r.db_lookups,
         r.pending_hits,
         db_share(r.db_lookups, r.pending_hits),
@@ -1441,6 +1599,12 @@ fn print_trial(r: &TrialReport) {
         share,
     );
     if let Some(line) = cache_hits_line(r.cache_hits) {
+        println!("{line}");
+    }
+    if let Some(line) = cache_activity_line(r) {
+        println!("{line}");
+    }
+    if let Some(line) = apply_breakdown_line(r, apply_ns) {
         println!("{line}");
     }
     println!("stages:");
@@ -2027,7 +2191,7 @@ mod tests {
         out_dir: &Path,
     ) -> ConsumeOutcome {
         use crossbeam_channel::bounded;
-        let (tx, rx) = bounded::<WorkItem>(4);
+        let (tx, rx) = bounded::<WorkItem>(blocks.len().max(4));
         for (h, b) in blocks {
             tx.send(WorkItem::Block {
                 height: h,
@@ -2037,14 +2201,7 @@ mod tests {
         }
         drop(tx);
 
-        let blocks_done = AtomicU64::new(0);
-        let missing = AtomicU64::new(0);
-        let db_lookups = AtomicU64::new(0);
-        let db_nanos = AtomicU64::new(0);
-        let pending_hits = AtomicU64::new(0);
-        let cache_hits = AtomicU64::new(0);
-        let sink_wall = AtomicU64::new(0);
-        let utxo_wall = AtomicU64::new(0);
+        let counters = BenchCounters::default();
         let progress = ProgressBar::new(end as u64);
         // These tests exercise `bench_consume`'s bookkeeping, not the decoded-
         // file path, so the cache points at a throwaway dir and is never read.
@@ -2060,14 +2217,7 @@ mod tests {
             SinkConfig::default(),
             out_dir,
             utxo,
-            &blocks_done,
-            &missing,
-            &db_lookups,
-            &db_nanos,
-            &pending_hits,
-            &cache_hits,
-            &sink_wall,
-            &utxo_wall,
+            &counters,
             &progress,
             None,
             None,
@@ -2077,10 +2227,10 @@ mod tests {
         )
         .unwrap();
         ConsumeOutcome {
-            blocks_done: blocks_done.load(Ordering::Relaxed),
-            missing: missing.load(Ordering::Relaxed),
-            sink_wall: sink_wall.load(Ordering::Relaxed),
-            utxo_wall: utxo_wall.load(Ordering::Relaxed),
+            blocks_done: counters.blocks_done.load(Ordering::Relaxed),
+            missing: counters.missing_utxos.load(Ordering::Relaxed),
+            sink_wall: counters.sink_wall.load(Ordering::Relaxed),
+            utxo_wall: counters.utxo_wall.load(Ordering::Relaxed),
             utxo_samples: us,
         }
     }
@@ -2143,14 +2293,7 @@ mod tests {
         }
         drop(tx);
 
-        let blocks_done = AtomicU64::new(0);
-        let missing = AtomicU64::new(0);
-        let db_lookups = AtomicU64::new(0);
-        let db_nanos = AtomicU64::new(0);
-        let pending_hits = AtomicU64::new(0);
-        let cache_hits = AtomicU64::new(0);
-        let sink_wall = AtomicU64::new(0);
-        let utxo_wall = AtomicU64::new(0);
+        let counters = BenchCounters::default();
         let progress = ProgressBar::new(3);
         let reorder = AtomicUsize::new(0);
         // Deliberately start "waiting" somewhere wrong to prove the consumer
@@ -2168,14 +2311,7 @@ mod tests {
             SinkConfig::default(),
             &out_dir,
             None,
-            &blocks_done,
-            &missing,
-            &db_lookups,
-            &db_nanos,
-            &pending_hits,
-            &cache_hits,
-            &sink_wall,
-            &utxo_wall,
+            &counters,
             &progress,
             Some(&reorder),
             Some(&next_h),
@@ -2185,7 +2321,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(blocks_done.load(Ordering::Relaxed), 3);
+        assert_eq!(counters.blocks_done.load(Ordering::Relaxed), 3);
         // Every inserted block was drained, so the counter must be back at 0.
         assert_eq!(
             reorder.load(Ordering::Relaxed),
@@ -2203,14 +2339,7 @@ mod tests {
         let (tx, rx) = bounded::<WorkItem>(4);
         drop(tx); // Close immediately.
 
-        let blocks_done = AtomicU64::new(0);
-        let missing = AtomicU64::new(0);
-        let db_lookups = AtomicU64::new(0);
-        let db_nanos = AtomicU64::new(0);
-        let pending_hits = AtomicU64::new(0);
-        let cache_hits = AtomicU64::new(0);
-        let sink_wall = AtomicU64::new(0);
-        let utxo_wall = AtomicU64::new(0);
+        let counters = BenchCounters::default();
         let progress = ProgressBar::new(1);
         let out_dir = consume_out_dir("empty");
 
@@ -2225,14 +2354,7 @@ mod tests {
             SinkConfig::default(),
             &out_dir,
             None,
-            &blocks_done,
-            &missing,
-            &db_lookups,
-            &db_nanos,
-            &pending_hits,
-            &cache_hits,
-            &sink_wall,
-            &utxo_wall,
+            &counters,
             &progress,
             None,
             None,
@@ -2265,14 +2387,7 @@ mod tests {
         tx.send(WorkItem::Skipped { height: 0 }).unwrap();
         drop(tx);
 
-        let blocks_done = AtomicU64::new(0);
-        let missing = AtomicU64::new(0);
-        let db_lookups = AtomicU64::new(0);
-        let db_nanos = AtomicU64::new(0);
-        let pending_hits = AtomicU64::new(0);
-        let cache_hits = AtomicU64::new(0);
-        let sink_wall = AtomicU64::new(0);
-        let utxo_wall = AtomicU64::new(0);
+        let counters = BenchCounters::default();
         let progress = ProgressBar::new(1);
         let out_dir = consume_out_dir("skipped");
 
@@ -2287,14 +2402,7 @@ mod tests {
             SinkConfig::default(),
             &out_dir,
             None,
-            &blocks_done,
-            &missing,
-            &db_lookups,
-            &db_nanos,
-            &pending_hits,
-            &cache_hits,
-            &sink_wall,
-            &utxo_wall,
+            &counters,
             &progress,
             None,
             None,
@@ -2657,14 +2765,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        let blocks_done = AtomicU64::new(0);
-        let missing = AtomicU64::new(0);
-        let db_lookups = AtomicU64::new(0);
-        let db_nanos = AtomicU64::new(0);
-        let pending_hits = AtomicU64::new(0);
-        let cache_hits = AtomicU64::new(0);
-        let sink_wall = AtomicU64::new(0);
-        let utxo_wall = AtomicU64::new(0);
+        let counters = BenchCounters::default();
         let progress = ProgressBar::new(1);
         // Limit of 1 KiB guarantees it trips on its first poll.
         let watchdog = OomWatchdog::start(1);
@@ -2685,14 +2786,7 @@ mod tests {
             SinkConfig::default(),
             &out_dir,
             Some(&store),
-            &blocks_done,
-            &missing,
-            &db_lookups,
-            &db_nanos,
-            &pending_hits,
-            &cache_hits,
-            &sink_wall,
-            &utxo_wall,
+            &counters,
             &progress,
             None,
             None,
@@ -2703,7 +2797,7 @@ mod tests {
         .unwrap_err();
         assert!(e.to_string().contains("watchdog"), "got {e}");
         assert_eq!(
-            blocks_done.load(Ordering::Relaxed),
+            counters.blocks_done.load(Ordering::Relaxed),
             0,
             "must abort before applying"
         );
@@ -2868,6 +2962,13 @@ mod tests {
             db_nanos: 0,
             pending_hits: 0,
             cache_hits: 0,
+            lookup_nanos: 0,
+            commit_cache_nanos: 0,
+            db_write_nanos: 0,
+            cache_inserts: 0,
+            cache_evictions: 0,
+            cache_bypasses: 0,
+            apply_windows: 0,
             stages: vec![],
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
@@ -2925,6 +3026,13 @@ mod tests {
             db_nanos: 0,
             pending_hits: 0,
             cache_hits: 0,
+            lookup_nanos: 0,
+            commit_cache_nanos: 0,
+            db_write_nanos: 0,
+            cache_inserts: 0,
+            cache_evictions: 0,
+            cache_bypasses: 0,
+            apply_windows: 0,
             stages: vec![],
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
@@ -3038,6 +3146,13 @@ mod tests {
             db_nanos: 0,
             pending_hits: 0,
             cache_hits: 0,
+            lookup_nanos: 0,
+            commit_cache_nanos: 0,
+            db_write_nanos: 0,
+            cache_inserts: 0,
+            cache_evictions: 0,
+            cache_bypasses: 0,
+            apply_windows: 0,
             stages: vec![
                 StageReport {
                     name: "header_pass",
@@ -3089,6 +3204,13 @@ mod tests {
             db_nanos: 0,
             pending_hits: 0,
             cache_hits: 0,
+            lookup_nanos: 0,
+            commit_cache_nanos: 0,
+            db_write_nanos: 0,
+            cache_inserts: 0,
+            cache_evictions: 0,
+            cache_bypasses: 0,
+            apply_windows: 0,
             stages: vec![StageReport {
                 name: "header_pass",
                 wall_secs: 1.0,
@@ -3390,6 +3512,13 @@ mod tests {
             db_nanos: 500,
             pending_hits: 1,
             cache_hits: 5,
+            lookup_nanos: 100,
+            commit_cache_nanos: 200,
+            db_write_nanos: 300,
+            cache_inserts: 10,
+            cache_evictions: 2,
+            cache_bypasses: 1,
+            apply_windows: 2,
             stages: vec![StageReport {
                 name: "utxo_apply",
                 wall_secs: 0.5,
@@ -3405,5 +3534,79 @@ mod tests {
             planned_blocks: 10,
         };
         print_trial(&t);
+    }
+
+    #[test]
+    fn breakdown_and_cache_activity_lines_handle_zero_and_nonzero_cases() {
+        let mut t = TrialReport {
+            trial: 0,
+            mode: BenchMode::Utxo,
+            blocks: 16,
+            blocks_per_sec: 1.0,
+            blocks_per_sec_ex_header: 1.0,
+            user_cpu_secs: 0.1,
+            peak_rss_mb: 8.0,
+            missing_utxos: 0,
+            db_lookups: 0,
+            db_nanos: 0,
+            pending_hits: 0,
+            cache_hits: 0,
+            lookup_nanos: 0,
+            commit_cache_nanos: 0,
+            db_write_nanos: 0,
+            cache_inserts: 0,
+            cache_evictions: 0,
+            cache_bypasses: 0,
+            apply_windows: 0,
+            stages: vec![],
+            parse_latency: LatencyReport::default(),
+            utxo_latency: LatencyReport::default(),
+            rocksdb: Vec::new(),
+            complete: true,
+            error: None,
+            last_height: 16,
+            planned_blocks: 16,
+        };
+        assert!(apply_breakdown_line(&t, 0).is_none());
+        assert!(apply_breakdown_line(&t, 1_000).is_none());
+        assert!(cache_activity_line(&t).is_none());
+
+        // Nonzero timing with 0 db_lookups and 0 apply_windows exercises the
+        // zero-denominator fallbacks inside `apply_breakdown_line`.
+        t.lookup_nanos = 200;
+        let line0 = apply_breakdown_line(&t, 1_000).unwrap();
+        assert!(line0.contains("0.0us/key"), "got {line0}");
+        assert!(line0.contains("avg_window 0.0 blks"), "got {line0}");
+
+        // Nonzero inserts with 0 inputs exercises the zero-denominator
+        // fallbacks inside `cache_activity_line`.
+        t.cache_inserts = 5;
+        let cline0 = cache_activity_line(&t).unwrap();
+        assert!(cline0.contains("inserts 5"), "got {cline0}");
+        assert!(cline0.contains("0.0% of all inputs"), "got {cline0}");
+
+        // Nonzero pending_hits only (post_pending == 0, total_inputs > 0).
+        t.pending_hits = 4;
+        let cline1 = cache_activity_line(&t).unwrap();
+        assert!(cline1.contains("0.0% of non-pending"), "got {cline1}");
+
+        // Full populated case.
+        t.db_lookups = 2;
+        t.db_nanos = 4_000;
+        t.cache_hits = 6;
+        t.commit_cache_nanos = 300;
+        t.db_write_nanos = 100;
+        t.cache_evictions = 2;
+        t.cache_bypasses = 1;
+        t.apply_windows = 2;
+        let line1 = apply_breakdown_line(&t, 10_000).unwrap();
+        assert!(line1.contains("2.0us/key"), "got {line1}");
+        assert!(
+            line1.contains("avg_window 8.0 blks (2 windows)"),
+            "got {line1}"
+        );
+        let cline2 = cache_activity_line(&t).unwrap();
+        assert!(cline2.contains("50.0% of all inputs"), "got {cline2}");
+        assert!(cline2.contains("75.0% of non-pending"), "got {cline2}");
     }
 }
