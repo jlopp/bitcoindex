@@ -833,16 +833,25 @@ impl ChLoader {
             ));
         }
 
-        for mut sink in [state.addr_sink, state.sh_sink] {
-            if let Some((child, stdin)) = sink.take() {
-                drop(stdin);
-                let out = child.wait_with_output()?;
-                if !out.status.success() {
-                    kill_sink(&mut None);
-                    return Err(LoadError::Client(
-                        String::from_utf8_lossy(&out.stderr).into_owned(),
-                    ));
-                }
+        let mut addr_sink = state.addr_sink;
+        let mut sh_sink = state.sh_sink;
+        if let Some((child, stdin)) = addr_sink.take() {
+            drop(stdin);
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                kill_sink(&mut sh_sink);
+                return Err(LoadError::Client(
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                ));
+            }
+        }
+        if let Some((child, stdin)) = sh_sink.take() {
+            drop(stdin);
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                return Err(LoadError::Client(
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                ));
             }
         }
         Ok((state.addr_inserted, state.sh_inserted))
@@ -2400,6 +2409,14 @@ mod tests {
                      exit 0\n",
                     data.display()
                 ),
+                "ap_eof_fail" => format!(
+                    "#!/bin/sh\n\
+                     for a in \"$@\"; do case \"$a\" in --query=*SELECT*DISTINCT*FORMAT*RowBinary*) cat '{}'; exit 0;; esac; done\n\
+                     for a in \"$@\"; do case \"$a\" in --query=*INSERT*address_prefix*) cat >/dev/null; echo 'ap sink died' >&2; exit 1;; esac; done\n\
+                     for a in \"$@\"; do case \"$a\" in --query=*INSERT*FORMAT*RowBinary*) cat >/dev/null; exit 0;; esac; done\n\
+                     exit 0\n",
+                    data.display()
+                ),
                 "ap_pipe_fail" => format!(
                     "#!/bin/sh\n\
                      for a in \"$@\"; do case \"$a\" in --query=*SELECT*DISTINCT*FORMAT*RowBinary*) cat '{}'; exit 0;; esac; done\n\
@@ -2498,7 +2515,7 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}.bin", src_fail.display()));
         let _ = std::fs::remove_file(&src_fail);
 
-        // Sink non-zero exit at EOF.
+        // Sink non-zero exit at EOF (`scripthash_map` second sink, and `address_prefix` first sink).
         let sink_fail = write_bin_src("sink-fail", &three_rows, "sink_fail");
         assert!(matches!(
             loader_with(sink_fail.clone()).rebuild_address_and_scripthash_par(
@@ -2509,6 +2526,17 @@ mod tests {
         ));
         let _ = std::fs::remove_file(format!("{}.bin", sink_fail.display()));
         let _ = std::fs::remove_file(&sink_fail);
+
+        let ap_eof_fail = write_bin_src("ap-eof-fail", &three_rows, "ap_eof_fail");
+        assert!(matches!(
+            loader_with(ap_eof_fail.clone()).rebuild_address_and_scripthash_par(
+                |_, _| Some("1x".into()),
+                |_, h| Some(*h),
+            ),
+            Err(LoadError::Client(m)) if m.contains("ap sink died")
+        ));
+        let _ = std::fs::remove_file(format!("{}.bin", ap_eof_fail.display()));
+        let _ = std::fs::remove_file(&ap_eof_fail);
 
         // Broken pipe on address_prefix and scripthash_map sinks (>64 KiB).
         let mut big = Vec::with_capacity(33 * 1500);

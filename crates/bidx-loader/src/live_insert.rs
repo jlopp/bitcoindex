@@ -27,9 +27,23 @@ pub const BULK_PIPE_FLUSH_BYTES: usize = 8 << 20;
 struct Pipe {
     table: &'static str,
     child: Child,
-    stdin: ChildStdin,
+    /// `Option` so `finish` can drop the stdin handle before calling
+    /// `wait_with_output`, while `Drop` still reaps any un-waited child on an
+    /// early error path.
+    stdin: Option<ChildStdin>,
     /// Rows buffered prior to writing to `stdin` on `flush`.
     buf: Vec<u8>,
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        // Close stdin first so an un-reaped child sees EOF, then kill + wait
+        // so failed `open_with_flush_threshold` or `finish` calls never leak
+        // zombie `clickhouse-client` processes.
+        let _ = self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Pipe {
@@ -63,7 +77,7 @@ impl Pipe {
         Ok(Pipe {
             table,
             child,
-            stdin,
+            stdin: Some(stdin),
             buf: Vec::with_capacity(buf_cap),
         })
     }
@@ -74,9 +88,11 @@ impl Pipe {
         if self.buf.is_empty() {
             return Ok(());
         }
-        self.stdin
-            .write_all(&self.buf)
-            .map_err(|e| LoadError::Client(format!("write to {} failed: {e}", self.table)))?;
+        if let Some(stdin) = self.stdin.as_mut() {
+            stdin
+                .write_all(&self.buf)
+                .map_err(|e| LoadError::Client(format!("write to {} failed: {e}", self.table)))?;
+        }
         self.buf.clear();
         Ok(())
     }
@@ -93,13 +109,17 @@ impl Pipe {
     fn finish(mut self) -> Result<(), LoadError> {
         self.flush()?;
         // Drop the stdin handle so the client sees EOF and finishes the insert.
-        drop(self.stdin);
-        let out = self.child.wait_with_output()?;
-        if !out.status.success() {
+        drop(self.stdin.take());
+        let mut stderr_buf = Vec::new();
+        if let Some(mut err_pipe) = self.child.stderr.take() {
+            let _ = std::io::Read::read_to_end(&mut err_pipe, &mut stderr_buf);
+        }
+        let status = self.child.wait()?;
+        if !status.success() {
             return Err(LoadError::Client(format!(
                 "insert into {} failed: {}",
                 self.table,
-                String::from_utf8_lossy(&out.stderr)
+                String::from_utf8_lossy(&stderr_buf)
             )));
         }
         Ok(())

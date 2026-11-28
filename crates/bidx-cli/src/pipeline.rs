@@ -455,6 +455,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     // can poll it. `Arc` because the consumer thread needs its own handle;
     // the original binding keeps it alive for the whole run.
     let watchdog = Arc::new(crate::bench::OomWatchdog::start(planned.ceiling_kb));
+    let consumer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let consumer = std::thread::spawn({
         let progress = progress.clone();
         let parsed = Arc::clone(&parsed);
@@ -468,7 +469,9 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         let block_recycle_tx = block_recycle_tx.clone();
         let utxo = Arc::clone(&utxo);
         let stats_interval = cfg.stats_interval;
+        let consumer_done = Arc::clone(&consumer_done);
         move || -> Result<()> {
+            let _done = DoneGuard(&consumer_done);
             consume_ordered(
                 rx,
                 start,
@@ -504,6 +507,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         capture_witness: cfg.capture_witness,
     };
     let watchdog_w = Arc::clone(&watchdog);
+    let consumer_done_w = Arc::clone(&consumer_done);
 
     let num_workers = pool.current_num_threads();
     let parse_result: Result<()> = pool.install(|| {
@@ -513,41 +517,50 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                 let cache = file_cache.clone();
                 let tx = tx.clone();
                 let recycle_rx = block_recycle_rx.clone();
-                loop {
-                    let height = height_cursor.fetch_add(1, Ordering::Relaxed);
-                    if height >= end {
-                        return Ok(());
-                    }
-                    wait_for_consumer(
-                        height,
-                        REORDER_HIGH,
-                        &next_height_w,
-                        &reorder_depth_w,
-                        &watchdog_w,
-                    )?;
-                    let hash = index_for_workers.block_hashes[height as usize];
-                    // Skip orphaned (stale / side-chain) blocks before touching
-                    // `BlkFile` I/O — `hash` was already computed in the header pass.
-                    if let Some(orphans) = &orphan_blocks {
-                        if orphans.contains(&hash) {
-                            orphans_skipped.fetch_add(1, Ordering::Relaxed);
-                            send_work_item(&tx, WorkItem::Skipped { height }, &watchdog_w)?;
-                            continue;
+                let r = (|| -> Result<()> {
+                    loop {
+                        let height = height_cursor.fetch_add(1, Ordering::Relaxed);
+                        if height >= end {
+                            return Ok(());
                         }
+                        wait_for_consumer(
+                            height,
+                            REORDER_HIGH,
+                            &next_height_w,
+                            &reorder_depth_w,
+                            &watchdog_w,
+                            &consumer_done_w,
+                        )?;
+                        let hash = index_for_workers.block_hashes[height as usize];
+                        // Skip orphaned (stale / side-chain) blocks before touching
+                        // `BlkFile` I/O — `hash` was already computed in the header pass.
+                        if let Some(orphans) = &orphan_blocks {
+                            if orphans.contains(&hash) {
+                                orphans_skipped.fetch_add(1, Ordering::Relaxed);
+                                send_work_item(&tx, WorkItem::Skipped { height }, &watchdog_w)?;
+                                continue;
+                            }
+                        }
+                        let loc = &index_for_workers.by_height[height as usize];
+                        let bytes = cache.block_bytes(loc)?;
+                        let mut header_raw = [0u8; 80];
+                        header_raw.copy_from_slice(&bytes[..80]);
+                        let header = bidx_core::BlockHeader::parse(&header_raw);
+                        let mut block = recycle_rx.try_recv().unwrap_or_default();
+                        parse_block_full_into(
+                            &bytes, height, hash, &header, parse_opts, &mut block,
+                        )?;
+                        // Release the `Arc<BlkFile>` reference before blocking on
+                        // `tx.send` so an evicted 128 MiB file buffer can be freed
+                        // immediately rather than lingering across channel backpressure.
+                        drop(bytes);
+                        send_work_item(&tx, WorkItem::Block { height, block }, &watchdog_w)?;
                     }
-                    let loc = &index_for_workers.by_height[height as usize];
-                    let bytes = cache.block_bytes(loc)?;
-                    let mut header_raw = [0u8; 80];
-                    header_raw.copy_from_slice(&bytes[..80]);
-                    let header = bidx_core::BlockHeader::parse(&header_raw);
-                    let mut block = recycle_rx.try_recv().unwrap_or_default();
-                    parse_block_full_into(&bytes, height, hash, &header, parse_opts, &mut block)?;
-                    // Release the `Arc<BlkFile>` reference before blocking on
-                    // `tx.send` so an evicted 128 MiB file buffer can be freed
-                    // immediately rather than lingering across channel backpressure.
-                    drop(bytes);
-                    send_work_item(&tx, WorkItem::Block { height, block }, &watchdog_w)?;
+                })();
+                if r.is_err() {
+                    consumer_done_w.store(true, Ordering::Relaxed);
                 }
+                r
             })
     });
     // Close the channel so the consumer can terminate.
@@ -792,16 +805,24 @@ impl ThreadFileCache {
 
     /// Proactively evict a completed `blkNNNNN.dat` file as soon as the ordered
     /// consumer finishes applying its highest-height main-chain block.
+    ///
+    /// Lock order is strictly `lru` -> `map` everywhere in [`ThreadFileCache`]
+    /// so concurrent worker promotions and consumer evictions can never
+    /// ABBA-deadlock, and the evicted 128 MiB buffer is dropped outside both
+    /// locks.
     pub(crate) fn evict_file(&self, file_id: u32) {
-        if self.inner.map.write().remove(&file_id).is_some() {
+        let removed = {
             let mut lru = self.inner.lru.lock();
-            if let Some(pos) = lru.iter().position(|&id| id == file_id) {
-                lru.remove(pos);
+            let removed = self.inner.map.write().remove(&file_id);
+            if removed.is_some() {
+                lru.retain(|&id| id != file_id);
+                if self.inner.mru_file_id.load(Ordering::Relaxed) == file_id {
+                    self.inner.mru_file_id.store(u32::MAX, Ordering::Relaxed);
+                }
             }
-            if self.inner.mru_file_id.load(Ordering::Relaxed) == file_id {
-                self.inner.mru_file_id.store(u32::MAX, Ordering::Relaxed);
-            }
-        }
+            removed
+        };
+        drop(removed);
     }
 
     /// Lower the resident-file bound and evict down to it. Called by the
@@ -813,12 +834,12 @@ impl ThreadFileCache {
             return;
         }
         self.inner.capacity.store(capacity, Ordering::Relaxed);
-        let mut lru = self.inner.lru.lock();
-        while lru.len() > capacity {
-            if let Some(old) = lru.pop_front() {
-                self.inner.map.write().remove(&old);
-            }
+        let mut evicted: Vec<Arc<BlkFile>> = Vec::new();
+        {
+            let mut lru = self.inner.lru.lock();
+            Self::evict_excess_locked(&self.inner.map, &mut lru, capacity, &mut evicted);
         }
+        drop(evicted);
     }
 
     /// Raise the resident-file bound back toward the planned cap once memory
@@ -844,29 +865,73 @@ impl ThreadFileCache {
         self.inner.map.read().len()
     }
 
-    fn touch(&self, file_id: u32) {
-        let capacity = self.inner.capacity.load(Ordering::Relaxed);
-        let mut lru = self.inner.lru.lock();
-        // Move `file_id` to the back (most recently used).
-        if let Some(pos) = lru.iter().position(|&id| id == file_id) {
-            lru.remove(pos);
+    fn evict_excess_locked(
+        map_lock: &parking_lot::RwLock<FxHashMap<u32, Arc<BlkFile>>>,
+        lru: &mut std::collections::VecDeque<u32>,
+        capacity: usize,
+        evicted: &mut Vec<Arc<BlkFile>>,
+    ) {
+        if lru.len() <= capacity {
+            return;
         }
-        lru.push_back(file_id);
-        self.inner.mru_file_id.store(file_id, Ordering::Relaxed);
-        // Evict oldest if over capacity.
+        let mut map = map_lock.write();
         while lru.len() > capacity {
             if let Some(old) = lru.pop_front() {
-                if old != file_id {
-                    self.inner.map.write().remove(&old);
-                }
+                evicted.extend(map.remove(&old));
             }
         }
     }
 
+    /// Promote an already-resident `file_id` to MRU on a cache hit.
+    ///
+    /// Must only be called *after* releasing `map.read()`. If `file_id` was
+    /// concurrently evicted before `lru` was acquired, `position` is `None` and
+    /// `lru` is left untouched so a ghost ID is never re-inserted without a
+    /// matching `map` entry.
+    fn touch_hit(&self, file_id: u32) {
+        let capacity = self.inner.capacity.load(Ordering::Relaxed);
+        let mut evicted: Vec<Arc<BlkFile>> = Vec::new();
+        {
+            let mut lru = self.inner.lru.lock();
+            if let Some(pos) = lru.iter().position(|&id| id == file_id) {
+                lru.remove(pos);
+                lru.push_back(file_id);
+                self.inner.mru_file_id.store(file_id, Ordering::Relaxed);
+                Self::evict_excess_locked(&self.inner.map, &mut lru, capacity, &mut evicted);
+            }
+        }
+        drop(evicted);
+    }
+
+    /// Atomically publish a newly opened `BlkFile` into `map`, record it as MRU
+    /// in `lru`, and evict any overflow under a single `lru` -> `map.write()`
+    /// critical section so no reader can observe `file_id` in `map` before its
+    /// LRU state and capacity bound are consistent.
+    fn insert_miss(&self, file_id: u32, bf: Arc<BlkFile>) {
+        let capacity = self.inner.capacity.load(Ordering::Relaxed);
+        let mut evicted: Vec<Arc<BlkFile>> = Vec::new();
+        {
+            let mut lru = self.inner.lru.lock();
+            let prev = self.inner.map.write().insert(file_id, bf);
+            evicted.extend(prev);
+            lru.retain(|&id| id != file_id);
+            lru.push_back(file_id);
+            self.inner.mru_file_id.store(file_id, Ordering::Relaxed);
+            Self::evict_excess_locked(&self.inner.map, &mut lru, capacity, &mut evicted);
+        }
+        drop(evicted);
+    }
+
     fn get_file(&self, file_id: u32) -> Result<Arc<BlkFile>> {
-        if let Some(bf) = self.inner.map.read().get(&file_id).cloned() {
+        // Bind `cached` in a standalone statement so the `map.read()` guard is
+        // dropped *before* entering `if let` (`touch_hit` acquires `lru` and
+        // may acquire `map.write()`). In Rust 2021, a temporary in an `if let`
+        // scrutinee lives for the entire `if` block, which self-deadlocked when
+        // `touch` needed `map.write()` to evict an overflowed file.
+        let cached = self.inner.map.read().get(&file_id).cloned();
+        if let Some(bf) = cached {
             if self.inner.mru_file_id.load(Ordering::Relaxed) != file_id {
-                self.touch(file_id);
+                self.touch_hit(file_id);
             }
             return Ok(bf);
         }
@@ -889,8 +954,7 @@ impl ThreadFileCache {
                 BlkFile::open_with_key_hint(&path, file_id, self.inner.xor_key, hint)
                     .map_err(|e| e.to_string())?,
             );
-            self.inner.map.write().insert(file_id, Arc::clone(&bf));
-            self.touch(file_id);
+            self.insert_miss(file_id, Arc::clone(&bf));
             Ok(bf)
         });
         self.inner.inflight.lock().remove(&file_id);
@@ -907,6 +971,16 @@ impl ThreadFileCache {
     }
 }
 
+/// Sets an `AtomicBool` to `true` on drop (both normal return and unwind) so
+/// parked sibling workers in [`wait_for_consumer`] always wake on early abort.
+pub(crate) struct DoneGuard<'a>(pub(crate) &'a std::sync::atomic::AtomicBool);
+
+impl Drop for DoneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Park a parse worker when its assigned `height` runs more than
 /// `reorder_high` blocks ahead of `next_height` (or when the consumer's
 /// reorder buffer is already above `reorder_high`).
@@ -914,13 +988,15 @@ impl ThreadFileCache {
 /// The worker holding `next_height` itself is always exempt (`height ==
 /// next_height` short-circuits), keeping the pipeline deadlock-free while
 /// bounding in-flight `FullBlock`s across workers, channel, and reorder buffer
-/// combined.
+/// combined. Also exits immediately when `consumer_done` is set so a mid-run
+/// consumer or worker abort never leaves sibling workers parked forever.
 pub(crate) fn wait_for_consumer(
     height: u32,
     reorder_high: usize,
     next_height: &AtomicU32,
     reorder_depth: &AtomicUsize,
     watchdog: &crate::bench::OomWatchdog,
+    consumer_done: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     while (height.saturating_sub(next_height.load(Ordering::Relaxed)) as usize > reorder_high
         || reorder_depth.load(Ordering::Relaxed) > reorder_high)
@@ -928,6 +1004,9 @@ pub(crate) fn wait_for_consumer(
     {
         if watchdog.is_tripped() {
             return Err(watchdog.tripped_error());
+        }
+        if consumer_done.load(Ordering::Relaxed) {
+            anyhow::bail!("pipeline aborted while waiting on consumer");
         }
         std::thread::sleep(std::time::Duration::from_micros(50));
     }
@@ -2235,6 +2314,92 @@ mod tests {
     }
 
     #[test]
+    fn thread_file_cache_concurrent_rollover_shrink_and_evict_never_deadlocks() {
+        // Regression test for the height ~455,000 freeze:
+        // 1. Holding `map.read()` in an `if let` scrutinee across `touch`
+        //    self-deadlocked on `map.write()` whenever `lru.len() > capacity`.
+        // 2. Acquiring `map.write()` before `lru.lock()` in `evict_file`
+        //    inverted the `lru` -> `map` lock order used by `touch`/`shrink_to`.
+        // 3. Inserting into `map` before updating `lru` let concurrent hits
+        //    enter `touch` while the cache was transiently over capacity.
+        let n_files = 12u32;
+        let dir = make_many_blk_files(n_files);
+        let cache = ThreadFileCache::with_capacity(&dir, 3);
+        let loc = |file_id: u32| BlockLocation {
+            file_id,
+            offset: 0,
+            record_len: (BLOCK_HEADER_LEN + 1 + 47 + 8) as u32,
+        };
+
+        // Populate 3 files (`[0, 1, 2]`, `mru = 2`).
+        for id in 0..3 {
+            cache.block_bytes(&loc(id)).unwrap();
+        }
+        assert_eq!(cache.resident(), 3);
+
+        // `touch_hit` on a non-resident file (concurrently evicted before `lru`
+        // was locked) must be a no-op and never insert a ghost ID into `lru`.
+        cache.touch_hit(99);
+        assert_eq!(cache.inner.lru.lock().len(), cache.resident());
+
+        // Lower `capacity` atomically, then trigger a `get_file` hit with
+        // `mru_file_id != 0`: previously this self-deadlocked trying to acquire
+        // `map.write()` inside `touch` while still holding `map.read()`.
+        cache.inner.capacity.store(1, Ordering::Relaxed);
+        let blk0 = cache.block_bytes(&loc(0)).unwrap();
+        assert_eq!((&*blk0).len() as u32, loc(0).record_len - 8);
+        assert_eq!(cache.resident(), 1);
+        assert_eq!(cache.inner.lru.lock().len(), 1);
+        drop(blk0);
+
+        // Exercise `evict_file` on MRU, non-MRU, and already-evicted files.
+        cache.grow_to(3);
+        cache.block_bytes(&loc(1)).unwrap();
+        cache.block_bytes(&loc(2)).unwrap();
+        cache.evict_file(1); // non-MRU resident
+        assert_eq!(cache.resident(), 2);
+        cache.evict_file(2); // MRU resident -> resets `mru_file_id`
+        assert_eq!(cache.inner.mru_file_id.load(Ordering::Relaxed), u32::MAX);
+        cache.evict_file(2); // non-resident no-op
+        assert_eq!(cache.resident(), 1);
+
+        // Multi-threaded rollover + concurrent `shrink_to` / `grow_to` /
+        // `evict_file` contention across 8 parse workers + 1 consumer thread.
+        let barrier = Arc::new(std::sync::Barrier::new(9));
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let c = cache.clone();
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    b.wait();
+                    for step in 0..400u32 {
+                        let fid = (step + t) % n_files;
+                        let blk = c.block_bytes(&loc(fid)).unwrap();
+                        assert_eq!((&*blk).len() as u32, loc(fid).record_len - 8);
+                    }
+                });
+            }
+            let c = cache.clone();
+            let b = Arc::clone(&barrier);
+            s.spawn(move || {
+                b.wait();
+                for step in 0..200u32 {
+                    c.shrink_to(1);
+                    c.evict_file(step % n_files);
+                    c.grow_to(4);
+                }
+            });
+        });
+
+        let final_cap = cache.inner.capacity.load(Ordering::Relaxed);
+        let final_lru_len = cache.inner.lru.lock().len();
+        assert_eq!(cache.resident(), final_lru_len);
+        assert!(cache.resident() <= final_cap);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pressure_state_sheds_progressively_and_recovers_toward_planned_caps() {
         // Relief must fire immediately on the rising edge (25% trim), suppress
         // per-block shedding during the 2s cooldown, fire additional steps if
@@ -2367,15 +2532,16 @@ mod tests {
     fn wait_for_consumer_exempts_next_height_spins_until_caught_up_and_aborts_on_trip() {
         let next_h = AtomicU32::new(0);
         let reorder = AtomicUsize::new(0);
+        let done = std::sync::atomic::AtomicBool::new(false);
         let quiet_wd = crate::bench::OomWatchdog::start(u64::MAX);
 
         // Within `reorder_high` window: returns immediately.
-        wait_for_consumer(2, 4, &next_h, &reorder, &quiet_wd).unwrap();
+        wait_for_consumer(2, 4, &next_h, &reorder, &quiet_wd, &done).unwrap();
 
         // Even when `reorder > reorder_high`, the worker holding `next_h` is
         // exempt so the consumer can never deadlock.
         reorder.store(99, Ordering::Relaxed);
-        wait_for_consumer(0, 4, &next_h, &reorder, &quiet_wd).unwrap();
+        wait_for_consumer(0, 4, &next_h, &reorder, &quiet_wd, &done).unwrap();
         reorder.store(0, Ordering::Relaxed);
 
         // Ahead of `next_h + reorder_high`: spins briefly until consumer
@@ -2386,8 +2552,22 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
             next_h_bg.store(10, Ordering::Relaxed);
         });
-        wait_for_consumer(10, 2, &next_h_arc, &reorder, &quiet_wd).unwrap();
+        wait_for_consumer(10, 2, &next_h_arc, &reorder, &quiet_wd, &done).unwrap();
         advancer.join().unwrap();
+
+        // When `consumer_done` flips (`DoneGuard` dropped on consumer/worker
+        // error), parked sibling workers wake immediately instead of spinning
+        // forever.
+        let done_arc = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = Arc::clone(&done_arc);
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _g = DoneGuard(&done_bg);
+        });
+        let done_err =
+            wait_for_consumer(50, 2, &next_h, &reorder, &quiet_wd, &done_arc).unwrap_err();
+        aborter.join().unwrap();
+        assert!(done_err.to_string().contains("aborted"), "got {done_err}");
 
         // When the watchdog trips while parked, returns the watchdog error
         // rather than spinning forever.
@@ -2396,7 +2576,7 @@ mod tests {
         while !tripped_wd.is_tripped() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let err = wait_for_consumer(50, 2, &next_h, &reorder, &tripped_wd).unwrap_err();
+        let err = wait_for_consumer(50, 2, &next_h, &reorder, &tripped_wd, &done).unwrap_err();
         assert!(err.to_string().contains("watchdog"));
     }
 
@@ -3689,5 +3869,55 @@ mod tests {
         let le_from_load: bidx_loader::LoadError =
             ExportLiveUtxoErr::Load(bidx_loader::LoadError::NoClient).into();
         assert!(matches!(le_from_load, bidx_loader::LoadError::NoClient));
+
+        // Exercise worker parse-error abort path in `run_parse`: block 1 has a
+        // truncated body (valid 80-byte header for `build_chain_index`, invalid
+        // tx count / body for `parse_block_full_into`), so `r.is_err()` sets
+        // `consumer_done_w` and returns the parse error cleanly.
+        let bad_dir = std::env::temp_dir().join(format!("bidx-parse-werr-{}", std::process::id()));
+        let bad_out =
+            std::env::temp_dir().join(format!("bidx-parse-werr-out-{}", std::process::id()));
+        let bad_utxo =
+            std::env::temp_dir().join(format!("bidx-parse-werr-utxo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bad_dir);
+        let _ = fs::remove_dir_all(&bad_out);
+        let _ = fs::remove_dir_all(&bad_utxo);
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::create_dir_all(&bad_utxo).unwrap();
+        let mut hdr = [0u8; BLOCK_HEADER_LEN];
+        hdr[0] = 1;
+        let mut raw = Vec::new();
+        // Record payload = 81 bytes: 80-byte header + tx_count=2 with 0 tx bytes!
+        raw.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+        raw.extend_from_slice(&(81u32).to_le_bytes());
+        raw.extend_from_slice(&hdr);
+        raw.push(2u8); // non-zero trailing byte + claims 2 txs with none present
+        fs::write(bad_dir.join("blk00000.dat"), &raw).unwrap();
+        let werr = run_parse(ParseConfig {
+            blocks_dir: bad_dir.clone(),
+            out: bad_out.clone(),
+            utxo: bad_utxo.clone(),
+            start: 0,
+            end: Some(1),
+            blocks_per_part: 10,
+            threads: Some(2),
+            rpc_url: None,
+            rpc_cookie: None,
+            skip_disk_check: true,
+            network: Some(bidx_core::Network::Mainnet),
+            checkpoint_file: Some(bad_utxo.join("ckpts.txt")),
+            orphan_blocks: None,
+            capture_witness: false,
+            block_cache_mb: None,
+            utxo_cache_mb: None,
+            stats_interval: 0,
+            stream_clickhouse: None,
+            rpc_transport: None,
+        })
+        .unwrap_err();
+        assert!(!werr.to_string().is_empty());
+        let _ = fs::remove_dir_all(&bad_dir);
+        let _ = fs::remove_dir_all(&bad_out);
+        let _ = fs::remove_dir_all(&bad_utxo);
     }
 }

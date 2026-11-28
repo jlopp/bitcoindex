@@ -693,7 +693,10 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         let file_cache_start = plan.file_cache_files;
         let stats_interval = cfg.stats_interval;
         let checkpoints_c = Arc::clone(&checkpoints_shared);
+        let consumer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let consumer_done_c = Arc::clone(&consumer_done);
         let consumer = std::thread::spawn(move || -> Result<Vec<u64>> {
+            let _done = crate::pipeline::DoneGuard(&consumer_done_c);
             bench_consume(
                 rx,
                 start,
@@ -732,6 +735,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         let watchdog_w = Arc::clone(&watchdog);
         let reorder_w = Arc::clone(&reorder_depth);
         let next_h_w = Arc::clone(&next_height);
+        let consumer_done_w = Arc::clone(&consumer_done);
         let reorder_high_w = tuning.reorder_high;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(cfg.threads.unwrap_or(0))
@@ -749,39 +753,47 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
                     let cache = file_cache.clone();
                     let tx = tx.clone();
                     let mut local_samples = Vec::new();
-                    loop {
-                        let height = height_cursor.fetch_add(1, Ordering::Relaxed);
-                        if height >= end {
-                            return Ok(local_samples);
+                    let r = (|| -> anyhow::Result<Vec<u64>> {
+                        loop {
+                            let height = height_cursor.fetch_add(1, Ordering::Relaxed);
+                            if height >= end {
+                                return Ok(local_samples);
+                            }
+                            crate::pipeline::wait_for_consumer(
+                                height,
+                                reorder_high_w,
+                                &next_h_w,
+                                &reorder_w,
+                                &watchdog_w,
+                                &consumer_done_w,
+                            )?;
+                            let t = std::time::Instant::now();
+                            let loc = &index_w.by_height[height as usize];
+                            let bytes = cache.block_bytes(loc)?;
+                            let mut header_raw = [0u8; 80];
+                            header_raw.copy_from_slice(&bytes[..80]);
+                            let header = bidx_core::BlockHeader::parse(&header_raw);
+                            let hash = bidx_core::dsha256(&header_raw);
+                            let block = {
+                                let b =
+                                    bidx_parser::parse_block_full(&bytes, height, hash, &header)?;
+                                drop(bytes);
+                                b
+                            };
+                            let dt = t.elapsed().as_nanos() as u64;
+                            parse_wall_w.fetch_add(dt, Ordering::Relaxed);
+                            crate::pipeline::send_work_item(
+                                &tx,
+                                WorkItem::Block { height, block },
+                                &watchdog_w,
+                            )?;
+                            local_samples.push(dt);
                         }
-                        crate::pipeline::wait_for_consumer(
-                            height,
-                            reorder_high_w,
-                            &next_h_w,
-                            &reorder_w,
-                            &watchdog_w,
-                        )?;
-                        let t = std::time::Instant::now();
-                        let loc = &index_w.by_height[height as usize];
-                        let bytes = cache.block_bytes(loc)?;
-                        let mut header_raw = [0u8; 80];
-                        header_raw.copy_from_slice(&bytes[..80]);
-                        let header = bidx_core::BlockHeader::parse(&header_raw);
-                        let hash = bidx_core::dsha256(&header_raw);
-                        let block = {
-                            let b = bidx_parser::parse_block_full(&bytes, height, hash, &header)?;
-                            drop(bytes);
-                            b
-                        };
-                        let dt = t.elapsed().as_nanos() as u64;
-                        parse_wall_w.fetch_add(dt, Ordering::Relaxed);
-                        crate::pipeline::send_work_item(
-                            &tx,
-                            WorkItem::Block { height, block },
-                            &watchdog_w,
-                        )?;
-                        local_samples.push(dt);
+                    })();
+                    if r.is_err() {
+                        consumer_done_w.store(true, Ordering::Relaxed);
                     }
+                    r
                 })
                 .collect();
             chunks.map(|vv| vv.into_iter().flatten().collect())
