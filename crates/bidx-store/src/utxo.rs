@@ -757,6 +757,24 @@ impl RecentUtxoCache {
     }
 }
 
+/// Lightweight point-in-time RocksDB + `RecentUtxoCache` snapshot for periodic
+/// interval checkpoints during long bulk loads. Reads only O(1) internal
+/// counters (no SST/table scans).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RocksDbGauge {
+    pub estimate_num_keys: u64,
+    pub total_sst_bytes: u64,
+    pub pending_compaction_bytes: u64,
+    pub block_cache_capacity: u64,
+    pub block_cache_usage: u64,
+    pub block_cache_pinned_usage: u64,
+    pub level_files: [u64; 7],
+    pub running_compactions: u64,
+    pub recent_cache_entries: usize,
+    pub recent_cache_bytes: usize,
+    pub recent_cache_budget_bytes: usize,
+}
+
 #[inline]
 fn undo_key(height: u32) -> [u8; 4] {
     height.to_be_bytes()
@@ -2405,6 +2423,43 @@ impl UtxoStore {
             .flatten()
             .unwrap_or_default();
         parse_options_statistics(&raw)
+    }
+
+    /// Lightweight O(1) point-in-time snapshot of RocksDB + `RecentUtxoCache`
+    /// gauges for periodic progress checkpoints.
+    pub fn quick_gauge(&self) -> RocksDbGauge {
+        let prop_u64 = |p: &rocksdb::properties::PropName| -> u64 {
+            self.db.property_int_value(p).ok().flatten().unwrap_or(0)
+        };
+        let mut level_files = [0u64; 7];
+        for (level, slot) in level_files.iter_mut().enumerate() {
+            *slot = self
+                .db
+                .property_int_value(rocksdb::properties::num_files_at_level(level))
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+        }
+        let (recent_cache_entries, recent_cache_bytes, recent_cache_budget_bytes) =
+            match self.cache_stats() {
+                Some(cs) => (cs.entries, cs.bytes, cs.budget_bytes),
+                None => (0, 0, 0),
+            };
+        RocksDbGauge {
+            estimate_num_keys: prop_u64(rocksdb::properties::ESTIMATE_NUM_KEYS),
+            total_sst_bytes: prop_u64(rocksdb::properties::TOTAL_SST_FILES_SIZE),
+            pending_compaction_bytes: prop_u64(
+                rocksdb::properties::ESTIMATE_PENDING_COMPACTION_BYTES,
+            ),
+            block_cache_capacity: prop_u64(rocksdb::properties::BLOCK_CACHE_CAPACITY),
+            block_cache_usage: prop_u64(rocksdb::properties::BLOCK_CACHE_USAGE),
+            block_cache_pinned_usage: prop_u64(rocksdb::properties::BLOCK_CACHE_PINNED_USAGE),
+            level_files,
+            running_compactions: prop_u64(rocksdb::properties::NUM_RUNNING_COMPACTIONS),
+            recent_cache_entries,
+            recent_cache_bytes,
+            recent_cache_budget_bytes,
+        }
     }
 
     /// True when this store was opened with RocksDB statistics enabled, i.e.
@@ -4933,6 +4988,17 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
             .unwrap();
         assert_eq!(sn.db_lookups, 1);
         assert_eq!(sn.missing, 1);
+        // Exercise `quick_gauge` on both uncached and cached stores.
+        let g_nc = nc.quick_gauge();
+        assert_eq!(g_nc.recent_cache_budget_bytes, 0);
+        assert_eq!(g_nc.recent_cache_entries, 0);
         let _ = std::fs::remove_dir_all(&dir_nc);
+
+        let dir_g = tmp_path("quick_gauge_cached");
+        let cached = UtxoStore::open_cached(&dir_g, 4 * 1024 * 1024).unwrap();
+        let g_c = cached.quick_gauge();
+        assert!(g_c.recent_cache_budget_bytes >= 4 * 1024 * 1024);
+        assert!(g_c.block_cache_capacity > 0);
+        let _ = std::fs::remove_dir_all(&dir_g);
     }
 }

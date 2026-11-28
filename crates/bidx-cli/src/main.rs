@@ -85,6 +85,7 @@ impl From<ChArgs> for bidx_loader::ChConfig {
 
 mod bench;
 mod diskguard;
+mod interval_stats;
 mod live;
 mod pipeline;
 mod serve;
@@ -228,6 +229,11 @@ enum Cmd {
         /// second copy of the chain on disk.
         #[arg(long)]
         unlink_loaded_parts: bool,
+
+        /// Emit a periodic performance & RocksDB snapshot every N blocks
+        /// (`0` disables periodic output; default `100000`).
+        #[arg(long, default_value_t = interval_stats::DEFAULT_STATS_INTERVAL)]
+        stats_interval: u32,
 
         #[command(flatten)]
         ch: ChArgs,
@@ -475,6 +481,7 @@ fn run(cli: Cli) -> Result<()> {
             index_profile,
             upload,
             unlink_loaded_parts,
+            stats_interval,
             ch,
         } => {
             if stream_clickhouse && direct_clickhouse {
@@ -531,6 +538,7 @@ fn run(cli: Cli) -> Result<()> {
                 capture_witness,
                 block_cache_mb,
                 utxo_cache_mb,
+                stats_interval,
                 stream_clickhouse: stream_ch,
             })?;
         }

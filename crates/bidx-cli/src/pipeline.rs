@@ -13,6 +13,7 @@
 //!     `blocks_per_part` blocks.
 
 use crate::diskguard::{DiskGuardConfig, DiskRecorder, DEFAULT_CHECKPOINT_FILE_NAME};
+use crate::interval_stats::IntervalStatsTracker;
 use anyhow::{Context, Result};
 use bidx_parser::{
     parse_block_full, parse_block_full_into, read_xor_key_from_dir, BlkFile, FullBlock,
@@ -158,6 +159,9 @@ pub struct ParseConfig {
     /// recently created output without a RocksDB lookup at all. Only used in
     /// bulk mode (no undo); live mode ignores it.
     pub utxo_cache_mb: Option<usize>,
+    /// Emit a periodic performance & RocksDB snapshot every N blocks (`0`
+    /// disables periodic output).
+    pub stats_interval: u32,
     /// Optional pipelined ClickHouse part-file loader: drops materialized views
     /// up front, streams each completed Parquet part into ClickHouse while
     /// parsing continues, and rebuilds derived indexes + views at completion.
@@ -463,6 +467,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         let index_for_consumer = Arc::clone(&index);
         let block_recycle_tx = block_recycle_tx.clone();
         let utxo = Arc::clone(&utxo);
+        let stats_interval = cfg.stats_interval;
         move || -> Result<()> {
             consume_ordered(
                 rx,
@@ -481,6 +486,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                 planned.file_cache_files,
                 Some(index_for_consumer.as_ref()),
                 Some(block_recycle_tx),
+                stats_interval,
             )
         }
     });
@@ -1106,14 +1112,19 @@ fn consume_ordered(
     file_cache_start: usize,
     chain_index: Option<&bidx_core::ChainIndex>,
     block_recycle_tx: Option<Sender<FullBlock>>,
+    stats_interval: u32,
 ) -> Result<()> {
     let mut buffer: BTreeMap<u32, FullBlock> = BTreeMap::new();
     let mut skipped_queue: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut next = start;
     next_height.store(next, Ordering::Relaxed);
     let mut pressure = PressureState::new(file_cache_start);
+    let mut interval_stats = IntervalStatsTracker::new(start, stats_interval);
+    let sink_nanos = Arc::new(AtomicU64::new(0));
+    let mut prev_sink_nanos = 0u64;
 
     let (sink_tx, sink_rx) = bounded::<SinkMsg>(SINK_CHANNEL_DEPTH);
+    let sink_nanos_bg = Arc::clone(&sink_nanos);
     let sink_handle = std::thread::spawn(move || -> Result<()> {
         match sink_backend {
             SinkBackend::Parquet {
@@ -1130,9 +1141,10 @@ fn consume_ordered(
                 sink_cfg,
                 part_tx,
                 block_recycle_tx,
+                &sink_nanos_bg,
             ),
             SinkBackend::DirectCh(writer) => {
-                direct_sink_thread_main(sink_rx, writer, block_recycle_tx)
+                direct_sink_thread_main(sink_rx, writer, block_recycle_tx, &sink_nanos_bg)
             }
         }
     });
@@ -1199,6 +1211,7 @@ fn consume_ordered(
                 }
             }
 
+            let t_apply = std::time::Instant::now();
             let stats = {
                 let mut refs: Vec<WindowBlock<'_>> = window
                     .iter_mut()
@@ -1212,6 +1225,8 @@ fn consume_ordered(
                     .collect();
                 utxo.apply_window_in_place(&mut refs)?
             };
+            let apply_dt = t_apply.elapsed().as_nanos() as u64;
+            interval_stats.record_apply(&stats, apply_dt);
             missing_utxos.fetch_add(stats.missing, Ordering::Relaxed);
             if let Some(p) = parsed {
                 p.fetch_add(drained_n as u64, Ordering::Relaxed);
@@ -1226,6 +1241,11 @@ fn consume_ordered(
                 next = h + 1;
                 next_height.store(next, Ordering::Relaxed);
             }
+            let cur_sink_ns = sink_nanos.load(Ordering::Relaxed);
+            let sink_delta = cur_sink_ns.saturating_sub(prev_sink_nanos);
+            prev_sink_nanos = cur_sink_ns;
+            interval_stats.record_blocks(drained_n as u64, sink_delta);
+            interval_stats.maybe_emit(next, Some(utxo), progress);
             if next >= end {
                 break 'consume;
             }
@@ -1283,12 +1303,14 @@ fn sink_thread_main(
     sink_cfg: SinkConfig,
     part_tx: Option<Sender<u32>>,
     block_recycle_tx: Option<Sender<FullBlock>>,
+    sink_nanos: &AtomicU64,
 ) -> Result<()> {
     let mut part_id = start_part;
     let mut sink = ParquetSink::create(out_dir, part_id, sink_cfg)?;
     while let Ok(msg) = rx.recv() {
         match msg {
             SinkMsg::Block { block } => {
+                let t0 = std::time::Instant::now();
                 // Rotate part file at boundaries.
                 let wanted_part = block.block_row.height / blocks_per_part;
                 if wanted_part != part_id {
@@ -1308,6 +1330,7 @@ fn sink_thread_main(
                     &block.outputs,
                     &block.witnesses,
                 )?;
+                sink_nanos.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 recycle_buffers(block, block_recycle_tx.as_ref());
             }
             SinkMsg::Finish => break,
@@ -1329,10 +1352,12 @@ fn direct_sink_thread_main(
     rx: Receiver<SinkMsg>,
     mut writer: bidx_loader::live_insert::LiveChWriter,
     block_recycle_tx: Option<Sender<FullBlock>>,
+    sink_nanos: &AtomicU64,
 ) -> Result<()> {
     while let Ok(msg) = rx.recv() {
         match msg {
             SinkMsg::Block { block } => {
+                let t0 = std::time::Instant::now();
                 writer.write_block(&block.block_row);
                 for r in &block.txs {
                     writer.write_tx(r);
@@ -1349,6 +1374,7 @@ fn direct_sink_thread_main(
                 writer
                     .flush_if_needed()
                     .context("ClickHouse direct RowBinary write failed")?;
+                sink_nanos.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 recycle_buffers(block, block_recycle_tx.as_ref());
             }
             SinkMsg::Finish => break,
@@ -1685,6 +1711,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
         })
@@ -1762,6 +1789,7 @@ mod tests {
             capture_witness: true,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
         })
@@ -1810,6 +1838,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
         })
@@ -1847,6 +1876,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
         })
@@ -1875,6 +1905,7 @@ mod tests {
         let (recycle_tx, recycle_rx) = bounded::<FullBlock>(4);
         let out_for_thread = out.clone();
         let handle = std::thread::spawn(move || {
+            let sink_ns = AtomicU64::new(0);
             sink_thread_main(
                 rx,
                 &out_for_thread,
@@ -1883,6 +1914,7 @@ mod tests {
                 SinkConfig::default(),
                 None,
                 Some(recycle_tx),
+                &sink_ns,
             )
         });
 
@@ -2435,6 +2467,7 @@ mod tests {
             2,
             None,
             None,
+            0,
         )
         .unwrap_err();
         assert!(e1.to_string().contains("channel closed early"), "got {e1}");
@@ -2496,6 +2529,7 @@ mod tests {
             2,
             None,
             None,
+            0,
         )
         .unwrap_err();
         assert!(e2.to_string().contains("watchdog"), "got {e2}");
@@ -2631,6 +2665,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(transport)),
         })
@@ -2692,6 +2727,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
         })
@@ -2730,6 +2766,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
         })
@@ -2790,6 +2827,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(TipsFailRpc { node_tip: 1 })),
         })
@@ -2868,6 +2906,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(NoTipsRpc)),
         })
@@ -2912,6 +2951,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(transport)),
         })
@@ -2997,6 +3037,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(NoOrphanRpc { node_tip: 2 })),
         })
@@ -3062,6 +3103,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
         })
@@ -3162,6 +3204,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader,
                 mode: StreamChMode::ParquetUpload {
@@ -3237,6 +3280,7 @@ mod tests {
             capture_witness: true,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: direct_loader,
                 mode: StreamChMode::DirectRowBinary,
@@ -3293,6 +3337,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
         })
@@ -3322,6 +3367,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
                     bidx_loader::ChConfig::default(),
@@ -3367,6 +3413,7 @@ mod tests {
                 capture_witness: false,
                 block_cache_mb: None,
                 utxo_cache_mb: None,
+                stats_interval: 0,
                 stream_clickhouse: Some(StreamClickHouseConfig {
                     loader: bidx_loader::ChLoader::with_client(
                         bidx_loader::ChConfig::default(),
@@ -3412,6 +3459,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
                     bidx_loader::ChConfig::default(),
@@ -3452,6 +3500,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
                     bidx_loader::ChConfig::default(),
@@ -3490,6 +3539,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
                     bidx_loader::ChConfig::default(),
@@ -3530,6 +3580,7 @@ mod tests {
             capture_witness: false,
             block_cache_mb: None,
             utxo_cache_mb: None,
+            stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
                     bidx_loader::ChConfig::default(),
@@ -3568,8 +3619,18 @@ mod tests {
         })
         .unwrap();
         drop(tx);
-        let e_rot = sink_thread_main(rx, &out_rot, 2, 0, SinkConfig::default(), Some(ptx), None)
-            .unwrap_err();
+        let sink_ns = AtomicU64::new(0);
+        let e_rot = sink_thread_main(
+            rx,
+            &out_rot,
+            2,
+            0,
+            SinkConfig::default(),
+            Some(ptx),
+            None,
+            &sink_ns,
+        )
+        .unwrap_err();
         assert!(e_rot.to_string().contains("stopped early"));
         let _ = fs::remove_dir_all(&out_rot);
 
@@ -3579,8 +3640,17 @@ mod tests {
         let (ptx2, prx2) = bounded::<u32>(1);
         drop(prx2);
         tx2.send(SinkMsg::Finish).unwrap();
-        let e_fin = sink_thread_main(rx2, &out_fin, 2, 0, SinkConfig::default(), Some(ptx2), None)
-            .unwrap_err();
+        let e_fin = sink_thread_main(
+            rx2,
+            &out_fin,
+            2,
+            0,
+            SinkConfig::default(),
+            Some(ptx2),
+            None,
+            &sink_ns,
+        )
+        .unwrap_err();
         assert!(e_fin.to_string().contains("stopped early"));
         let _ = fs::remove_dir_all(&out_fin);
 
@@ -3607,7 +3677,8 @@ mod tests {
         });
         dtx.send(SinkMsg::Block { block: blk }).unwrap();
         dtx.send(SinkMsg::Finish).unwrap();
-        direct_sink_thread_main(drx, writer, Some(rtx)).unwrap();
+        direct_sink_thread_main(drx, writer, Some(rtx), &sink_ns).unwrap();
+        assert!(sink_ns.load(Ordering::Relaxed) > 0);
         assert!(rrx.try_recv().is_ok());
         let _ = fs::remove_file(&w_script);
 

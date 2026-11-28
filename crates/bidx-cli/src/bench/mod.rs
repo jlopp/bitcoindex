@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::interval_stats::{CheckpointReport, IntervalStatsTracker, DEFAULT_STATS_INTERVAL};
 use crate::pipeline::ThreadFileCache;
 use crate::pipeline::WorkItem;
 
@@ -132,6 +133,11 @@ pub struct BenchConfig {
     /// because reading some properties can block briefly on a running DB.
     #[arg(long, default_value_t = false)]
     pub rocksdb_stats: bool,
+
+    /// Emit a periodic performance & RocksDB snapshot every N blocks (`0`
+    /// disables periodic output; default `100000`).
+    #[arg(long, default_value_t = DEFAULT_STATS_INTERVAL)]
+    pub stats_interval: u32,
 
     /// Write per-trial results as JSON to this path. Use "-" for stdout.
     #[arg(long)]
@@ -268,6 +274,9 @@ struct TrialReport {
     utxo_latency: LatencyReport,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rocksdb: Vec<RocksDbProperty>,
+    /// Periodic interval snapshots captured every `stats_interval` blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoints: Vec<CheckpointReport>,
     /// Whether the trial ran to completion. A run that aborts mid-pipeline
     /// (the RSS watchdog, a parse failure) still produces a report — with
     /// `complete: false` and `error` set — so the live counters from the run
@@ -561,6 +570,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
             rocksdb: Vec::new(),
+            checkpoints: Vec::new(),
             // The header pass is the whole trial in this mode, so it is
             // complete by construction.
             complete: true,
@@ -617,6 +627,8 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
     // aborts before the consumer returns its samples, so the report always
     // has a value to serialize.
     let mut utxo_samples: Vec<u64> = Vec::new();
+    let checkpoints_shared: Arc<parking_lot::Mutex<Vec<CheckpointReport>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
 
     // UTXO store, opened before parse so workers don't wait on consumer.
     //
@@ -679,6 +691,8 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         let next_h_c = Arc::clone(&next_height);
         let file_cache_c = file_cache.clone();
         let file_cache_start = plan.file_cache_files;
+        let stats_interval = cfg.stats_interval;
+        let checkpoints_c = Arc::clone(&checkpoints_shared);
         let consumer = std::thread::spawn(move || -> Result<Vec<u64>> {
             bench_consume(
                 rx,
@@ -698,6 +712,8 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
                 Some(watchdog_c.as_ref()),
                 &file_cache_c,
                 file_cache_start,
+                stats_interval,
+                Some(&checkpoints_c),
             )
         });
 
@@ -903,6 +919,8 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         Vec::new()
     };
 
+    let checkpoints = std::mem::take(&mut *checkpoints_shared.lock());
+
     Ok(TrialReport {
         trial,
         mode: cfg.mode,
@@ -931,6 +949,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         parse_latency: LatencyReport::from_samples(parse_samples),
         utxo_latency: LatencyReport::from_samples(utxo_samples),
         rocksdb,
+        checkpoints,
         complete,
         error,
         last_height: next_height.load(Ordering::Relaxed),
@@ -1276,10 +1295,13 @@ fn bench_consume(
     // shrink it under memory pressure exactly as `pipeline::consume_ordered`.
     file_cache: &ThreadFileCache,
     file_cache_start: usize,
+    stats_interval: u32,
+    checkpoints_out: Option<&parking_lot::Mutex<Vec<CheckpointReport>>>,
 ) -> Result<Vec<u64>> {
     let mut buffer: std::collections::BTreeMap<u32, bidx_parser::FullBlock> =
         std::collections::BTreeMap::new();
     let mut pressure = crate::pipeline::PressureState::new(file_cache_start);
+    let mut interval_stats = IntervalStatsTracker::new(start, stats_interval);
     let mut next = start;
     if let Some(n) = next_height {
         n.store(next, Ordering::Relaxed);
@@ -1362,6 +1384,7 @@ fn bench_consume(
                     };
                     let dt = t0.elapsed().as_nanos() as u64;
                     counters.record_window(&stats, dt);
+                    interval_stats.record_apply(&stats, dt);
                     let per_block_dt = dt / (drained_n as u64).max(1);
                     for _ in 0..drained_n {
                         utxo_samples.push(per_block_dt);
@@ -1377,6 +1400,7 @@ fn bench_consume(
                 }
             }
 
+            let mut window_sink_ns = 0u64;
             for (h, block) in window.drain(..) {
                 if sink.is_some() {
                     let wanted_part = h / blocks_per_part;
@@ -1396,9 +1420,9 @@ fn bench_consume(
                         &block.outputs,
                         &block.witnesses,
                     )?;
-                    counters
-                        .sink_wall
-                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    let sdt = t0.elapsed().as_nanos() as u64;
+                    window_sink_ns += sdt;
+                    counters.sink_wall.fetch_add(sdt, Ordering::Relaxed);
                 }
 
                 counters.blocks_done.fetch_add(1, Ordering::Relaxed);
@@ -1411,9 +1435,14 @@ fn bench_consume(
                     n.store(next, Ordering::Relaxed);
                 }
             }
+            interval_stats.record_blocks(drained_n as u64, window_sink_ns);
+            interval_stats.maybe_emit(next, utxo, progress);
             if next >= end {
                 if let Some(s) = sink.take() {
                     s.finish()?;
+                }
+                if let Some(out) = checkpoints_out {
+                    *out.lock() = interval_stats.into_reports();
                 }
                 return Ok(utxo_samples);
             }
@@ -1422,6 +1451,9 @@ fn bench_consume(
 
     if let Some(s) = sink.take() {
         s.finish()?;
+    }
+    if let Some(out) = checkpoints_out {
+        *out.lock() = interval_stats.into_reports();
     }
     finalize_consume(next, end)?;
     Ok(utxo_samples)
@@ -1703,6 +1735,7 @@ mod tests {
             allow_missing_utxos: false,
             utxo_cache_mb: None,
             rocksdb_stats: false,
+            stats_interval: 0,
             csv: None,
         }
     }
@@ -2224,6 +2257,8 @@ mod tests {
             None,
             &file_cache,
             2,
+            0,
+            None,
         )
         .unwrap();
         ConsumeOutcome {
@@ -2318,6 +2353,8 @@ mod tests {
             None,
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            0,
+            None,
         )
         .unwrap();
 
@@ -2361,6 +2398,8 @@ mod tests {
             None,
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            0,
+            None,
         )
         .unwrap_err();
         assert!(e.to_string().contains("channel closed early"));
@@ -2409,6 +2448,8 @@ mod tests {
             None,
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            0,
+            None,
         )
         .unwrap_err();
         assert!(e.to_string().contains("did not expect a skipped height"));
@@ -2793,6 +2834,8 @@ mod tests {
             Some(&watchdog),
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            0,
+            None,
         )
         .unwrap_err();
         assert!(e.to_string().contains("watchdog"), "got {e}");
@@ -2973,6 +3016,7 @@ mod tests {
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
             rocksdb: Vec::new(),
+            checkpoints: Vec::new(),
             complete: false,
             error: Some("boom".to_string()),
             last_height: 4,
@@ -3037,6 +3081,7 @@ mod tests {
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
             rocksdb: Vec::new(),
+            checkpoints: Vec::new(),
             complete: true,
             error: None,
             last_height: 1,
@@ -3173,6 +3218,7 @@ mod tests {
                 name: "stall_micros".into(),
                 value: "0".into(),
             }],
+            checkpoints: Vec::new(),
             complete: true,
             error: None,
             last_height: 100,
@@ -3220,6 +3266,7 @@ mod tests {
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
             rocksdb: Vec::new(),
+            checkpoints: Vec::new(),
             complete: true,
             error: None,
             last_height: 10,
@@ -3528,6 +3575,7 @@ mod tests {
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
             rocksdb: Vec::new(),
+            checkpoints: Vec::new(),
             complete: true,
             error: None,
             last_height: 10,
@@ -3562,6 +3610,7 @@ mod tests {
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
             rocksdb: Vec::new(),
+            checkpoints: Vec::new(),
             complete: true,
             error: None,
             last_height: 16,
@@ -3608,5 +3657,84 @@ mod tests {
         let cline2 = cache_activity_line(&t).unwrap();
         assert!(cline2.contains("50.0% of all inputs"), "got {cline2}");
         assert!(cline2.contains("75.0% of non-pending"), "got {cline2}");
+    }
+
+    #[test]
+    fn bench_consume_records_interval_checkpoints_on_normal_and_empty_runs() {
+        use crossbeam_channel::bounded;
+
+        // 1. Non-empty run with stats_interval = 2 emits a checkpoint at height 2.
+        let (tx, rx) = bounded::<WorkItem>(4);
+        for h in 0..2u32 {
+            tx.send(WorkItem::Block {
+                height: h,
+                block: synth_block(h),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let counters = BenchCounters::default();
+        let progress = ProgressBar::hidden();
+        let out_dir = consume_out_dir("ckpt-nonempty");
+        let ckpts = parking_lot::Mutex::new(Vec::new());
+        bench_consume(
+            rx,
+            0,
+            2,
+            10,
+            false,
+            false,
+            false,
+            SinkConfig::default(),
+            &out_dir,
+            None,
+            &counters,
+            &progress,
+            None,
+            None,
+            None,
+            &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
+            2,
+            2,
+            Some(&ckpts),
+        )
+        .unwrap();
+        let emitted = ckpts.lock();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].height_start, 0);
+        assert_eq!(emitted[0].height_end, 2);
+        assert_eq!(emitted[0].blocks, 2);
+        drop(emitted);
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        // 2. Empty range hits the tail `checkpoints_out` flush branch.
+        let (tx2, rx2) = bounded::<WorkItem>(2);
+        drop(tx2);
+        let ckpts2 = parking_lot::Mutex::new(Vec::new());
+        let out_dir2 = consume_out_dir("ckpt-empty");
+        bench_consume(
+            rx2,
+            0,
+            0,
+            10,
+            false,
+            false,
+            false,
+            SinkConfig::default(),
+            &out_dir2,
+            None,
+            &BenchCounters::default(),
+            &ProgressBar::hidden(),
+            None,
+            None,
+            None,
+            &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
+            2,
+            2,
+            Some(&ckpts2),
+        )
+        .unwrap();
+        assert!(ckpts2.lock().is_empty());
+        let _ = std::fs::remove_dir_all(&out_dir2);
     }
 }

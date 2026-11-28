@@ -6,6 +6,6 @@ pub mod utxo;
 
 pub use parquet_writers::{ParquetSink, SinkConfig};
 pub use utxo::{
-    BlockUndo, CacheStats, TipState, UtxoError, UtxoStore, UtxoValue, WindowBlock, WindowStats,
-    DEFAULT_UTXO_WINDOW_BLOCKS,
+    BlockUndo, CacheStats, RocksDbGauge, TipState, UtxoError, UtxoStore, UtxoValue, WindowBlock,
+    WindowStats, DEFAULT_UTXO_WINDOW_BLOCKS,
 };
