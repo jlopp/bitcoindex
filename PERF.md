@@ -1506,6 +1506,19 @@ eliminate them (`SCHEMA_VERSION = 3`):
     instructions in `sha2` (accelerating `dsha256`, `hash160`, and Electrum
     scripthash computation ~4–6×) alongside AVX2/BMI2 vectorization in Arrow,
     Parquet, Zstd, and RocksDB.
+15. **Bidirectional adaptive cache controller (`mem.rs`, `utxo.rs`, `pipeline.rs`,
+    `bench/mod.rs`).**
+    - Replaces cliff-edge 50% halving (`relieve_pressure`) with gentler 25%
+      multiplicative relief steps (`SHED_NUM / SHED_DENOM = 3/4`) every 2s while
+      RSS exceeds `SOFT_PCT` (`80%` of ceiling), preventing over-shedding on
+      transient RocksDB compaction waves.
+    - Adds hysteresis-guarded cache recovery (`UtxoStore::reclaim_headroom`,
+      `ThreadFileCache::grow_to`, `OomWatchdog::headroom_bytes`): when both
+      process `VmRSS < GROW_PCT` (`68%` of ceiling) *and* host `MemAvailable`
+      leaves slack above the OS + runtime reserve (`MemTotal / 8 + 2 GiB`)
+      continuously for `PRESSURE_GROW_COOLDOWN` (`10s`), previously shed cache
+      budgets step back up by `+25%` (`GROW_NUM / GROW_DENOM = 5/4`, bounded by
+      half the available headroom and clamped at the initial planned caps).
 
 
 

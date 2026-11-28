@@ -977,6 +977,10 @@ pub(crate) struct OomWatchdog {
     /// threshold does not keep shedding on every block (which would floor the
     /// caches and wreck throughput for the rest of the run).
     pressured: Arc<std::sync::atomic::AtomicBool>,
+    /// Safe byte budget available for cache re-expansion when RSS stays below
+    /// [`grow_rss_kb`] and host `MemAvailable` leaves headroom above the
+    /// runtime + OS reserve (`0` whenever no growth headroom is present).
+    headroom_bytes: Arc<std::sync::atomic::AtomicUsize>,
     max_rss_kb: u64,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -991,6 +995,45 @@ fn soft_rss_kb(max_rss_kb: u64) -> u64 {
 /// Recovery threshold in KiB for a given ceiling (see [`soft_rss_kb`]).
 fn recover_rss_kb(max_rss_kb: u64) -> u64 {
     max_rss_kb / 100 * bidx_core::mem::RECOVER_PCT
+}
+
+/// Growth threshold in KiB for a given ceiling: below this line, previously
+/// shed caches may gradually expand back toward their planned caps.
+fn grow_rss_kb(max_rss_kb: u64) -> u64 {
+    max_rss_kb / 100 * bidx_core::mem::GROW_PCT
+}
+
+/// Compute safe byte headroom for growing previously shed caches from a live
+/// `(rss_kb, max_rss_kb, host_available_kb, host_total_kb)` sample.
+///
+/// Requires *both*:
+/// 1. Process `rss_kb < grow_rss_kb(max_rss_kb)` (`68%` of ceiling), leaving a
+///    buffer below the `72%` recovery line and `80%` soft-shedding line; and
+/// 2. Host `MemAvailable` exceeding the planner's OS + runtime reserve
+///    (`total / 8 + RUNTIME_RESERVE_KB`), so concurrent processes on the same
+///    box (e.g. `clickhouse-server` during `--direct-clickhouse`) are never
+///    crowded into swap or OOM.
+///
+/// Half of `min(recover_kb - rss_kb, host_headroom_kb)` is offered per step so
+/// growth converges smoothly without overshooting into `SOFT_PCT`.
+pub(crate) fn compute_headroom_bytes(
+    rss_kb: u64,
+    max_rss_kb: u64,
+    host_available_kb: u64,
+    host_total_kb: u64,
+) -> usize {
+    let grow_kb = grow_rss_kb(max_rss_kb);
+    if rss_kb >= grow_kb {
+        return 0;
+    }
+    let reserve_kb = (host_total_kb / 8).saturating_add(bidx_core::mem::RUNTIME_RESERVE_KB);
+    let host_slack_kb = host_available_kb.saturating_sub(reserve_kb);
+    if host_slack_kb == 0 {
+        return 0;
+    }
+    let rss_slack_kb = recover_rss_kb(max_rss_kb).saturating_sub(rss_kb);
+    let safe_kb = rss_slack_kb.min(host_slack_kb) / 2;
+    safe_kb.saturating_mul(1024).min(usize::MAX as u64) as usize
 }
 
 /// Decide whether an RSS sample exceeds the ceiling, logging the trip once at
@@ -1015,30 +1058,61 @@ fn rss_trips(rss_kb: u64, max_rss_kb: u64) -> bool {
     }
 }
 
+fn poll_watchdog_sample(
+    rss_kb: u64,
+    max_rss_kb: u64,
+    soft_kb: u64,
+    recover_kb: u64,
+    grow_kb: u64,
+    host_total_kb: u64,
+    pressured: &std::sync::atomic::AtomicBool,
+    headroom_bytes: &std::sync::atomic::AtomicUsize,
+) -> bool {
+    if rss_kb > soft_kb {
+        pressured.store(true, Ordering::SeqCst);
+        headroom_bytes.store(0, Ordering::Relaxed);
+    } else {
+        if rss_kb < recover_kb {
+            pressured.store(false, Ordering::SeqCst);
+        }
+        if rss_kb < grow_kb {
+            let avail = bidx_core::mem::mem_available_kb();
+            let hb = compute_headroom_bytes(rss_kb, max_rss_kb, avail, host_total_kb);
+            headroom_bytes.store(hb, Ordering::Relaxed);
+        } else {
+            headroom_bytes.store(0, Ordering::Relaxed);
+        }
+    }
+    rss_trips(rss_kb, max_rss_kb)
+}
+
 impl OomWatchdog {
-    /// Start a watchdog that aborts above `max_rss_kb` and signals pressure at
-    /// 85% of it. The soft threshold is derived here (rather than passed in) so
-    /// every caller gets the same relationship between the two.
+    /// Start a watchdog that aborts above `max_rss_kb`, signals pressure above
+    /// `80%` of it, and computes safe cache-recovery headroom below `68%` of it.
     pub(crate) fn start(max_rss_kb: u64) -> Self {
         let tripped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pressured = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let headroom_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let soft_kb = soft_rss_kb(max_rss_kb);
         let recover_kb = recover_rss_kb(max_rss_kb);
+        let grow_kb = grow_rss_kb(max_rss_kb);
+        let host_total_kb = bidx_core::mem::mem_total_kb();
         let t2 = Arc::clone(&tripped);
         let p2 = Arc::clone(&pressured);
+        let h2 = Arc::clone(&headroom_bytes);
         let handle = std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
             let rss = ResourceSample::now().rss_kb;
-            // Hysteresis: trip pressure above the soft line, clear it once RSS
-            // falls below the recovery line. Set it before the hard check so a
-            // run that jumps straight past both still records that relief was
-            // warranted.
-            if rss > soft_kb {
-                p2.store(true, Ordering::SeqCst);
-            } else if rss < recover_kb {
-                p2.store(false, Ordering::SeqCst);
-            }
-            if rss_trips(rss, max_rss_kb) {
+            if poll_watchdog_sample(
+                rss,
+                max_rss_kb,
+                soft_kb,
+                recover_kb,
+                grow_kb,
+                host_total_kb,
+                &p2,
+                &h2,
+            ) {
                 t2.store(true, Ordering::SeqCst);
                 return;
             }
@@ -1046,6 +1120,7 @@ impl OomWatchdog {
         OomWatchdog {
             tripped,
             pressured,
+            headroom_bytes,
             max_rss_kb,
             handle: Some(handle),
         }
@@ -1056,9 +1131,15 @@ impl OomWatchdog {
     }
 
     /// True while RSS is above the soft threshold; clears once it recovers
-    /// below the hysteresis band. The consumer sheds only on the rising edge.
+    /// below the hysteresis band.
     pub(crate) fn is_pressured(&self) -> bool {
         self.pressured.load(Ordering::SeqCst)
+    }
+
+    /// Safe byte headroom available for growing previously shed caches (`0`
+    /// unless RSS is below `GROW_PCT` and host `MemAvailable` has slack).
+    pub(crate) fn headroom_bytes(&self) -> usize {
+        self.headroom_bytes.load(Ordering::Relaxed)
     }
 
     /// The soft (pressure) threshold for this watchdog's ceiling.
@@ -1179,6 +1260,7 @@ fn bench_consume(
             if let Some(w) = watchdog {
                 pressure.poll(
                     w.is_pressured(),
+                    w.headroom_bytes(),
                     std::time::Instant::now(),
                     utxo,
                     file_cache,
@@ -2425,15 +2507,104 @@ mod tests {
         let w = OomWatchdog::start(u64::MAX);
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert!(!w.is_tripped());
-        // Nor report pressure: the soft threshold is 85% of an unreachable
+        // Nor report pressure: the soft threshold is 80% of an unreachable
         // ceiling, so the relief path stays dormant.
         assert!(!w.is_pressured());
+        let _ = w.headroom_bytes();
         assert_eq!(w.soft_rss_kb(), soft_rss_kb(u64::MAX));
         assert_eq!(w.recover_rss_kb(), recover_rss_kb(u64::MAX));
         assert!(
             w.recover_rss_kb() < w.soft_rss_kb(),
             "hysteresis band required"
         );
+    }
+
+    #[test]
+    fn compute_headroom_and_poll_watchdog_sample_cover_all_bands() {
+        let ceiling_kb = 26 * 1024 * 1024; // 26 GiB ceiling on a 32 GiB host
+        let total_kb = 32 * 1024 * 1024;
+        let soft_kb = soft_rss_kb(ceiling_kb);
+        let recover_kb = recover_rss_kb(ceiling_kb);
+        let grow_kb = grow_rss_kb(ceiling_kb);
+
+        // 1. RSS at or above `grow_kb` (e.g. 70% of ceiling) -> 0 headroom.
+        assert_eq!(
+            compute_headroom_bytes(grow_kb, ceiling_kb, 16 * 1024 * 1024, total_kb),
+            0
+        );
+        // 2. RSS well below `grow_kb` (e.g. 50% = 13 GiB), but host `MemAvailable`
+        //    is tight (<= 4 GiB + 2 GiB = 6 GiB reserve, e.g. ClickHouse using RAM) -> 0 headroom.
+        assert_eq!(
+            compute_headroom_bytes(13 * 1024 * 1024, ceiling_kb, 5 * 1024 * 1024, total_kb),
+            0
+        );
+        // 3. RSS at 50% (13 GiB) AND host `MemAvailable` is 16 GiB (10 GiB above 6 GiB reserve):
+        //    `rss_slack = recover_kb - 13 GiB`, `safe_kb = min(rss_slack, 10 GiB) / 2 > 0`.
+        let hb = compute_headroom_bytes(13 * 1024 * 1024, ceiling_kb, 16 * 1024 * 1024, total_kb);
+        assert!(hb > (2 << 30), "expected multi-GiB safe headroom, got {hb}");
+
+        // Exercise every band of `poll_watchdog_sample` deterministically:
+        let p = std::sync::atomic::AtomicBool::new(false);
+        let h = std::sync::atomic::AtomicUsize::new(999);
+        // Over soft threshold, below ceiling -> pressured = true, headroom = 0, not tripped.
+        assert!(!poll_watchdog_sample(
+            soft_kb + 100,
+            ceiling_kb,
+            soft_kb,
+            recover_kb,
+            grow_kb,
+            total_kb,
+            &p,
+            &h,
+        ));
+        assert!(p.load(Ordering::SeqCst));
+        assert_eq!(h.load(Ordering::Relaxed), 0);
+
+        // Between `recover_kb` and `soft_kb` -> stays pressured (hysteresis), headroom = 0.
+        assert!(!poll_watchdog_sample(
+            recover_kb + 100,
+            ceiling_kb,
+            soft_kb,
+            recover_kb,
+            grow_kb,
+            total_kb,
+            &p,
+            &h,
+        ));
+        assert!(p.load(Ordering::SeqCst));
+        assert_eq!(h.load(Ordering::Relaxed), 0);
+
+        // Between `grow_kb` and `recover_kb` -> clears pressure, headroom still 0.
+        assert!(!poll_watchdog_sample(
+            grow_kb + 100,
+            ceiling_kb,
+            soft_kb,
+            recover_kb,
+            grow_kb,
+            total_kb,
+            &p,
+            &h,
+        ));
+        assert!(!p.load(Ordering::SeqCst));
+        assert_eq!(h.load(Ordering::Relaxed), 0);
+
+        // Below `grow_kb` -> updates headroom via host `mem_available_kb()`.
+        assert!(!poll_watchdog_sample(
+            1024, ceiling_kb, soft_kb, recover_kb, grow_kb, 1024, &p, &h,
+        ));
+        assert!(!p.load(Ordering::SeqCst));
+
+        // Over ceiling -> trips.
+        assert!(poll_watchdog_sample(
+            ceiling_kb + 1,
+            ceiling_kb,
+            soft_kb,
+            recover_kb,
+            grow_kb,
+            total_kb,
+            &p,
+            &h,
+        ));
     }
 
     #[test]

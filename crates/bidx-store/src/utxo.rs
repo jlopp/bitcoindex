@@ -397,6 +397,7 @@ struct RecentUtxoCache {
     tail: u32,
     free_head: u32,
     budget_bytes: usize,
+    max_budget_bytes: usize,
     max_entries: usize,
     hits: u64,
     misses: u64,
@@ -412,6 +413,7 @@ impl RecentUtxoCache {
             tail: SLOT_NONE,
             free_head: SLOT_NONE,
             budget_bytes,
+            max_budget_bytes: budget_bytes,
             max_entries: max_entries_for(budget_bytes),
             hits: 0,
             misses: 0,
@@ -698,6 +700,20 @@ impl RecentUtxoCache {
         }
     }
 
+    /// Raise the byte budget back toward `max_budget_bytes` after pressure
+    /// clears. Zero immediate heap allocation: `entries` and `buckets` grow
+    /// lazily via bounded steps in `insert` as newly created outputs arrive.
+    fn grow_budget(&mut self, budget_bytes: usize) -> usize {
+        let clamped = budget_bytes.min(self.max_budget_bytes);
+        if clamped <= self.budget_bytes {
+            return 0;
+        }
+        let added = clamped - self.budget_bytes;
+        self.budget_bytes = clamped;
+        self.max_entries = max_entries_for(clamped);
+        added
+    }
+
     fn len(&self) -> usize {
         self.len
     }
@@ -881,9 +897,12 @@ pub struct UtxoStore {
     block_cache: Option<rocksdb::Cache>,
     /// The block cache's current capacity. RocksDB's `Cache` exposes
     /// `set_capacity` but no getter, so the value is tracked here to know how
-    /// far `relieve_pressure` can shrink it. Atomic (not `Cell`) because the
-    /// store is shared across threads via `Arc`.
+    /// far `relieve_pressure` can shrink it and `reclaim_headroom` can grow it.
+    /// Atomic (not `Cell`) because the store is shared across threads via `Arc`.
     block_cache_bytes: std::sync::atomic::AtomicUsize,
+    /// Initial planned block-cache capacity ceiling (`reclaim_headroom` never
+    /// grows `block_cache_bytes` above this).
+    block_cache_max_bytes: usize,
     /// True when this store is a bulk-index store (no undo) *and* the caller
     /// asked to defer background compaction. Only then does `finalize_bulk_load`
     /// re-enable compaction and run the single end-of-run `compact_range`.
@@ -1445,6 +1464,7 @@ impl UtxoStore {
             statistics,
             block_cache: Some(block_cache),
             block_cache_bytes: std::sync::atomic::AtomicUsize::new(block_cache_bytes),
+            block_cache_max_bytes: block_cache_bytes,
             bulk_deferred_compaction: bulk && bulk_l0_batching,
         })
     }
@@ -1984,25 +2004,28 @@ impl UtxoStore {
     ///
     /// Called by the consumer when RSS crosses the watchdog's *soft* threshold
     /// — i.e. before the hard ceiling that aborts the pipeline. Two levers, both
-    /// safe and both reversible by the workload:
+    /// safe and both reversible via [`UtxoStore::reclaim_headroom`]:
     ///
-    /// 1. **Shrink the write-back recent-UTXO cache.** Dirty victims above the
-    ///    halved target are flushed to RocksDB in bounded 32K-entry batches
-    ///    first (never losing unspent UTXOs), then the backing `entries` and
-    ///    `buckets` vectors are compacted and shrunk in place.
-    /// 2. **Halve the shared block cache.** RocksDB evicts to the new capacity
-    ///    on its own; a smaller block cache costs lookups, not correctness.
+    /// 1. **Trim the write-back recent-UTXO cache by 25% (`SHED_NUM / SHED_DENOM`).**
+    ///    Dirty victims above the reduced target are flushed to RocksDB in
+    ///    bounded 32K-entry batches first (never losing unspent UTXOs), then
+    ///    the backing `entries` and `buckets` vectors are compacted and shrunk
+    ///    in place.
+    /// 2. **Trim the shared block cache by 25%.** RocksDB evicts to the new
+    ///    capacity on its own; a smaller block cache costs lookups, not
+    ///    correctness.
     ///
     /// Returns the bytes of cache capacity removed, so a caller can log the
     /// effect.
     pub fn relieve_pressure(&self) -> usize {
+        use bidx_core::mem::{SHED_DENOM, SHED_NUM};
         let mut freed = 0usize;
         if let Some(ref recent) = self.recent {
             let target = {
                 let c = recent.lock();
                 // Never below one entry's worth, so the cache cannot be shrunk
                 // into a state where it holds nothing yet reports as enabled.
-                (c.budget_bytes / 2).max(CACHE_ENTRY_COST)
+                (c.budget_bytes / SHED_DENOM * SHED_NUM).max(CACHE_ENTRY_COST)
             };
             let _ = self.evict_recent_to(max_entries_for(target));
             let mut c = recent.lock();
@@ -2017,7 +2040,7 @@ impl UtxoStore {
             let cur = self
                 .block_cache_bytes
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let target = (cur / 2).max(64 << 20); // never below 64 MiB
+            let target = (cur / SHED_DENOM * SHED_NUM).max(64 << 20); // never below 64 MiB
             if target < cur {
                 cache.set_capacity(target);
                 self.block_cache_bytes
@@ -2032,6 +2055,58 @@ impl UtxoStore {
             bidx_core::trim_allocator();
         }
         freed
+    }
+
+    /// Grow previously shed cache budgets back toward their initial planned
+    /// caps when RSS and host `MemAvailable` sustain ample headroom.
+    ///
+    /// Adds up to 25% (`GROW_NUM / GROW_DENOM`) per step, additionally bounded
+    /// by `max_add_bytes` (so the step never exceeds current free RAM headroom)
+    /// and clamped to each cache's initial planned ceiling. Both caches refill
+    /// organically from incoming blocks/misses with zero upfront allocation
+    /// spike. Returns total bytes of cache budget restored (`0` when already at
+    /// full planned capacity or when `max_add_bytes == 0`).
+    pub fn reclaim_headroom(&self, max_add_bytes: usize) -> usize {
+        use bidx_core::mem::{GROW_DENOM, GROW_NUM, RECENT_SHARE_PCT};
+        if max_add_bytes == 0 {
+            return 0;
+        }
+        let mut added = 0usize;
+        let recent_share = max_add_bytes / 100 * RECENT_SHARE_PCT as usize;
+        if let Some(ref recent) = self.recent {
+            let mut c = recent.lock();
+            if c.budget_bytes < c.max_budget_bytes && recent_share > 0 {
+                let step = (c.budget_bytes / GROW_DENOM * (GROW_NUM - GROW_DENOM))
+                    .max(CACHE_ENTRY_COST)
+                    .min(recent_share);
+                let target = c.budget_bytes.saturating_add(step).min(c.max_budget_bytes);
+                added += c.grow_budget(target);
+            }
+        }
+        let block_share = max_add_bytes.saturating_sub(added);
+        if let Some(ref cache) = self.block_cache {
+            let cur = self
+                .block_cache_bytes
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if cur < self.block_cache_max_bytes && block_share > 0 {
+                let step = (cur / GROW_DENOM * (GROW_NUM - GROW_DENOM))
+                    .max(1 << 20)
+                    .min(block_share);
+                let target = cur.saturating_add(step).min(self.block_cache_max_bytes);
+                let mut cache = cache.clone();
+                cache.set_capacity(target);
+                self.block_cache_bytes
+                    .store(target, std::sync::atomic::Ordering::Relaxed);
+                added += target - cur;
+            }
+        }
+        added
+    }
+
+    /// Current shared block-cache capacity in bytes.
+    pub fn block_cache_capacity(&self) -> usize {
+        self.block_cache_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Test-only: flush and empty the in-memory write-back cache into RocksDB
@@ -3629,23 +3704,26 @@ mod tests {
         assert_eq!(c.budget_bytes, 4 * CACHE_ENTRY_COST);
         assert_eq!(c.len(), 4);
         assert_eq!(c.bytes(), 4 * CACHE_ENTRY_COST);
-        // A larger budget is ignored, so the earlier relief is not undone.
+        // A larger budget on `set_budget` is ignored, while `grow_budget`
+        // raises the budget back toward `max_budget_bytes` and clamps there.
         c.set_budget(8 * CACHE_ENTRY_COST);
         assert_eq!(c.budget_bytes, 4 * CACHE_ENTRY_COST);
         assert_eq!(c.len(), 4);
+        assert_eq!(c.grow_budget(2 * CACHE_ENTRY_COST), 0);
+        assert_eq!(c.grow_budget(7 * CACHE_ENTRY_COST), 3 * CACHE_ENTRY_COST);
+        assert_eq!(c.budget_bytes, 7 * CACHE_ENTRY_COST);
+        assert_eq!(c.grow_budget(50 * CACHE_ENTRY_COST), 3 * CACHE_ENTRY_COST);
+        assert_eq!(c.budget_bytes, 10 * CACHE_ENTRY_COST);
     }
 
-    /// `relieve_pressure` must actually free memory on a real store — shrink the
-    /// recent cache and halve the block cache — because that is the whole point
-    /// of the soft watchdog threshold. Asserting the freed byte count (not just
-    /// "did not panic") is what proves the lever moved.
+    /// `relieve_pressure` must actually free memory on a real store — trim the
+    /// recent cache and the block cache by 25% — and `reclaim_headroom` must
+    /// grow them back toward their planned caps without exceeding them.
     #[test]
-    fn relieve_pressure_shrinks_both_caches() {
+    fn relieve_pressure_shrinks_and_reclaim_headroom_restores_both_caches() {
         let dir = tmp_path("relieve");
         let db = UtxoStore::open_tuned(&dir, 256 << 20, 64 << 20).unwrap();
-        // Fill the recent cache past the half-budget point so the halving
-        // forces a real eviction: 64 MiB / CACHE_ENTRY_COST entries is the
-        // budget, so fill ~1.5x that.
+        // Fill the recent cache to capacity so a 25% trim forces real eviction.
         let val = UtxoValue {
             value_sat: 1,
             script_type: 0,
@@ -3664,19 +3742,44 @@ mod tests {
         }
         let before = db.cache_stats().unwrap();
         assert_eq!(before.entries, budget_entries, "filled to the budget");
+        // At full capacity (or with 0 headroom), `reclaim_headroom` is a no-op.
+        assert_eq!(db.reclaim_headroom(0), 0);
+        assert_eq!(db.reclaim_headroom(1 << 30), 0);
+
         let freed = db.relieve_pressure();
-        // Recent cache halved (64 MiB -> 32 MiB) plus block cache halved
-        // (256 MiB -> 128 MiB) = 160 MiB.
-        assert_eq!(freed, (32 << 20) + (128 << 20));
+        // Recent cache trimmed 25% (64 MiB -> 48 MiB) plus block cache trimmed
+        // 25% (256 MiB -> 192 MiB) = 80 MiB.
+        assert_eq!(freed, (16 << 20) + (64 << 20));
+        assert_eq!(db.block_cache_capacity(), 192 << 20);
         let after = db.cache_stats().unwrap();
-        assert_eq!(after.budget_bytes, before.budget_bytes / 2);
-        // Entries were evicted to fit the smaller budget, and the byte figure
-        // respects it.
+        assert_eq!(after.budget_bytes, 48 << 20);
         assert!(after.entries < before.entries, "relief must evict entries");
         assert!(after.bytes <= after.budget_bytes);
-        // A second call halves again, so relief is progressive.
+
+        // A second call trims another 25%: recent 48->36 MiB, block 192->144 MiB.
         let freed2 = db.relieve_pressure();
-        assert_eq!(freed2, (16 << 20) + (64 << 20));
+        assert_eq!(freed2, (12 << 20) + (48 << 20));
+        assert_eq!(db.block_cache_capacity(), 144 << 20);
+        assert_eq!(db.cache_stats().unwrap().budget_bytes, 36 << 20);
+
+        // Reclaim with ample headroom grows each by +25% (`36 -> 45 MiB`, `144 -> 180 MiB`)
+        // and subsequent steps converge cleanly and clamp at `(64 MiB, 256 MiB)`.
+        let grown1 = db.reclaim_headroom(1 << 30);
+        assert_eq!(grown1, (9 << 20) + (36 << 20));
+        assert_eq!(db.cache_stats().unwrap().budget_bytes, 45 << 20);
+        assert_eq!(db.block_cache_capacity(), 180 << 20);
+
+        // Bounded `max_add_bytes` caps the step strictly below `max_add_bytes`.
+        let grown_small = db.reclaim_headroom(4 << 20);
+        assert!(grown_small > 0 && grown_small <= (4 << 20));
+
+        // Converge all the way back to the exact initial caps.
+        for _ in 0..8 {
+            db.reclaim_headroom(1 << 30);
+        }
+        assert_eq!(db.cache_stats().unwrap().budget_bytes, 64 << 20);
+        assert_eq!(db.block_cache_capacity(), 256 << 20);
+        assert_eq!(db.reclaim_headroom(1 << 30), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -85,6 +85,22 @@ pub const SOFT_PCT: u64 = 80;
 /// drops back below this band.
 pub const RECOVER_PCT: u64 = 72;
 
+/// Low-utilization percentage of `ceiling_kb`: when RSS stays below this band
+/// and free host RAM confirms headroom, previously shed caches grow back toward
+/// their initial planned caps so transient bursts (e.g. heavy compaction waves)
+/// do not permanently strand the machine at half capacity.
+pub const GROW_PCT: u64 = 68;
+
+/// Multiplicative shed factor (`num / denom = 3/4`, i.e. 25% per relief step)
+/// applied under soft memory pressure instead of cliff-edge halving.
+pub const SHED_NUM: usize = 3;
+pub const SHED_DENOM: usize = 4;
+
+/// Multiplicative recovery factor (`num / denom = 5/4`, i.e. +25% per recovery
+/// step) applied when RSS and host `MemAvailable` sustain ample headroom.
+pub const GROW_NUM: usize = 5;
+pub const GROW_DENOM: usize = 4;
+
 /// Percentage of the *cache* budget given to the recent-UTXO cache. It gets
 /// 70% because in bulk mode `RecentUtxoCache` is a selective write-back cache
 /// (holding only economically spendable UTXOs and cancelling ephemeral outputs
@@ -144,6 +160,12 @@ impl MemoryPlan {
     /// progressive relief steps and compaction bursts before the hard limit.
     pub fn soft_kb(&self) -> u64 {
         self.ceiling_kb / 100 * SOFT_PCT
+    }
+
+    /// RSS (KiB) below which previously shed caches may gradually grow back
+    /// toward their planned caps once host `MemAvailable` confirms headroom.
+    pub fn grow_kb(&self) -> u64 {
+        self.ceiling_kb / 100 * GROW_PCT
     }
 }
 
@@ -394,10 +416,12 @@ mod tests {
         assert_eq!(p.file_cache_files, 1);
 
         // A bogus MemAvailable larger than MemTotal is clamped to MemTotal, so
-        // the plan cannot exceed the physical machine.
+        // the plan cannot exceed the physical machine; a zero MemTotal falls
+        // back to MemAvailable rather than collapsing to 0.
         let bogus = plan_memory(999 * 1024 * 1024, 8 * 1024 * 1024);
         let clamped = plan_memory(8 * 1024 * 1024, 8 * 1024 * 1024);
         assert_eq!(bogus, clamped);
+        assert_eq!(plan_memory(8 * 1024 * 1024, 0), clamped);
     }
 
     #[test]
@@ -438,7 +462,10 @@ mod tests {
         let p = plan_memory(32 * 1024 * 1024, 32 * 1024 * 1024);
         assert!(p.soft_kb() < p.ceiling_kb);
         assert_eq!(p.soft_kb(), p.ceiling_kb / 100 * SOFT_PCT);
-        const { assert!(RECOVER_PCT < SOFT_PCT) };
+        assert_eq!(p.grow_kb(), p.ceiling_kb / 100 * GROW_PCT);
+        assert!(p.grow_kb() < p.soft_kb());
+        const { assert!(GROW_PCT < RECOVER_PCT && RECOVER_PCT < SOFT_PCT) };
+        const { assert!(SHED_NUM < SHED_DENOM && GROW_NUM > GROW_DENOM) };
     }
 
     #[test]
