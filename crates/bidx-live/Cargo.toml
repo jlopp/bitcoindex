@@ -4,14 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Live tip tracking: ZMQ block notifications, RPC catch-up, reorg handling"
 
 [dependencies]
 bidx-core.workspace = true
 bidx-parser.workspace = true
 bidx-store.workspace = true
-anyhow.workspace = true
 thiserror.workspace = true
 zmq.workspace = true
 reqwest.workspace = true

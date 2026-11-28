@@ -405,7 +405,6 @@ dependencies = [
 name = "bidx-live"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64",
  "bidx-core",
  "bidx-parser",
@@ -425,7 +424,6 @@ dependencies = [
 name = "bidx-loader"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "arrow",
  "bidx-core",
  "parquet",
@@ -438,14 +436,10 @@ dependencies = [
 name = "bidx-parser"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bidx-core",
  "byteorder",
- "crossbeam-channel",
  "hex",
- "indicatif",
  "memmap2",
- "parking_lot",
  "rayon",
  "rustc-hash 2.1.3",
  "sha2",
@@ -457,7 +451,6 @@ dependencies = [
 name = "bidx-serve"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bidx-core",
  "crossbeam-channel",
  "hex",
@@ -477,7 +470,6 @@ dependencies = [
 name = "bidx-store"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "arrow",
  "bidx-core",
  "byteorder",
@@ -488,7 +480,6 @@ dependencies = [
  "rocksdb",
  "rustc-hash 2.1.3",
  "thiserror",
- "tracing",
 ]
 
 [[package]]

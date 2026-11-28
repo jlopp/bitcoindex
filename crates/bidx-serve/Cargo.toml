@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Serving API (Esplora REST + Electrum JSON-RPC), metrics, and health endpoints"
 
 [dependencies]
 bidx-core.workspace = true
-anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true
