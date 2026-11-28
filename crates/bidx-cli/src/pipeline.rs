@@ -47,21 +47,23 @@ use tracing::{info, warn};
 /// Reorder-buffer watermark shared with workers. If the consumer falls
 /// more than this many blocks behind, workers spin briefly to give it
 /// time to drain — prevents pathological growth when an early height is
-/// slow and the ordered consumer can't drain the buffer. With each parsed
-/// `FullBlock` typically <10 MB, 32 blocks ≈ 320 MB worst-case headroom.
+/// slow and the ordered consumer can't drain the buffer. Sized at `2 *
+/// DEFAULT_UTXO_WINDOW_BLOCKS` (64 blocks ≈ ~250 MB worst-case headroom) so
+/// workers always have enough slack to build full 32-block contiguous UTXO
+/// windows even when a few blocks finish parsing slightly out of order.
 ///
 /// Public so `bidx bench` can sweep it without a rebuild.
-pub const REORDER_HIGH: usize = 32;
+pub const REORDER_HIGH: usize = 64;
 /// Worker -> consumer channel depth. Bounded tightly (`2 * REORDER_HIGH`) so
 /// parsed `FullBlock`s cannot pile up by the hundreds in the channel while the
-/// ordered consumer is inside a slow `apply_block` or flush.
-pub const CHANNEL_DEPTH: usize = 64;
+/// ordered consumer is inside a slow `apply_window` or flush.
+pub const CHANNEL_DEPTH: usize = 128;
 
 /// Consumer -> sink channel depth. The sink thread overlaps Parquet I/O with
-/// the UTXO apply, so a small bound is enough to keep both busy while capping
-/// the number of fully-materialized blocks in flight (each holds all of a
-/// block's rows, ~a few MB at the tip).
-pub const SINK_CHANNEL_DEPTH: usize = 8;
+/// the UTXO apply, so keeping enough slots for a full 32-block apply window
+/// lets the consumer hand off an entire window without stalling while the sink
+/// thread drains it into its async per-entity Parquet writers.
+pub const SINK_CHANNEL_DEPTH: usize = 32;
 
 /// Sink -> ClickHouse part-loader channel depth. Bounds the number of completed
 /// Parquet parts waiting on disk when `--stream-clickhouse --unlink-loaded-parts`
@@ -1249,14 +1251,23 @@ fn consume_ordered(
 
     let mut window: Vec<(u32, FullBlock)> = Vec::with_capacity(DEFAULT_UTXO_WINDOW_BLOCKS);
 
-    'consume: while let Ok(item) = rx.recv() {
-        match item {
-            WorkItem::Block { height, block } => {
-                buffer.insert(height, block);
-                reorder_depth.fetch_add(1, Ordering::Relaxed);
+    'consume: while let Ok(first_item) = rx.recv() {
+        let mut cur = Some(first_item);
+        while let Some(item) = cur.take() {
+            match item {
+                WorkItem::Block { height, block } => {
+                    buffer.insert(height, block);
+                    reorder_depth.fetch_add(1, Ordering::Relaxed);
+                }
+                WorkItem::Skipped { height } => {
+                    skipped_queue.insert(height);
+                }
             }
-            WorkItem::Skipped { height } => {
-                skipped_queue.insert(height);
+            // Drain any additional parsed blocks already queued in the channel
+            // before forming the UTXO window so `apply_window_in_place` runs on
+            // full contiguous windows instead of 1-block wakes.
+            if buffer.len() < DEFAULT_UTXO_WINDOW_BLOCKS * 2 {
+                cur = rx.try_recv().ok();
             }
         }
 

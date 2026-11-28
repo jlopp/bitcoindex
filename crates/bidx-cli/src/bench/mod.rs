@@ -696,6 +696,9 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         let checkpoints_c = Arc::clone(&checkpoints_shared);
         let consumer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let consumer_done_c = Arc::clone(&consumer_done);
+        let (block_recycle_tx, block_recycle_rx) = crossbeam_channel::bounded::<
+            bidx_parser::FullBlock,
+        >(crate::pipeline::RECYCLE_POOL_DEPTH);
         let consumer = std::thread::spawn(move || -> Result<Vec<u64>> {
             let _done = crate::pipeline::DoneGuard(&consumer_done_c);
             bench_consume(
@@ -718,6 +721,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
                 file_cache_start,
                 stats_interval,
                 Some(&checkpoints_c),
+                Some(block_recycle_tx),
             )
         });
 
@@ -737,6 +741,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         let reorder_w = Arc::clone(&reorder_depth);
         let next_h_w = Arc::clone(&next_height);
         let consumer_done_w = Arc::clone(&consumer_done);
+        let recycle_rx_w = block_recycle_rx;
         let reorder_high_w = tuning.reorder_high;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(cfg.threads.unwrap_or(0))
@@ -753,6 +758,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
                 .map(|_| -> anyhow::Result<Vec<u64>> {
                     let cache = file_cache.clone();
                     let tx = tx.clone();
+                    let recycle_rx = recycle_rx_w.clone();
                     let mut local_samples = Vec::new();
                     let r = (|| -> anyhow::Result<Vec<u64>> {
                         loop {
@@ -775,12 +781,16 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
                             header_raw.copy_from_slice(&bytes[..80]);
                             let header = bidx_core::BlockHeader::parse(&header_raw);
                             let hash = bidx_core::dsha256(&header_raw);
-                            let block = {
-                                let b =
-                                    bidx_parser::parse_block_full(&bytes, height, hash, &header)?;
-                                drop(bytes);
-                                b
-                            };
+                            let mut block = recycle_rx.try_recv().unwrap_or_default();
+                            bidx_parser::parse_block_full_into(
+                                &bytes,
+                                height,
+                                hash,
+                                &header,
+                                bidx_parser::ParseOptions::default(),
+                                &mut block,
+                            )?;
+                            drop(bytes);
                             let dt = t.elapsed().as_nanos() as u64;
                             parse_wall_w.fetch_add(dt, Ordering::Relaxed);
                             crate::pipeline::send_work_item(
@@ -1100,10 +1110,10 @@ fn grow_rss_kb(max_rss_kb: u64) -> u64 {
 /// `(rss_kb, max_rss_kb, host_available_kb, host_total_kb)` sample.
 ///
 /// Requires *both*:
-/// 1. Process `rss_kb < grow_rss_kb(max_rss_kb)` (`68%` of ceiling), leaving a
-///    buffer below the `72%` recovery line and `80%` soft-shedding line; and
+/// 1. Process `rss_kb < grow_rss_kb(max_rss_kb)` (`74%` of ceiling), leaving a
+///    buffer below the `78%` recovery line and `86%` soft-shedding line; and
 /// 2. Host `MemAvailable` exceeding the planner's OS + runtime reserve
-///    (`total / 8 + RUNTIME_RESERVE_KB`), so concurrent processes on the same
+///    (`total / 16 + RUNTIME_RESERVE_KB`), so concurrent processes on the same
 ///    box (e.g. `clickhouse-server` during `--direct-clickhouse`) are never
 ///    crowded into swap or OOM.
 ///
@@ -1119,7 +1129,7 @@ pub(crate) fn compute_headroom_bytes(
     if rss_kb >= grow_kb {
         return 0;
     }
-    let reserve_kb = (host_total_kb / 8).saturating_add(bidx_core::mem::RUNTIME_RESERVE_KB);
+    let reserve_kb = (host_total_kb / 16).saturating_add(bidx_core::mem::RUNTIME_RESERVE_KB);
     let host_slack_kb = host_available_kb.saturating_sub(reserve_kb);
     if host_slack_kb == 0 {
         return 0;
@@ -1310,6 +1320,7 @@ fn bench_consume(
     file_cache_start: usize,
     stats_interval: u32,
     checkpoints_out: Option<&parking_lot::Mutex<Vec<CheckpointReport>>>,
+    block_recycle_tx: Option<crossbeam_channel::Sender<bidx_parser::FullBlock>>,
 ) -> Result<Vec<u64>> {
     let mut buffer: std::collections::BTreeMap<u32, bidx_parser::FullBlock> =
         std::collections::BTreeMap::new();
@@ -1319,12 +1330,8 @@ fn bench_consume(
     if let Some(n) = next_height {
         n.store(next, Ordering::Relaxed);
     }
-    let mut part_id = start / blocks_per_part;
-    let mut sink: Option<ParquetSink> = if do_sink {
-        Some(ParquetSink::create(out_dir, part_id, sink_cfg)?)
-    } else {
-        None
-    };
+    let start_part = start / blocks_per_part;
+    let mut prev_sink_ns = 0u64;
     // Latency samples: one entry per block, nanoseconds. Pre-sized to the
     // block range so the consumer never reallocates on the hot path.
     let cap = (end.saturating_sub(start)) as usize;
@@ -1332,144 +1339,226 @@ fn bench_consume(
     let mut window: Vec<(u32, bidx_parser::FullBlock)> =
         Vec::with_capacity(DEFAULT_UTXO_WINDOW_BLOCKS);
 
-    while let Ok(item) = rx.recv() {
-        match item {
-            WorkItem::Block { height, block } => {
-                buffer.insert(height, block);
-                if let Some(d) = reorder_depth {
-                    d.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            WorkItem::Skipped { height } => {
-                anyhow::bail!("bench did not expect a skipped height {height}");
-            }
-        }
-        loop {
-            window.clear();
-            while window.len() < DEFAULT_UTXO_WINDOW_BLOCKS && (next + window.len() as u32) < end {
-                let target_h = next + window.len() as u32;
-                let Some(block) = buffer.remove(&target_h) else {
-                    break;
-                };
-                window.push((target_h, block));
-            }
-            if window.is_empty() {
-                break;
-            }
-            let drained_n = window.len();
-            // Drained from the reorder buffer — release the watermark so workers
-            // blocked in their spin loop can produce the next blocks.
-            if let Some(d) = reorder_depth {
-                d.fetch_sub(drained_n, Ordering::Relaxed);
-            }
-            // Poll the RSS watchdog once per window (a relaxed atomic load).
-            // Soft stage first, on the rising edge only (see the production
-            // consumer for why): shed cache memory so the hard ceiling is not
-            // reached. Hard stage second: abort only if it was anyway.
-            if let Some(w) = watchdog {
-                pressure.poll(
-                    w.is_pressured(),
-                    w.headroom_bytes(),
-                    std::time::Instant::now(),
-                    utxo,
-                    file_cache,
-                );
-                if w.is_tripped() {
-                    return Err(w.tripped_error());
-                }
-            }
+    std::thread::scope(|scope| -> Result<Vec<u64>> {
+        // Mirror production `pipeline::consume_ordered`: run `ParquetSink` on a
+        // dedicated background thread fed via a bounded channel so UTXO apply
+        // and Parquet compression overlap instead of serializing on one thread.
+        let (mut sink_tx, mut sink_handle, consumer_recycle_tx) = if do_sink {
+            let (stx, srx) = crossbeam_channel::bounded::<Option<bidx_parser::FullBlock>>(
+                crate::pipeline::SINK_CHANNEL_DEPTH,
+            );
+            let out_dir_s = out_dir.to_path_buf();
+            let recycle_for_sink = block_recycle_tx;
+            let sink_wall = &counters.sink_wall;
+            let handle = scope.spawn(move || -> Result<()> {
+                bench_sink_thread(
+                    srx,
+                    &out_dir_s,
+                    blocks_per_part,
+                    start_part,
+                    sink_cfg,
+                    recycle_for_sink,
+                    sink_wall,
+                )
+            });
+            (Some(stx), Some(handle), None)
+        } else {
+            (None, None, block_recycle_tx)
+        };
 
-            if do_utxo {
-                if let Some(u) = utxo {
-                    let t0 = std::time::Instant::now();
-                    let stats = {
-                        let mut refs: Vec<WindowBlock<'_>> = window
-                            .iter_mut()
-                            .map(|(h, blk)| WindowBlock {
-                                height: *h,
-                                block_row: &mut blk.block_row,
-                                txs: &mut blk.txs,
-                                inputs: &mut blk.inputs,
-                                outputs: &blk.outputs,
-                            })
-                            .collect();
-                        u.apply_window_in_place(&mut refs)?
-                    };
-                    let dt = t0.elapsed().as_nanos() as u64;
-                    counters.record_window(&stats, dt);
-                    interval_stats.record_apply(&stats, dt);
-                    let per_block_dt = dt / (drained_n as u64).max(1);
-                    for _ in 0..drained_n {
-                        utxo_samples.push(per_block_dt);
+        let finish_sink =
+            |stx: &mut Option<crossbeam_channel::Sender<Option<bidx_parser::FullBlock>>>,
+             sh: &mut Option<std::thread::ScopedJoinHandle<'_, Result<()>>>|
+             -> Result<()> {
+                if let Some(tx) = stx.take() {
+                    let _ = tx.send(None);
+                    drop(tx);
+                }
+                if let Some(h) = sh.take() {
+                    return h
+                        .join()
+                        // coverage-exempt: bench sink thread only panics on a bug, not in fixtures
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("bench sink thread panicked")));
+                }
+                Ok(())
+            };
+
+        'consume: while let Ok(first_item) = rx.recv() {
+            let mut cur = Some(first_item);
+            while let Some(item) = cur.take() {
+                match item {
+                    WorkItem::Block { height, block } => {
+                        buffer.insert(height, block);
+                        if let Some(d) = reorder_depth {
+                            d.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    if !do_fees {
-                        for (_, block) in &mut window {
-                            for tx in &mut block.txs {
-                                tx.fee = 0;
+                    WorkItem::Skipped { height } => {
+                        let _ = finish_sink(&mut sink_tx, &mut sink_handle);
+                        anyhow::bail!("bench did not expect a skipped height {height}");
+                    }
+                }
+                // Drain any additional parsed blocks already queued in the
+                // channel before forming the UTXO window so
+                // `apply_window_in_place` runs on full contiguous windows.
+                if buffer.len() < DEFAULT_UTXO_WINDOW_BLOCKS * 2 {
+                    cur = rx.try_recv().ok();
+                }
+            }
+            loop {
+                window.clear();
+                while window.len() < DEFAULT_UTXO_WINDOW_BLOCKS
+                    && (next + window.len() as u32) < end
+                {
+                    let target_h = next + window.len() as u32;
+                    let Some(block) = buffer.remove(&target_h) else {
+                        break;
+                    };
+                    window.push((target_h, block));
+                }
+                if window.is_empty() {
+                    break;
+                }
+                let drained_n = window.len();
+                // Drained from the reorder buffer — release the watermark so
+                // workers blocked in their spin loop can produce the next
+                // blocks.
+                if let Some(d) = reorder_depth {
+                    d.fetch_sub(drained_n, Ordering::Relaxed);
+                }
+                // Poll the RSS watchdog once per window (a relaxed atomic
+                // load). Soft stage first, on the rising edge only: shed cache
+                // memory so the hard ceiling is not reached. Hard stage second:
+                // abort only if it was anyway.
+                if let Some(w) = watchdog {
+                    pressure.poll(
+                        w.is_pressured(),
+                        w.headroom_bytes(),
+                        std::time::Instant::now(),
+                        utxo,
+                        file_cache,
+                    );
+                    if w.is_tripped() {
+                        let _ = finish_sink(&mut sink_tx, &mut sink_handle);
+                        return Err(w.tripped_error());
+                    }
+                }
+
+                if do_utxo {
+                    if let Some(u) = utxo {
+                        let t0 = std::time::Instant::now();
+                        let stats = {
+                            let mut refs: Vec<WindowBlock<'_>> = window
+                                .iter_mut()
+                                .map(|(h, blk)| WindowBlock {
+                                    height: *h,
+                                    block_row: &mut blk.block_row,
+                                    txs: &mut blk.txs,
+                                    inputs: &mut blk.inputs,
+                                    outputs: &blk.outputs,
+                                })
+                                .collect();
+                            u.apply_window_in_place(&mut refs)?
+                        };
+                        let dt = t0.elapsed().as_nanos() as u64;
+                        counters.record_window(&stats, dt);
+                        interval_stats.record_apply(&stats, dt);
+                        let per_block_dt = dt / (drained_n as u64).max(1);
+                        for _ in 0..drained_n {
+                            utxo_samples.push(per_block_dt);
+                        }
+                        if !do_fees {
+                            for (_, block) in &mut window {
+                                for tx in &mut block.txs {
+                                    tx.fee = 0;
+                                }
+                                block.block_row.total_fee = 0;
                             }
-                            block.block_row.total_fee = 0;
                         }
                     }
                 }
-            }
 
-            let mut window_sink_ns = 0u64;
-            for (h, block) in window.drain(..) {
-                if sink.is_some() {
-                    let wanted_part = h / blocks_per_part;
-                    if wanted_part != part_id {
-                        let s = sink.take().expect("sink present");
-                        s.finish()?;
-                        part_id = wanted_part;
-                        sink = Some(ParquetSink::create(out_dir, part_id, sink_cfg)?);
+                for (h, mut block) in window.drain(..) {
+                    if let Some(ref stx) = sink_tx {
+                        if stx.send(Some(block)).is_err() {
+                            finish_sink(&mut sink_tx, &mut sink_handle)?;
+                            // coverage-exempt: unreachable — sink thread only drops rx on Err
+                            anyhow::bail!("bench sink thread stopped early");
+                        }
+                    } else if let Some(ref rtx) = consumer_recycle_tx {
+                        block.clear_keep_capacity();
+                        let _ = rtx.try_send(block);
+                    }
+
+                    counters.blocks_done.fetch_add(1, Ordering::Relaxed);
+                    progress.inc(1);
+                    next = h + 1;
+                    // Publish the new target so the worker that produces it
+                    // stops being parked (and any worker parked on the old
+                    // target resumes once the buffer drains below the
+                    // watermark).
+                    if let Some(n) = next_height {
+                        n.store(next, Ordering::Relaxed);
                     }
                 }
-                if let Some(sink) = sink.as_mut() {
-                    let t0 = std::time::Instant::now();
-                    sink.push_block_rows(
-                        &block.block_row,
-                        &block.txs,
-                        &block.inputs,
-                        &block.outputs,
-                        &block.witnesses,
-                    )?;
-                    let sdt = t0.elapsed().as_nanos() as u64;
-                    window_sink_ns += sdt;
-                    counters.sink_wall.fetch_add(sdt, Ordering::Relaxed);
+                let cur_sink_ns = counters.sink_wall.load(Ordering::Relaxed);
+                let sink_delta = cur_sink_ns.saturating_sub(prev_sink_ns);
+                prev_sink_ns = cur_sink_ns;
+                interval_stats.record_blocks(drained_n as u64, sink_delta);
+                interval_stats.maybe_emit(next, utxo, progress);
+                if next >= end {
+                    break 'consume;
                 }
-
-                counters.blocks_done.fetch_add(1, Ordering::Relaxed);
-                progress.inc(1);
-                next = h + 1;
-                // Publish the new target so the worker that produces it stops
-                // being parked (and any worker parked on the old target resumes
-                // once the buffer drains below the watermark).
-                if let Some(n) = next_height {
-                    n.store(next, Ordering::Relaxed);
-                }
-            }
-            interval_stats.record_blocks(drained_n as u64, window_sink_ns);
-            interval_stats.maybe_emit(next, utxo, progress);
-            if next >= end {
-                if let Some(s) = sink.take() {
-                    s.finish()?;
-                }
-                if let Some(out) = checkpoints_out {
-                    *out.lock() = interval_stats.into_reports();
-                }
-                return Ok(utxo_samples);
             }
         }
-    }
 
-    if let Some(s) = sink.take() {
-        s.finish()?;
+        let sink_res = finish_sink(&mut sink_tx, &mut sink_handle);
+        if let Some(out) = checkpoints_out {
+            *out.lock() = interval_stats.into_reports();
+        }
+        sink_res?;
+        finalize_consume(next, end)?;
+        Ok(utxo_samples)
+    })
+}
+
+/// Dedicated background Parquet sink thread for [`bench_consume`], matching
+/// production `pipeline::sink_thread_main` so `bidx bench` overlaps UTXO apply
+/// with Parquet encoding and recycles `FullBlock` buffers back to workers.
+fn bench_sink_thread(
+    rx: crossbeam_channel::Receiver<Option<bidx_parser::FullBlock>>,
+    out_dir: &Path,
+    blocks_per_part: u32,
+    start_part: u32,
+    sink_cfg: SinkConfig,
+    block_recycle_tx: Option<crossbeam_channel::Sender<bidx_parser::FullBlock>>,
+    sink_wall: &AtomicU64,
+) -> Result<()> {
+    let mut part_id = start_part;
+    let mut sink = ParquetSink::create(out_dir, part_id, sink_cfg)?;
+    while let Ok(Some(mut block)) = rx.recv() {
+        let t0 = std::time::Instant::now();
+        let wanted_part = block.block_row.height / blocks_per_part;
+        if wanted_part != part_id {
+            sink.finish()?;
+            part_id = wanted_part;
+            sink = ParquetSink::create(out_dir, part_id, sink_cfg)?;
+        }
+        sink.push_block_rows(
+            &block.block_row,
+            &block.txs,
+            &block.inputs,
+            &block.outputs,
+            &block.witnesses,
+        )?;
+        sink_wall.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Some(ref rtx) = block_recycle_tx {
+            block.clear_keep_capacity();
+            let _ = rtx.try_send(block);
+        }
     }
-    if let Some(out) = checkpoints_out {
-        *out.lock() = interval_stats.into_reports();
-    }
-    finalize_consume(next, end)?;
-    Ok(utxo_samples)
+    sink.finish()?;
+    Ok(())
 }
 
 /// The consumer's completion check: once the channel closes, a run that did not
@@ -2272,6 +2361,7 @@ mod tests {
             2,
             0,
             None,
+            None,
         )
         .unwrap();
         ConsumeOutcome {
@@ -2368,6 +2458,7 @@ mod tests {
             2,
             0,
             None,
+            None,
         )
         .unwrap();
 
@@ -2412,6 +2503,7 @@ mod tests {
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
             0,
+            None,
             None,
         )
         .unwrap_err();
@@ -2462,6 +2554,7 @@ mod tests {
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
             0,
+            None,
             None,
         )
         .unwrap_err();
@@ -2695,13 +2788,13 @@ mod tests {
             0
         );
         // 2. RSS well below `grow_kb` (e.g. 50% = 13 GiB), but host `MemAvailable`
-        //    is tight (<= 4 GiB + 2 GiB = 6 GiB reserve, e.g. ClickHouse using RAM) -> 0 headroom.
+        //    is tight (<= 2 GiB + 1 GiB = 3 GiB reserve, e.g. ClickHouse using RAM) -> 0 headroom.
         assert_eq!(
-            compute_headroom_bytes(13 * 1024 * 1024, ceiling_kb, 5 * 1024 * 1024, total_kb),
+            compute_headroom_bytes(13 * 1024 * 1024, ceiling_kb, 3 * 1024 * 1024, total_kb),
             0
         );
-        // 3. RSS at 50% (13 GiB) AND host `MemAvailable` is 16 GiB (10 GiB above 6 GiB reserve):
-        //    `rss_slack = recover_kb - 13 GiB`, `safe_kb = min(rss_slack, 10 GiB) / 2 > 0`.
+        // 3. RSS at 50% (13 GiB) AND host `MemAvailable` is 16 GiB (13 GiB above 3 GiB reserve):
+        //    `rss_slack = recover_kb - 13 GiB`, `safe_kb = min(rss_slack, 13 GiB) / 2 > 0`.
         let hb = compute_headroom_bytes(13 * 1024 * 1024, ceiling_kb, 16 * 1024 * 1024, total_kb);
         assert!(hb > (2 << 30), "expected multi-GiB safe headroom, got {hb}");
 
@@ -2848,6 +2941,7 @@ mod tests {
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
             0,
+            None,
             None,
         )
         .unwrap_err();
@@ -3690,6 +3784,7 @@ mod tests {
         let progress = ProgressBar::hidden();
         let out_dir = consume_out_dir("ckpt-nonempty");
         let ckpts = parking_lot::Mutex::new(Vec::new());
+        let (rtx, rrx) = bounded::<bidx_parser::FullBlock>(4);
         bench_consume(
             rx,
             0,
@@ -3710,8 +3805,10 @@ mod tests {
             2,
             2,
             Some(&ckpts),
+            Some(rtx),
         )
         .unwrap();
+        assert_eq!(rrx.len(), 2);
         let emitted = ckpts.lock();
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].height_start, 0);
@@ -3745,9 +3842,52 @@ mod tests {
             2,
             2,
             Some(&ckpts2),
+            None,
         )
         .unwrap();
         assert!(ckpts2.lock().is_empty());
         let _ = std::fs::remove_dir_all(&out_dir2);
+
+        // 3. Sink thread failure (invalid out_dir is a regular file) surfaces
+        //    cleanly through `bench_consume` even when sending more blocks than
+        //    `SINK_CHANNEL_DEPTH` so `stx.send(Some(block)).is_err()` fires.
+        let n_fail = (crate::pipeline::SINK_CHANNEL_DEPTH + 4) as u32;
+        let (tx3, rx3) = bounded::<WorkItem>(n_fail as usize);
+        for h in 0..n_fail {
+            tx3.send(WorkItem::Block {
+                height: h,
+                block: synth_block(h),
+            })
+            .unwrap();
+        }
+        drop(tx3);
+        let bad_parent = consume_out_dir("bad-sink-file");
+        let bad_dir = bad_parent.join("not-a-dir");
+        std::fs::write(&bad_dir, b"not a dir").unwrap();
+        let err = bench_consume(
+            rx3,
+            0,
+            n_fail,
+            10,
+            true,
+            false,
+            false,
+            SinkConfig::default(),
+            &bad_dir,
+            None,
+            &BenchCounters::default(),
+            &ProgressBar::hidden(),
+            None,
+            None,
+            None,
+            &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
+            2,
+            0,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        let _ = std::fs::remove_dir_all(&bad_parent);
     }
 }

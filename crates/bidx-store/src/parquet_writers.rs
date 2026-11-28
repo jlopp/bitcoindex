@@ -648,18 +648,101 @@ impl WitnessesTable {
     }
 }
 
+/// Bounded queue depth per async entity writer thread.
+///
+/// Keeping 2 in-flight `RecordBatch`es per entity lets `ParquetSink` hand off a
+/// finished `inputs`, `outputs`, or `transactions` batch immediately and keep
+/// appending rows while the entity's dedicated thread runs Zstd(1) + Parquet
+/// encoding in parallel with the other entities, while still capping buffered
+/// Arrow memory (~15–25 MiB per batch) under slow-disk backpressure.
+const ASYNC_ENTITY_QUEUE: usize = 2;
+
+/// Dedicated background encoder/writer for one Parquet entity table.
+///
+/// Previously `ParquetSink` only parallelized via `rayon::scope` when `>= 2`
+/// entities hit `batch_size` on the exact same block. Because `inputs`,
+/// `outputs`, and `transactions` have different row counts per block
+/// (typically ~2.2 inputs, ~2.5 outputs, ~1 tx), they almost always crossed
+/// `250_000` on different blocks and compressed serially on one thread.
+/// Giving each entity its own thread + bounded channel lets all five tables
+/// encode and write continuously in parallel.
+struct AsyncEntityWriter {
+    tx: Option<std::sync::mpsc::SyncSender<RecordBatch>>,
+    handle: Option<std::thread::JoinHandle<Result<(), SinkError>>>,
+}
+
+impl AsyncEntityWriter {
+    fn spawn(entity: &str, writer: EntityWriter) -> Result<Self, SinkError> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RecordBatch>(ASYNC_ENTITY_QUEUE);
+        let handle = std::thread::Builder::new()
+            .name(format!("bidx-pq-{entity}"))
+            .spawn(move || Self::worker_loop(writer, rx))?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn worker_loop(
+        mut writer: EntityWriter,
+        rx: std::sync::mpsc::Receiver<RecordBatch>,
+    ) -> Result<(), SinkError> {
+        while let Ok(batch) = rx.recv() {
+            writer.write(&batch)?;
+        }
+        writer.close()?;
+        Ok(())
+    }
+
+    fn write(&mut self, batch: RecordBatch) -> Result<(), SinkError> {
+        let Some(ref tx) = self.tx else {
+            return Ok(());
+        };
+        if tx.send(batch).is_err() {
+            // The worker exited early with an error; join it to surface the
+            // real `SinkError` rather than an opaque disconnected-channel err.
+            self.tx = None;
+            return self.join();
+        }
+        Ok(())
+    }
+
+    fn join(&mut self) -> Result<(), SinkError> {
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            return h.join().unwrap_or_else(|_| {
+                Err(SinkError::Io(std::io::Error::other(
+                    "parquet entity writer thread panicked",
+                )))
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AsyncEntityWriter {
+    fn drop(&mut self) {
+        // Close the channel first so the worker wakes up and exits even if the
+        // sink is dropped on an error path without calling `finish()`.
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// One Parquet file per entity, all sharing a part id.
 pub struct ParquetSink {
     cfg: SinkConfig,
     #[allow(dead_code)]
     part: u32,
 
-    blocks_w: EntityWriter,
-    txs_w: EntityWriter,
-    inputs_w: EntityWriter,
-    outputs_w: EntityWriter,
+    blocks_w: AsyncEntityWriter,
+    txs_w: AsyncEntityWriter,
+    inputs_w: AsyncEntityWriter,
+    outputs_w: AsyncEntityWriter,
     /// Only present when `cfg.capture_witness` is set.
-    witnesses_w: Option<EntityWriter>,
+    witnesses_w: Option<AsyncEntityWriter>,
 
     blocks: BlocksTable,
     txs: TxsTable,
@@ -686,25 +769,12 @@ fn create_writer(
     )?)
 }
 
-fn finish_entity(batch: Option<RecordBatch>, mut w: EntityWriter) -> Result<(), SinkError> {
-    if let Some(b) = batch {
-        w.write(&b)?;
-    }
-    w.close()?;
-    Ok(())
-}
-
 impl ParquetSink {
     pub fn create(dir: &Path, part: u32, cfg: SinkConfig) -> Result<Self, SinkError> {
         let bs = cfg.batch_size;
         let witnesses_w = if cfg.capture_witness {
-            Some(create_writer(
-                dir,
-                "witnesses",
-                part,
-                witnesses_schema(),
-                bs,
-            )?)
+            let w = create_writer(dir, "witnesses", part, witnesses_schema(), bs)?;
+            Some(AsyncEntityWriter::spawn("witnesses", w)?)
         } else {
             None
         };
@@ -712,10 +782,22 @@ impl ParquetSink {
         Ok(ParquetSink {
             cfg,
             part,
-            blocks_w: create_writer(dir, "blocks", part, blocks_schema(), bs)?,
-            txs_w: create_writer(dir, "transactions", part, transactions_schema(), bs)?,
-            inputs_w: create_writer(dir, "inputs", part, inputs_schema(), bs)?,
-            outputs_w: create_writer(dir, "outputs", part, outputs_schema(), bs)?,
+            blocks_w: AsyncEntityWriter::spawn(
+                "blocks",
+                create_writer(dir, "blocks", part, blocks_schema(), bs)?,
+            )?,
+            txs_w: AsyncEntityWriter::spawn(
+                "txs",
+                create_writer(dir, "transactions", part, transactions_schema(), bs)?,
+            )?,
+            inputs_w: AsyncEntityWriter::spawn(
+                "inputs",
+                create_writer(dir, "inputs", part, inputs_schema(), bs)?,
+            )?,
+            outputs_w: AsyncEntityWriter::spawn(
+                "outputs",
+                create_writer(dir, "outputs", part, outputs_schema(), bs)?,
+            )?,
             witnesses_w,
             blocks: BlocksTable::new(bs),
             txs: TxsTable::new(bs),
@@ -729,7 +811,7 @@ impl ParquetSink {
         self.blocks.append(r);
         if self.blocks.buffered >= self.cfg.batch_size {
             let b = self.blocks.take_batch()?;
-            self.blocks_w.write(&b)?;
+            self.blocks_w.write(b)?;
         }
         Ok(())
     }
@@ -738,7 +820,7 @@ impl ParquetSink {
         self.txs.append(r);
         if self.txs.buffered >= self.cfg.batch_size {
             let b = self.txs.take_batch()?;
-            self.txs_w.write(&b)?;
+            self.txs_w.write(b)?;
         }
         Ok(())
     }
@@ -747,7 +829,7 @@ impl ParquetSink {
         self.inputs.append(r);
         if self.inputs.buffered >= self.cfg.batch_size {
             let b = self.inputs.take_batch()?;
-            self.inputs_w.write(&b)?;
+            self.inputs_w.write(b)?;
         }
         Ok(())
     }
@@ -756,7 +838,7 @@ impl ParquetSink {
         self.outputs.append(r);
         if self.outputs.buffered >= self.cfg.batch_size {
             let b = self.outputs.take_batch()?;
-            self.outputs_w.write(&b)?;
+            self.outputs_w.write(b)?;
         }
         Ok(())
     }
@@ -770,15 +852,15 @@ impl ParquetSink {
         self.witnesses.append(r);
         if self.witnesses.buffered >= self.cfg.batch_size {
             let b = self.witnesses.take_batch()?;
-            w.write(&b)?;
+            w.write(b)?;
         }
         Ok(())
     }
 
-    /// Push all rows of an enriched block and flush any full entity row groups
-    /// concurrently across Rayon workers so Zstd encoding on `inputs`,
-    /// `outputs`, and `transactions` overlaps instead of serializing on a
-    /// single sink thread.
+    /// Push all rows of an enriched block, handing off any full entity row
+    /// group immediately to its dedicated background writer thread so Zstd(1)
+    /// compression across `inputs`, `outputs`, `transactions`, `blocks`, and
+    /// `witnesses` runs continuously in parallel with row appending.
     pub fn push_block_rows(
         &mut self,
         block: &BlockRow,
@@ -826,7 +908,7 @@ impl ParquetSink {
             }
             wit_rem = &wit_rem[wit_take..];
 
-            self.flush_full_parallel(bs)?;
+            self.flush_full_async(bs)?;
 
             if tx_rem.is_empty() && inp_rem.is_empty() && out_rem.is_empty() && wit_rem.is_empty() {
                 break;
@@ -835,94 +917,35 @@ impl ParquetSink {
         Ok(())
     }
 
-    fn flush_full_parallel(&mut self, bs: usize) -> Result<(), SinkError> {
-        let blk_b = (self.blocks.buffered >= bs)
-            .then(|| self.blocks.take_batch())
-            .transpose()?;
-        let tx_b = (self.txs.buffered >= bs)
-            .then(|| self.txs.take_batch())
-            .transpose()?;
-        let inp_b = (self.inputs.buffered >= bs)
-            .then(|| self.inputs.take_batch())
-            .transpose()?;
-        let out_b = (self.outputs.buffered >= bs)
-            .then(|| self.outputs.take_batch())
-            .transpose()?;
-        let wit_b = (self.witnesses_w.is_some() && self.witnesses.buffered >= bs)
-            .then(|| self.witnesses.take_batch())
-            .transpose()?;
-
-        let ready = usize::from(blk_b.is_some())
-            + usize::from(tx_b.is_some())
-            + usize::from(inp_b.is_some())
-            + usize::from(out_b.is_some())
-            + usize::from(wit_b.is_some());
-        if ready == 0 {
-            return Ok(());
+    fn flush_full_async(&mut self, bs: usize) -> Result<(), SinkError> {
+        if self.blocks.buffered >= bs {
+            let b = self.blocks.take_batch()?;
+            self.blocks_w.write(b)?;
         }
-        if ready == 1 {
-            if let Some(b) = blk_b {
-                self.blocks_w.write(&b)?;
-            }
-            if let Some(b) = tx_b {
-                self.txs_w.write(&b)?;
-            }
-            if let Some(b) = inp_b {
-                self.inputs_w.write(&b)?;
-            }
-            if let Some(b) = out_b {
-                self.outputs_w.write(&b)?;
-            }
-            if let (Some(b), Some(w)) = (wit_b, self.witnesses_w.as_mut()) {
-                w.write(&b)?;
-            }
-            return Ok(());
+        if self.txs.buffered >= bs {
+            let b = self.txs.take_batch()?;
+            self.txs_w.write(b)?;
         }
-
-        let blocks_w = &mut self.blocks_w;
-        let txs_w = &mut self.txs_w;
-        let inputs_w = &mut self.inputs_w;
-        let outputs_w = &mut self.outputs_w;
-        let witnesses_w = &mut self.witnesses_w;
-
-        let mut r_blk = Ok(());
-        let mut r_tx = Ok(());
-        let mut r_inp = Ok(());
-        let mut r_out = Ok(());
-        let mut r_wit = Ok(());
-
-        rayon::scope(|s| {
-            if let Some(b) = blk_b {
-                let out = &mut r_blk;
-                s.spawn(move |_| *out = blocks_w.write(&b).map_err(SinkError::from));
+        if self.inputs.buffered >= bs {
+            let b = self.inputs.take_batch()?;
+            self.inputs_w.write(b)?;
+        }
+        if self.outputs.buffered >= bs {
+            let b = self.outputs.take_batch()?;
+            self.outputs_w.write(b)?;
+        }
+        if self.witnesses.buffered >= bs {
+            if let Some(w) = self.witnesses_w.as_mut() {
+                let b = self.witnesses.take_batch()?;
+                w.write(b)?;
             }
-            if let Some(b) = tx_b {
-                let out = &mut r_tx;
-                s.spawn(move |_| *out = txs_w.write(&b).map_err(SinkError::from));
-            }
-            if let Some(b) = inp_b {
-                let out = &mut r_inp;
-                s.spawn(move |_| *out = inputs_w.write(&b).map_err(SinkError::from));
-            }
-            if let Some(b) = out_b {
-                let out = &mut r_out;
-                s.spawn(move |_| *out = outputs_w.write(&b).map_err(SinkError::from));
-            }
-            if let (Some(b), Some(w)) = (wit_b, witnesses_w.as_mut()) {
-                let out = &mut r_wit;
-                s.spawn(move |_| *out = w.write(&b).map_err(SinkError::from));
-            }
-        });
-        r_blk?;
-        r_tx?;
-        r_inp?;
-        r_out?;
-        r_wit
+        }
+        Ok(())
     }
 
     /// Flush any partial batches and close all entity files concurrently across
-    /// Rayon workers so Zstd page/footer finalization overlaps across all
-    /// tables.
+    /// their background writer threads so Zstd page/footer finalization
+    /// overlaps across all tables.
     pub fn finish(mut self) -> Result<(), SinkError> {
         let blk_b = (self.blocks.buffered > 0)
             .then(|| self.blocks.take_batch())
@@ -940,32 +963,34 @@ impl ParquetSink {
             .then(|| self.witnesses.take_batch())
             .transpose()?;
 
-        let blocks_w = self.blocks_w;
-        let txs_w = self.txs_w;
-        let inputs_w = self.inputs_w;
-        let outputs_w = self.outputs_w;
-        let witnesses_w = self.witnesses_w;
+        // Enqueue every tail batch first and drop every channel sender so all
+        // entity writer threads finalize and close their Parquet footers in
+        // parallel before we join them.
+        let mut r_blk = blk_b.map_or(Ok(()), |b| self.blocks_w.write(b));
+        let mut r_tx = tx_b.map_or(Ok(()), |b| self.txs_w.write(b));
+        let mut r_inp = inp_b.map_or(Ok(()), |b| self.inputs_w.write(b));
+        let mut r_out = out_b.map_or(Ok(()), |b| self.outputs_w.write(b));
+        let mut r_wit = match (wit_b, self.witnesses_w.as_mut()) {
+            (Some(b), Some(w)) => w.write(b),
+            _ => Ok(()),
+        };
 
-        let mut r_blk = Ok(());
-        let mut r_tx = Ok(());
-        let mut r_inp = Ok(());
-        let mut r_out = Ok(());
-        let mut r_wit = Ok(());
+        self.blocks_w.tx = None;
+        self.txs_w.tx = None;
+        self.inputs_w.tx = None;
+        self.outputs_w.tx = None;
+        if let Some(w) = self.witnesses_w.as_mut() {
+            w.tx = None;
+        }
 
-        rayon::scope(|s| {
-            let o_blk = &mut r_blk;
-            s.spawn(move |_| *o_blk = finish_entity(blk_b, blocks_w));
-            let o_tx = &mut r_tx;
-            s.spawn(move |_| *o_tx = finish_entity(tx_b, txs_w));
-            let o_inp = &mut r_inp;
-            s.spawn(move |_| *o_inp = finish_entity(inp_b, inputs_w));
-            let o_out = &mut r_out;
-            s.spawn(move |_| *o_out = finish_entity(out_b, outputs_w));
-            if let Some(w) = witnesses_w {
-                let o_wit = &mut r_wit;
-                s.spawn(move |_| *o_wit = finish_entity(wit_b, w));
-            }
-        });
+        r_blk = r_blk.and_then(|()| self.blocks_w.join());
+        r_tx = r_tx.and_then(|()| self.txs_w.join());
+        r_inp = r_inp.and_then(|()| self.inputs_w.join());
+        r_out = r_out.and_then(|()| self.outputs_w.join());
+        if let Some(w) = self.witnesses_w.as_mut() {
+            r_wit = r_wit.and_then(|()| w.join());
+        }
+
         r_blk?;
         r_tx?;
         r_inp?;
@@ -1562,6 +1587,59 @@ mod tests {
         let rg0 = builder.metadata().row_group(0);
         assert_eq!(rg0.column(1).compression(), Compression::UNCOMPRESSED); // hash
         assert!(matches!(rg0.column(0).compression(), Compression::ZSTD(_))); // height
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_entity_writer_propagates_worker_error_and_handles_drop_and_panic() {
+        let dir = tmp_dir("async-err");
+        // 1. Worker exits early with a schema mismatch error on a mismatched batch,
+        //    and a subsequent `write()` surfaces the real `SinkError` via `join()`.
+        let w = create_writer(&dir, "blocks", 0, blocks_schema(), 2).unwrap();
+        let mut async_w = AsyncEntityWriter::spawn("blocks-err", w).unwrap();
+        let mut wrong_table = TxsTable::new(1);
+        wrong_table.append(&tx_row(0, 0));
+        let bad_batch = wrong_table.take_batch().unwrap();
+        // Send enough bad batches to outlive channel buffering and observe
+        // `tx.send(batch).is_err()` after the worker exits with the Parquet error.
+        let mut saw_err = None;
+        for _ in 0..16 {
+            if let Err(e) = async_w.write(bad_batch.clone()) {
+                saw_err = Some(e);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(saw_err.is_some(), "expected worker error to surface");
+        // Calling `write()` or `join()` again once `tx`/`handle` are consumed is a no-op.
+        assert!(async_w.write(bad_batch).is_ok());
+        assert!(async_w.join().is_ok());
+
+        // 2. Dropping a `ParquetSink` without calling `finish()` cleanly joins
+        //    all entity worker threads via `Drop`.
+        {
+            let mut sink = ParquetSink::create(
+                &dir,
+                1,
+                SinkConfig {
+                    batch_size: 4,
+                    capture_witness: false,
+                },
+            )
+            .unwrap();
+            sink.push_block(&block_row(0)).unwrap();
+        }
+
+        // 3. A panicking worker thread translates cleanly into `SinkError::Io`.
+        let mut panicky = AsyncEntityWriter {
+            tx: None,
+            handle: Some(std::thread::spawn(|| -> Result<(), SinkError> {
+                panic!("synthetic writer panic");
+            })),
+        };
+        let err = panicky.join().unwrap_err();
+        assert!(matches!(err, SinkError::Io(_)));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

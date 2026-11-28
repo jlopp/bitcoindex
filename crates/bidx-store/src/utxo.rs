@@ -229,10 +229,19 @@ const SLOT_FREE_MARKER: u32 = u32::MAX - 1;
 /// allocations under memory pressure.
 const CACHE_FLUSH_BATCH_ENTRIES: usize = 32_768;
 
-/// Dust / inscription-postage value ceiling (satoshis) at or below which
-/// outputs bypass [`RecentUtxoCache`] and write directly to RocksDB (`0`-sat
-/// burns, `330`-sat P2TR Ordinals/Runes postage, `546`-sat P2PKH/P2WPKH dust).
-pub const DUST_UTXO_THRESHOLD_SAT: u64 = 546;
+/// Value ceiling (satoshis) at or below which outputs unconditionally bypass
+/// [`RecentUtxoCache`] (`0`-sat unspendable/burn outputs).
+///
+/// Historically this was `546` sats, assuming dust is never spent. On mainnet
+/// post-height `770,000`, Ordinals/BRC-20/Runes `330`-sat and `546`-sat outputs
+/// have *very* high short-term spend turnover (transfer inscriptions, mint
+/// chains, marketplace swaps). Bypassing them pushed 114M+ hot outputs straight
+/// into RocksDB during heights `800k..900k`, causing 67M+ DB misses (`2,077s`)
+/// and 104 GB of compaction writes while leaving `RecentUtxoCache` underfilled.
+/// Letting standard spendable `330–546`-sat outputs enter `RecentUtxoCache`
+/// cancels short-lived ones in RAM; truly unspent dust still spills cleanly
+/// via FIFO eviction at no extra cost.
+pub const DUST_UTXO_THRESHOLD_SAT: u64 = 0;
 
 /// Output-count threshold identifying mass-dusting / airdrop transactions.
 pub const HIGH_FANOUT_OUTPUT_THRESHOLD: u32 = 64;
@@ -244,14 +253,15 @@ pub const HIGH_FANOUT_DUST_SAT: u64 = 1_000;
 /// enter [`RecentUtxoCache`] (`true`) or bypass it directly to RocksDB
 /// (`false`).
 ///
-/// Cold outputs (`<= 546` sat dust/inscriptions, `BareMultisig`
+/// Truly cold/unspendable outputs (`0`-sat burns, `BareMultisig`
 /// Counterparty/Stamps data, `Unknown`/`WitnessUnknown` non-standard scripts,
-/// and high-fanout dust) have near-zero spend probability; bypassing the cache
-/// keeps 100% of `RecentUtxoCache` slots dedicated to high-turnover UTXOs that
-/// cancel in RAM without ever touching RocksDB.
+/// and high-fanout mass-dusting airdrops `>= 64` outputs `<= 1_000` sat)
+/// bypass the cache; standard spendable outputs (including `330`/`546`-sat
+/// Ordinals/Runes UTXOs) enter `RecentUtxoCache` so short-lived ones cancel in
+/// RAM without ever touching RocksDB.
 #[inline]
 pub(crate) fn should_cache_utxo(val: &UtxoValue, tx_output_count: u32) -> bool {
-    if val.value_sat <= DUST_UTXO_THRESHOLD_SAT {
+    if val.value_sat == DUST_UTXO_THRESHOLD_SAT {
         return false;
     }
     if matches!(
@@ -545,11 +555,24 @@ impl RecentUtxoCache {
     /// spilled to RocksDB (either because the cache is at `max_entries` and
     /// evicted the oldest FIFO entry, or because `max_entries == 0`). If `key`
     /// is already present, refreshes in place without altering FIFO recency.
+    #[cfg(test)]
+    #[inline]
     fn insert(&mut self, key: [u8; 36], val: UtxoValue) -> Option<([u8; 36], UtxoValue)> {
+        let h = hash_outpoint(&key);
+        self.insert_hashed(key, h, val)
+    }
+
+    /// Insert using a precomputed [`hash_outpoint`] so batched callers can
+    /// prefetch `buckets[h & mask]` ahead of each insert.
+    fn insert_hashed(
+        &mut self,
+        key: [u8; 36],
+        h: u64,
+        val: UtxoValue,
+    ) -> Option<([u8; 36], UtxoValue)> {
         if self.max_entries == 0 {
             return Some((key, val));
         }
-        let h = hash_outpoint(&key);
         if let Some((_, slot)) = self.find(&key, h) {
             self.entries[slot as usize].set_val(val);
             return None;
@@ -600,6 +623,7 @@ impl RecentUtxoCache {
     }
 
     /// Look up a spent outpoint, unlinking it and recycling its slot on a hit.
+    #[cfg(test)]
     fn remove(&mut self, key: &[u8; 36]) -> Option<UtxoValue> {
         let h = hash_outpoint(key);
         self.remove_hashed(key, h)
@@ -886,11 +910,11 @@ fn read_varint(b: &mut &[u8]) -> Option<u64> {
 
 /// Default contiguous lookahead window size for [`UtxoStore::apply_window_in_place`].
 ///
-/// Resolving up to 16 ready blocks as one unit cancels ~18-24% of cross-block
-/// spends directly in `pending` before they ever touch [`RecentUtxoCache`] or
-/// RocksDB, and coalesces RocksDB `batched_multi_get_cf` + `WriteBatch` calls
-/// into 8-16x larger key-sorted batches.
-pub const DEFAULT_UTXO_WINDOW_BLOCKS: usize = 16;
+/// Resolving up to 32 ready blocks as one unit cancels cross-block spends
+/// directly in `pending` before they ever touch [`RecentUtxoCache`] or
+/// RocksDB, and coalesces RocksDB `batched_multi_get_cf` (with async I/O) and
+/// `WriteBatch` commits into ~16-32x larger key-sorted batches.
+pub const DEFAULT_UTXO_WINDOW_BLOCKS: usize = 32;
 
 /// Mutable view of one block inside a multi-block UTXO apply window.
 pub struct WindowBlock<'a> {
@@ -944,6 +968,10 @@ struct ApplyScratch {
     /// Pending inputs awaiting batched `RecentUtxoCache` lookup with software
     /// prefetching: `(key, hash, block_idx, flat_input_idx)`.
     cache_probes: Vec<([u8; 36], u64, u16, u32)>,
+    /// Surviving outputs staged with precomputed [`hash_outpoint`] hashes so
+    /// [`UtxoStore::commit_pending_utxos`] can prefetch `RecentUtxoCache`
+    /// buckets ahead of each insert.
+    commit_staged: Vec<([u8; 36], u64, UtxoValue)>,
 }
 
 pub struct UtxoStore {
@@ -1038,11 +1066,14 @@ const COMPACTION_READAHEAD_BYTES: usize = 2 << 20;
 const COMPACTION_RATE_LIMIT_BYTES: i64 = 2 << 30;
 
 /// `estimated_entry_charge` for the HyperClockCache: the fixed charge reserved
-/// per cached entry. RocksDB recommends the larger of the data-block and
-/// metadata-block size; 16 KiB is a conservative value for a block cache whose
-/// blocks are mostly small UTXO entries. Erring low costs a little metadata
-/// space, which is the safe direction (erring high forces evictions).
-const CACHE_ENTRY_CHARGE: usize = 16 << 10;
+/// per cached entry. RocksDB sizes the HyperClock table to
+/// `capacity / estimated_entry_charge` slots. Our SST data blocks and
+/// partitioned index/filter blocks are 4 KiB (uncompressed, ~2-3 KiB LZ4
+/// compressed); setting this to `16 KiB` sized the clock table 4x too small and
+/// caused HyperClockCache to stall at ~49% of its configured byte capacity
+/// (`1.85 GB / 3.79 GB`). Using `4 KiB` lets the cache utilize its full byte
+/// budget.
+const CACHE_ENTRY_CHARGE: usize = 4 << 10;
 
 /// Steady-state L0 compaction and write-throttle triggers.
 const L0_COMPACTION_TRIGGER: i32 = 8;
@@ -1139,6 +1170,9 @@ fn apply_write_tuning(opts: &mut Options, bulk: bool, memtable_budget_bytes: usi
     // the outpoint is in an older SST.
     opts.set_memtable_prefix_bloom_ratio(0.05);
     opts.set_memtable_whole_key_filtering(true);
+    // Use 2 MiB transparent huge pages for memtable arenas (falls back cleanly
+    // to normal pages if unavailable) to cut TLB misses on 512 MiB Skiplists.
+    opts.set_memtable_huge_page_size(2 << 20);
 
     if bulk {
         // Let the bottommost level absorb the bulk of the data instead of
@@ -1569,23 +1603,34 @@ impl UtxoStore {
     fn commit_pending_utxos(
         &self,
         pending: &mut FxHashMap<[u8; 36], (UtxoValue, u32)>,
+        commit_staged: &mut Vec<([u8; 36], u64, UtxoValue)>,
         batch: &mut WriteBatch,
     ) -> (u64, u64, u64) {
         let mut cache_inserts = 0u64;
         let mut cache_evictions = 0u64;
         let mut cache_bypasses = 0u64;
         if let Some(ref cache) = self.recent {
-            let mut c = cache.lock();
+            commit_staged.clear();
             for (key, (val, tx_out_cnt)) in pending.drain() {
                 if should_cache_utxo(&val, tx_out_cnt) {
-                    cache_inserts += 1;
-                    if let Some((ev_k, ev_v)) = c.insert(key, val) {
-                        cache_evictions += 1;
-                        batch.put(ev_k, ev_v.encode());
-                    }
+                    commit_staged.push((key, hash_outpoint(&key), val));
                 } else {
                     cache_bypasses += 1;
                     batch.put(key, val.encode());
+                }
+            }
+            const PREFETCH_DIST: usize = 8;
+            let mut c = cache.lock();
+            let n = commit_staged.len();
+            cache_inserts = n as u64;
+            for i in 0..n {
+                if i + PREFETCH_DIST < n {
+                    c.prefetch_bucket(commit_staged[i + PREFETCH_DIST].1);
+                }
+                let (key, h, val) = commit_staged[i];
+                if let Some((ev_k, ev_v)) = c.insert_hashed(key, h, val) {
+                    cache_evictions += 1;
+                    batch.put(ev_k, ev_v.encode());
                 }
             }
         } else {
@@ -1615,6 +1660,8 @@ impl UtxoStore {
             misses,
             resolved,
             same_block,
+            cache_probes,
+            commit_staged,
             ..
         } = &mut *scratch;
         pending.clear();
@@ -1622,6 +1669,7 @@ impl UtxoStore {
         resolved.clear();
         resolved.resize(inputs.len(), None);
         same_block.clear();
+        cache_probes.clear();
         for tx in txs.iter_mut() {
             tx.fee = 0;
         }
@@ -1662,24 +1710,39 @@ impl UtxoStore {
         let mut pending_hits = 0u64;
         let mut cache_hits = 0u64;
 
-        {
-            let mut recent_guard = self.recent.as_ref().map(|c| c.lock());
-            for (idx, inp) in inputs.iter().enumerate() {
-                if inp.is_coinbase {
-                    continue;
+        let has_recent = self.recent.is_some();
+        for (idx, inp) in inputs.iter().enumerate() {
+            if inp.is_coinbase {
+                continue;
+            }
+            let key = make_key(&inp.prev_txid, inp.prev_vout);
+            if let Some((v, _)) = pending.remove(&key) {
+                if self.undo_enabled {
+                    same_block.insert(key);
                 }
-                let key = make_key(&inp.prev_txid, inp.prev_vout);
-                if let Some((v, _)) = pending.remove(&key) {
-                    if self.undo_enabled {
-                        same_block.insert(key);
-                    }
-                    pending_hits += 1;
-                    resolved[idx] = Some((v, false));
-                } else if let Some(v) = recent_guard.as_mut().and_then(|c| c.remove(&key)) {
+                pending_hits += 1;
+                resolved[idx] = Some((v, false));
+            } else if has_recent {
+                cache_probes.push((key, hash_outpoint(&key), 0, idx as u32));
+            } else {
+                misses.push((idx, key));
+            }
+        }
+
+        if let Some(ref recent) = self.recent {
+            const PREFETCH_DIST: usize = 8;
+            let mut c = recent.lock();
+            let n = cache_probes.len();
+            for i in 0..n {
+                if i + PREFETCH_DIST < n {
+                    c.prefetch_bucket(cache_probes[i + PREFETCH_DIST].1);
+                }
+                let (key, h, _, idx) = cache_probes[i];
+                if let Some(v) = c.remove_hashed(&key, h) {
                     cache_hits += 1;
-                    resolved[idx] = Some((v, false));
+                    resolved[idx as usize] = Some((v, false));
                 } else {
-                    misses.push((idx, key));
+                    misses.push((idx as usize, key));
                 }
             }
         }
@@ -1692,6 +1755,9 @@ impl UtxoStore {
             let cf = self.cf_utxo();
             let mut ro = rocksdb::ReadOptions::default();
             ro.set_async_io(true);
+            if !self.undo_enabled {
+                ro.set_verify_checksums(false);
+            }
             let t0 = std::time::Instant::now();
             let results = self.db.batched_multi_get_cf_opt(
                 &cf,
@@ -1731,7 +1797,7 @@ impl UtxoStore {
         finalize_block_fees(block_row, txs, inputs, outputs);
         let t_commit = std::time::Instant::now();
         let (cache_inserts, cache_evictions, cache_bypasses) =
-            self.commit_pending_utxos(pending, &mut batch);
+            self.commit_pending_utxos(pending, commit_staged, &mut batch);
         let commit_cache_nanos = t_commit.elapsed().as_nanos() as u64;
 
         if self.undo_enabled {
@@ -1808,6 +1874,7 @@ impl UtxoStore {
             window_resolved,
             window_offsets,
             cache_probes,
+            commit_staged,
             ..
         } = &mut *scratch;
         pending.clear();
@@ -1909,6 +1976,7 @@ impl UtxoStore {
             let cf = self.cf_utxo();
             let mut ro = rocksdb::ReadOptions::default();
             ro.set_async_io(true);
+            ro.set_verify_checksums(false);
             let t0 = std::time::Instant::now();
             let results = self.db.batched_multi_get_cf_opt(
                 &cf,
@@ -1955,7 +2023,7 @@ impl UtxoStore {
 
         let t_commit = std::time::Instant::now();
         let (cache_inserts, cache_evictions, cache_bypasses) =
-            self.commit_pending_utxos(pending, &mut batch);
+            self.commit_pending_utxos(pending, commit_staged, &mut batch);
         stats.commit_cache_nanos = t_commit.elapsed().as_nanos() as u64;
         stats.cache_inserts = cache_inserts;
         stats.cache_evictions = cache_evictions;
@@ -4220,13 +4288,12 @@ mod tests {
             address_hash: [0x11; 32],
         };
 
-        // Dust boundary (`<= 546` sat rejected, `>= 547` sat admitted).
+        // 0-sat burns bypass the cache, while standard spendable outputs
+        // including 330/546-sat Ordinals/Runes postage enter the cache so
+        // short-lived inscriptions cancel in RAM instead of thrashing RocksDB.
         assert!(!should_cache_utxo(&mk(0, ScriptType::P2WPKH), 2));
-        assert!(!should_cache_utxo(&mk(330, ScriptType::P2TR), 2));
-        assert!(!should_cache_utxo(
-            &mk(DUST_UTXO_THRESHOLD_SAT, ScriptType::P2PKH),
-            2
-        ));
+        assert!(should_cache_utxo(&mk(330, ScriptType::P2TR), 2));
+        assert!(should_cache_utxo(&mk(546, ScriptType::P2PKH), 2));
         assert!(should_cache_utxo(
             &mk(DUST_UTXO_THRESHOLD_SAT + 1, ScriptType::P2PKH),
             2
@@ -4278,8 +4345,9 @@ mod tests {
         let tx_hot = [0xA1u8; 32];
         let tx_cold = [0xB2u8; 32];
         let hot_out = out_row(0, 0, 0, tx_hot, 50_000);
-        let mut dust_out = out_row(0, 1, 0, tx_cold, 330);
-        dust_out.script_type = bidx_core::ScriptType::P2TR as u8;
+        let mut runes_out = out_row(0, 0, 1, tx_hot, 330);
+        runes_out.script_type = bidx_core::ScriptType::P2TR as u8;
+        let zero_out = out_row(0, 1, 0, tx_cold, 0);
         let mut msig_out = out_row(0, 1, 1, tx_cold, 20_000);
         msig_out.script_type = bidx_core::ScriptType::BareMultisig as u8;
 
@@ -4288,19 +4356,22 @@ mod tests {
             0,
             &[tx_row(0, 0, tx_hot), tx_row(0, 1, tx_cold)],
             &[],
-            &[hot_out, dust_out, msig_out],
+            &[hot_out, runes_out, zero_out, msig_out],
         );
 
-        // Only `tx_hot:0` entered `RecentUtxoCache`, and because the cache is
-        // write-back, `tx_hot:0` has NOT been written to RocksDB! Meanwhile
-        // both cold outputs bypassed RAM straight into RocksDB.
-        assert_eq!(db.cache_stats().unwrap().entries, 1);
+        // Both standard outputs (`tx_hot:0` and 330-sat P2TR `tx_hot:1`)
+        // entered `RecentUtxoCache`, and because the cache is write-back,
+        // neither has been written to RocksDB! Meanwhile both cold outputs
+        // (0-sat burn + BareMultisig) bypassed RAM straight into RocksDB.
+        assert_eq!(db.cache_stats().unwrap().entries, 2);
         assert!(db.db.get_pinned(make_key(&tx_hot, 0)).unwrap().is_none());
+        assert!(db.db.get_pinned(make_key(&tx_hot, 1)).unwrap().is_none());
         assert!(db.db.get_pinned(make_key(&tx_cold, 0)).unwrap().is_some());
         assert!(db.db.get_pinned(make_key(&tx_cold, 1)).unwrap().is_some());
 
-        // Block 1 spends all three: `tx_hot:0` cancels purely in RAM (never
-        // touching RocksDB!), while `tx_cold:0` and `tx_cold:1` resolve via DB.
+        // Block 1 spends all four: `tx_hot:0` and `tx_hot:1` cancel purely in
+        // RAM (never touching RocksDB!), while `tx_cold:0` and `tx_cold:1`
+        // resolve via DB.
         let spend_tx = [0xC3u8; 32];
         let r = apply_test(
             &db,
@@ -4308,12 +4379,13 @@ mod tests {
             &[tx_row(1, 0, spend_tx)],
             &[
                 inp_row(1, 0, 0, spend_tx, tx_hot, 0, false),
-                inp_row(1, 0, 1, spend_tx, tx_cold, 0, false),
-                inp_row(1, 0, 2, spend_tx, tx_cold, 1, false),
+                inp_row(1, 0, 1, spend_tx, tx_hot, 1, false),
+                inp_row(1, 0, 2, spend_tx, tx_cold, 0, false),
+                inp_row(1, 0, 3, spend_tx, tx_cold, 1, false),
             ],
             &[out_row(1, 0, 0, spend_tx, 70_000)],
         );
-        assert_eq!(r.cache_hits, 1);
+        assert_eq!(r.cache_hits, 2);
         assert_eq!(r.db_lookups, 2);
         assert_eq!(r.missing, 0);
         assert_eq!(r.fees, vec![330]);
@@ -4423,9 +4495,9 @@ mod tests {
                 &[inp_row(0, 0, 0, t_seed, [0u8; 32], 0xFFFF_FFFF, true)],
                 &[
                     out_row(0, 0, 0, t_seed, 90_000),
-                    // Dust <= 546 sat exercises the `should_cache_utxo == false`
+                    // 0-sat burn exercises the `should_cache_utxo == false`
                     // direct-to-RocksDB path when surviving `pending`.
-                    out_row(0, 1, 0, t_cold, 500),
+                    out_row(0, 1, 0, t_cold, 0),
                 ],
             );
             db.flush().unwrap();
@@ -4475,7 +4547,7 @@ mod tests {
                     vec![
                         out_row(1, 0, 0, t1_cb, 50_000),
                         out_row(1, 1, 0, t1, 40_000),
-                        out_row(1, 1, 1, t1, 500),
+                        out_row(1, 1, 1, t1, 0),
                         opret.clone(),
                         orphan_out.clone(),
                     ],
@@ -4714,7 +4786,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_live);
 
         // Exercise write-back FIFO eviction AND cache-bypass inside `apply_window_in_place`
-        // using a tiny 1-slot cache (one dust output bypasses the cache directly to `batch.put`,
+        // using a tiny 1-slot cache (one 0-sat burn bypasses the cache directly to `batch.put`,
         // and two standard outputs exceed the 1-slot capacity).
         let dir_evict = tmp_path("win_evict");
         let tiny = UtxoStore::open_cached(&dir_evict, CACHE_ENTRY_COST).unwrap();
@@ -4722,7 +4794,7 @@ mod tests {
         p2wpkh0.script_type = bidx_core::ScriptType::P2WPKH as u8;
         let mut p2wpkh1 = out_row(0, 0, 1, t4, 60_000);
         p2wpkh1.script_type = bidx_core::ScriptType::P2WPKH as u8;
-        let mut dust_out = out_row(0, 0, 2, t4, 100);
+        let mut dust_out = out_row(0, 0, 2, t4, 0);
         dust_out.script_type = bidx_core::ScriptType::P2WPKH as u8;
         let mut eb0_tx = tx_row(0, 0, t4);
         eb0_tx.output_count = 3;
@@ -4944,6 +5016,44 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
         assert_eq!(s1.db_lookups, 0);
         assert_eq!(s1.missing, 0);
         assert!(s1.lookup_nanos > 0);
+
+        // Also exercise single-block `apply_block_in_place` with >= 10 cached
+        // inputs so its `i + PREFETCH_DIST < n` prefetch lookahead fires too.
+        let txid2 = [0x67u8; 32];
+        let outs2: Vec<OutputRow> = (0..12u32)
+            .map(|i| out_row(5, 0, i, txid2, 20_000 + i as u64))
+            .collect();
+        let s2 = db
+            .apply_block_in_place(
+                5,
+                &mut bidx_core::BlockRow {
+                    height: 5,
+                    ..Default::default()
+                },
+                &mut [tx_row(5, 0, txid2)],
+                &mut [],
+                &outs2,
+            )
+            .unwrap();
+        assert_eq!(s2.cache_inserts, 12);
+        let spend_txid2 = [0x68u8; 32];
+        let mut inps2: Vec<InputRow> = (0..12u32)
+            .map(|i| inp_row(6, 0, i, spend_txid2, txid2, i, false))
+            .collect();
+        let s3 = db
+            .apply_block_in_place(
+                6,
+                &mut bidx_core::BlockRow {
+                    height: 6,
+                    ..Default::default()
+                },
+                &mut [tx_row(6, 0, spend_txid2)],
+                &mut inps2,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(s3.cache_hits, 12);
+        assert_eq!(s3.db_lookups, 0);
         let _ = std::fs::remove_dir_all(&dir);
 
         // 3. Multi-block window on a no-cache store with a non-coinbase miss

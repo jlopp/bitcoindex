@@ -16,7 +16,6 @@ arrow.workspace = true
 parquet.workspace = true
 byteorder.workspace = true
 parking_lot.workspace = true
-rayon.workspace = true
 rustc-hash.workspace = true
 
 [dev-dependencies]

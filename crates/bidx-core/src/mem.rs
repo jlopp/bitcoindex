@@ -35,16 +35,20 @@
 //! are sized *last*, as whatever is left over, so they can never push the total
 //! past the ceiling.
 
-/// One eighth of `MemAvailable` is reserved for the kernel page cache (which
-/// backs `blk*.dat`, SST, and Parquet I/O) and against `MemAvailable` being
-/// optimistic (cgroup limits, memory fragmentation, or competing host
-/// processes).
-const RESERVE_FRACTION_DENOM: u64 = 8;
+/// One sixteenth of `MemAvailable` (~6.25%) is reserved for the kernel page
+/// cache (which backs `blk*.dat`, SST, and Parquet I/O) and against
+/// `MemAvailable` being optimistic (cgroup limits, memory fragmentation, or
+/// competing host processes).
+const RESERVE_FRACTION_DENOM: u64 = 16;
 
-/// Fixed reserve for the runtime itself: parse worker scratch, the reorder
-/// buffer, in-flight sink batches, and allocator slack. Kept in KiB to match
-/// `/proc/meminfo`.
-pub const RUNTIME_RESERVE_KB: u64 = 2 * 1024 * 1024; // 2 GiB
+/// OS safety cushion kept below `MemAvailable` when deriving the watchdog
+/// ceiling (`ceiling_kb = available - available/16 - RUNTIME_RESERVE_KB`).
+/// Runtime heap structures (memtables, decoded blk files, fixed runtime) are
+/// accounted for *inside* `ceiling_kb` via `MEMTABLE_BUDGET_KB`,
+/// `FIXED_RUNTIME_RESERVE_KB`, and `file_cache_kb`, so this constant only needs
+/// to protect the kernel/host from OOM rather than double-reserving our own
+/// heap. Kept in KiB to match `/proc/meminfo`.
+pub const RUNTIME_RESERVE_KB: u64 = 1024 * 1024; // 1 GiB
 
 /// RocksDB memtable budget: `write_buffer_size (512 MiB) *
 /// max_write_buffer_number (4)` for the UTXO family, plus the two small aux
@@ -57,7 +61,7 @@ pub const MEMTABLE_BUDGET_KB: u64 = 2 * 1024 * 1024; // 2 GiB
 /// `pending` map, `ParquetSink`'s column builders and Zstd encoders, RocksDB's
 /// background compaction buffers and `TableReader` handles, and multi-thread
 /// allocator arena slack.
-pub const FIXED_RUNTIME_RESERVE_KB: u64 = 2 * 1024 * 1024; // 2 GiB
+pub const FIXED_RUNTIME_RESERVE_KB: u64 = 1536 * 1024; // 1.5 GiB
 
 /// Decoded size of one blk file held by the file LRU. Bitcoin Core v28 stores
 /// blk files XOR-obfuscated, so opening one allocates a full decoded buffer of
@@ -67,29 +71,30 @@ pub const DECODED_FILE_KB: u64 = 128 * 1024; // 128 MiB
 /// Upper bound on resident files in the decoded-blk LRU. Because parse workers
 /// pull heights from a sequential cursor, all workers stay within a small
 /// window of heights (typically 1-2 `blk*.dat` files, occasionally 3-4 when
-/// Bitcoin Core wrote blocks slightly out of order), so 8 files (1 GiB) keeps
-/// hit rates near 100% without pinning 2 GiB.
-pub const MAX_FILE_CACHE_FILES: usize = 8;
+/// Bitcoin Core wrote blocks slightly out of order), so 6 files (768 MiB) keeps
+/// hit rates near 100% while freeing 256 MiB for UTXO caches.
+pub const MAX_FILE_CACHE_FILES: usize = 6;
 
 /// Fraction of the post-overhead ceiling the caches may occupy. The remaining
-/// 25% is the spike margin for RocksDB compaction bursts, file-backed `mmap`
-/// pages counted in `VmRSS`, and allocator arena retention.
-pub const CACHE_FRACTION_PCT: u64 = 75;
+/// 10% (plus the watchdog's soft-shedding band at `SOFT_PCT`% of `ceiling_kb`)
+/// absorbs RocksDB compaction bursts and allocator arena slack without leaving
+/// ~10 GiB of RAM idle on 32 GiB hosts.
+pub const CACHE_FRACTION_PCT: u64 = 90;
 
 /// Soft-threshold percentage of `ceiling_kb`: cache-shedding starts here,
-/// leaving a 20% runway before the hard ceiling for progressive relief steps
-/// to take effect.
-pub const SOFT_PCT: u64 = 80;
+/// leaving a 14% runway before the hard ceiling for progressive 25% relief
+/// steps to take effect without artificially pinning RSS at 50-60% of RAM.
+pub const SOFT_PCT: u64 = 86;
 
 /// Hysteresis recovery percentage of `ceiling_kb`: pressure clears once RSS
 /// drops back below this band.
-pub const RECOVER_PCT: u64 = 72;
+pub const RECOVER_PCT: u64 = 78;
 
 /// Low-utilization percentage of `ceiling_kb`: when RSS stays below this band
 /// and free host RAM confirms headroom, previously shed caches grow back toward
 /// their initial planned caps so transient bursts (e.g. heavy compaction waves)
 /// do not permanently strand the machine at half capacity.
-pub const GROW_PCT: u64 = 68;
+pub const GROW_PCT: u64 = 74;
 
 /// Multiplicative shed factor (`num / denom = 3/4`, i.e. 25% per relief step)
 /// applied under soft memory pressure instead of cliff-edge halving.
@@ -338,11 +343,12 @@ mod tests {
 
     #[test]
     fn plan_splits_usable_memory_between_the_two_caches() {
-        // 32 GiB available, 32 GiB total: ceiling = 32 - 4 - 2 = 26 GiB,
-        // file LRU = clamp(26/16 GiB / 128 MiB, 1, 8) = 8 files = 1 GiB,
-        // overhead = 2 + 2 + 1 = 5 GiB, cache = (26 - 5) * 75% = 15.75 GiB,
-        // recent = 70% = 11.025 GiB, block = 4.725 GiB. Assert the exact
-        // arithmetic rather than a range so a change to any constant is caught.
+        // 32 GiB available, 32 GiB total: ceiling = 32 - 2 - 1 = 29 GiB,
+        // file LRU = clamp(29/16 GiB / 128 MiB, 1, 6) = 6 files = 0.75 GiB,
+        // overhead = 2 + 1.5 + 0.75 = 4.25 GiB, cache = (29 - 4.25) * 90% =
+        // 22.275 GiB, recent = 70% = 15.5925 GiB, block = 6.6825 GiB. Assert
+        // the exact arithmetic rather than a range so a change to any constant
+        // is caught.
         let avail = 32 * 1024 * 1024; // KiB
         let total = 32 * 1024 * 1024;
         let p = plan_memory(avail, total);
@@ -433,8 +439,8 @@ mod tests {
         );
         // ...a medium ceiling scales proportionally...
         assert_eq!(
-            plan_memory(16 * 1024 * 1024, 16 * 1024 * 1024).file_cache_files,
-            6
+            plan_memory(12 * 1024 * 1024, 12 * 1024 * 1024).file_cache_files,
+            5
         );
         // ...and a large one caps at MAX_FILE_CACHE_FILES rather than pinning gigabytes.
         assert_eq!(
@@ -445,8 +451,8 @@ mod tests {
 
     #[test]
     fn plan_at_the_default_fallback_is_conservative() {
-        // The fallback (3 GiB available) must stay small: ceiling = 3 - 0.375 - 2
-        // = 0.625 GiB, so the caches are well under the legacy 1 GiB block cache.
+        // The fallback (3 GiB available) must stay small: ceiling = 3 - 0.1875 - 1
+        // = 1.8125 GiB, so the block cache stays well under the legacy 1 GiB default.
         let p = plan_memory(FALLBACK_AVAILABLE_KB, FALLBACK_AVAILABLE_KB);
         assert!(p.block_cache_bytes < 1024 * 1024 * 1024);
     }
