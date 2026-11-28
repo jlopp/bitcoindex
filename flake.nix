@@ -57,6 +57,10 @@
           # GCC/clang no longer provide (same workaround as the Dockerfile).
           CXXFLAGS = "-include cstdint";
           LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+          # Override `.cargo/config.toml`'s `-C target-cpu=native` so Nix
+          # builds stay reproducible and portable across hosts of the same arch.
+          CARGO_ENCODED_RUSTFLAGS = "";
+          RUSTFLAGS = "";
 
           # Only the two end-user binaries; the other crates are libraries.
           cargoBuildFlags = [

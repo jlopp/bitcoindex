@@ -99,6 +99,12 @@ jobs:
                 && '-I/project/.build-shim/include'
                 || format('-I{0}/.build-shim/include', github.workspace) }}
           CXXFLAGS: "-include cstdint"
+          # Override `.cargo/config.toml`'s `-C target-cpu=native` so published
+          # release binaries are portable across all CPUs of the target arch
+          # (e.g. runners with AVX-512 must not emit EVEX instructions for hosts
+          # without AVX-512).
+          CARGO_ENCODED_RUSTFLAGS: ""
+          RUSTFLAGS: ""
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
             cross build --release --locked -p bidx-cli --target ${{ matrix.target }}

@@ -206,8 +206,10 @@ impl IntervalStatsTracker {
     }
 
     /// If `next_height` has reached or crossed the next checkpoint boundary,
-    /// snapshot gauges, emit formatted lines via `progress.println`, reset
-    /// interval deltas, and store the report.
+    /// snapshot gauges, emit formatted lines to stderr (suspending any active
+    /// progress bar so interactive TTY rendering is not corrupted while
+    /// redirected/piped logs still receive every checkpoint), reset interval
+    /// deltas, and store the report.
     #[inline]
     pub fn maybe_emit(
         &mut self,
@@ -219,7 +221,10 @@ impl IntervalStatsTracker {
             return;
         }
         let report = self.snapshot_and_reset(next_height, utxo);
-        progress.println(report.format_lines());
+        let msg = report.format_lines();
+        progress.suspend(|| {
+            eprintln!("{msg}");
+        });
         self.reports.push(report);
     }
 

@@ -24,6 +24,8 @@
 passthrough = [
     "BINDGEN_EXTRA_CLANG_ARGS",
     "CXXFLAGS",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
 ]
 
 [target.x86_64-unknown-linux-musl]

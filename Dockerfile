@@ -26,6 +26,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /src
 
+# Override `.cargo/config.toml`'s `-C target-cpu=native` so published
+# container images remain portable across all CPUs of the target architecture.
+ENV CARGO_ENCODED_RUSTFLAGS="" \
+    RUSTFLAGS=""
+
 # Warm the dependency cache: copy manifests first, build a stub, then copy the
 # real sources. Keeps rebuilds fast when only crate code changes.
 COPY Cargo.toml Cargo.lock ./
