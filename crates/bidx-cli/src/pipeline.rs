@@ -48,22 +48,27 @@ use tracing::{info, warn};
 /// more than this many blocks behind, workers spin briefly to give it
 /// time to drain — prevents pathological growth when an early height is
 /// slow and the ordered consumer can't drain the buffer. Sized at `2 *
-/// DEFAULT_UTXO_WINDOW_BLOCKS` (64 blocks ≈ ~250 MB worst-case headroom) so
-/// workers always have enough slack to build full 32-block contiguous UTXO
-/// windows even when a few blocks finish parsing slightly out of order.
+/// DEFAULT_UTXO_WINDOW_BLOCKS` (128 blocks) so workers always have enough
+/// slack to build full 64-block contiguous UTXO windows even when blocks
+/// finish parsing slightly out of order.
 ///
 /// Public so `bidx bench` can sweep it without a rebuild.
-pub const REORDER_HIGH: usize = 64;
+pub const REORDER_HIGH: usize = 128;
 /// Worker -> consumer channel depth. Bounded tightly (`2 * REORDER_HIGH`) so
 /// parsed `FullBlock`s cannot pile up by the hundreds in the channel while the
 /// ordered consumer is inside a slow `apply_window` or flush.
-pub const CHANNEL_DEPTH: usize = 128;
+pub const CHANNEL_DEPTH: usize = 256;
 
 /// Consumer -> sink channel depth. The sink thread overlaps Parquet I/O with
-/// the UTXO apply, so keeping enough slots for a full 32-block apply window
+/// the UTXO apply, so keeping enough slots for a full 64-block apply window
 /// lets the consumer hand off an entire window without stalling while the sink
 /// thread drains it into its async per-entity Parquet writers.
-pub const SINK_CHANNEL_DEPTH: usize = 32;
+pub const SINK_CHANNEL_DEPTH: usize = 64;
+
+/// Brief coalesce wait when an incomplete UTXO window encounters a missing
+/// height `next + k` while parse workers are still active, preventing partial
+/// ~21-block window dispatches caused by minor Rayon completion jitter.
+pub(crate) const WINDOW_COALESCE_WAIT: std::time::Duration = std::time::Duration::from_micros(250);
 
 /// Sink -> ClickHouse part-loader channel depth. Bounds the number of completed
 /// Parquet parts waiting on disk when `--stream-clickhouse --unlink-loaded-parts`
@@ -1160,18 +1165,26 @@ pub(crate) const PRESSURE_GROW_COOLDOWN: std::time::Duration = std::time::Durati
 /// Bidirectional adaptive memory controller shared by `consume_ordered` and
 /// `bench::bench_consume`.
 ///
-/// 1. **Under soft pressure (`pressured == true`):** trims cache budgets by 25%
-///    immediately on the rising edge and every [`PRESSURE_RELIEF_COOLDOWN`]
-///    thereafter until RSS recovers or all caches hit their floors.
+/// 1. **Under soft pressure (`pressured == true`):**
+///    - **Gentle Stage 0 (first rising edge):** shrinks only the decoded
+///      `ThreadFileCache` LRU and calls `bidx_core::trim_allocator()` to return
+///      idle glibc/C++ thread-arena pages back to Linux *without* touching
+///      `RecentUtxoCache` or RocksDB's `HyperClockCache` (avoiding transient
+///      dirty-UTXO memtable flushes and L6 data-block thrashing on brief
+///      compaction spikes).
+///    - **Sustained pressure (if `VmRSS` stays pressured across
+///      [`PRESSURE_RELIEF_COOLDOWN`], or `file_cache_bound` is already at its
+///      `1`-file floor):** trims `RecentUtxoCache` and `HyperClockCache` by 25%
+///      every cooldown step until RSS recovers or all caches hit their floors.
 /// 2. **Under sustained headroom (`!pressured && headroom_bytes > 0`):** after
 ///    [`PRESSURE_GROW_COOLDOWN`] of continuous low RSS + free host RAM, steps
 ///    previously shed caches back up by 25% (capped by `headroom_bytes` and the
-///    initial planned caps) so a transient memory spike around e.g. block
-///    684,000 never strands the machine at half capacity for the rest of the
-///    run.
+///    initial planned caps) so a transient memory spike never strands the
+///    machine below planned capacity.
 pub(crate) struct PressureState {
     last_relief: Option<std::time::Instant>,
     headroom_since: Option<std::time::Instant>,
+    gentle_step_taken: bool,
     pub(crate) file_cache_bound: usize,
     file_cache_max: usize,
 }
@@ -1182,6 +1195,7 @@ impl PressureState {
         Self {
             last_relief: None,
             headroom_since: None,
+            gentle_step_taken: false,
             file_cache_bound: cap,
             file_cache_max: cap,
         }
@@ -1197,6 +1211,7 @@ impl PressureState {
     ) -> Result<usize> {
         if !pressured {
             self.last_relief = None;
+            self.gentle_step_taken = false;
             if headroom_bytes == 0 {
                 self.headroom_since = None;
                 return Ok(0);
@@ -1238,12 +1253,7 @@ impl PressureState {
             }
         }
         self.last_relief = Some(now);
-        let mut freed = 0;
-        if let Some(u) = utxo {
-            freed += u
-                .relieve_pressure()
-                .context("flush UTXO cache during memory pressure relief")?;
-        }
+
         let next_bound = {
             use bidx_core::mem::{SHED_DENOM, SHED_NUM};
             if self.file_cache_bound > 1 {
@@ -1258,6 +1268,30 @@ impl PressureState {
         if shrank_files {
             file_cache.shrink_to(next_bound);
             self.file_cache_bound = next_bound;
+        }
+
+        // Stage 0: on the first rising edge when `file_cache_bound > 1`, try
+        // shrinking the file LRU + `malloc_trim(0)` first before evicting dirty
+        // UTXOs or dropping warm L6 SST blocks.
+        if !self.gentle_step_taken && shrank_files {
+            self.gentle_step_taken = true;
+            bidx_core::trim_allocator();
+            // coverage-exempt: `tracing::warn!` fields only evaluate with a subscriber.
+            tracing::warn!(
+                file_cache_files = self.file_cache_bound,
+                "watchdog: RSS crossed soft threshold; trimmed allocator and file cache first"
+            );
+            return Ok(0);
+        }
+        self.gentle_step_taken = true;
+
+        let mut freed = 0;
+        if let Some(u) = utxo {
+            freed += u
+                .relieve_pressure()
+                .context("flush UTXO cache during memory pressure relief")?;
+        }
+        if shrank_files && freed == 0 {
             bidx_core::trim_allocator();
         }
         if freed > 0 || shrank_files {
@@ -1383,10 +1417,32 @@ fn consume_ordered(
             window.clear();
             while window.len() < DEFAULT_UTXO_WINDOW_BLOCKS && (next + window.len() as u32) < end {
                 let target_h = next + window.len() as u32;
-                let Some(block) = buffer.remove(&target_h) else {
+                if let Some(block) = buffer.remove(&target_h) {
+                    window.push((target_h, block));
+                    continue;
+                }
+                if skipped_queue.contains(&target_h) {
                     break;
-                };
-                window.push((target_h, block));
+                }
+                // Anti-starvation coalesce: if we already have at least one
+                // block in `window` (or are waiting for `target_h` while
+                // out-of-order higher blocks sit in `buffer`), wait briefly on
+                // `rx` so straggler parse workers can complete the contiguous
+                // 64-block batch instead of prematurely dispatching partial
+                // windows.
+                if window.is_empty() && buffer.is_empty() {
+                    break;
+                }
+                match rx.recv_timeout(WINDOW_COALESCE_WAIT) {
+                    Ok(WorkItem::Block { height, block }) => {
+                        buffer.insert(height, block);
+                        reorder_depth.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(WorkItem::Skipped { height }) => {
+                        skipped_queue.insert(height);
+                    }
+                    Err(_) => break,
+                }
             }
             if window.is_empty() {
                 break;
@@ -2623,13 +2679,13 @@ mod tests {
         assert_eq!(state.poll(false, 0, t0, Some(&store), &cache).unwrap(), 0);
         assert_eq!(state.file_cache_bound, 8);
 
-        // Rising edge: trim 25% immediately. Recent 64->48 MiB (16 MiB) +
-        // block cache 256->192 MiB (64 MiB) = 80 MiB; file bound 8->6.
-        assert_eq!(
-            state.poll(true, 0, t0, Some(&store), &cache).unwrap(),
-            (16 << 20) + (64 << 20)
-        );
+        // Rising edge (Stage 0 gentle relief): shrinks file bound 8->6 and
+        // calls `trim_allocator()` WITHOUT shedding `RecentUtxoCache` or
+        // `HyperClockCache` (`freed == 0`).
+        assert_eq!(state.poll(true, 0, t0, Some(&store), &cache).unwrap(), 0);
         assert_eq!(state.file_cache_bound, 6);
+        assert_eq!(store.cache_stats().unwrap().budget_bytes, 64 << 20);
+        assert_eq!(store.block_cache_capacity(), 256 << 20);
 
         // Still pressured inside the 2s cooldown: no further shedding yet.
         assert_eq!(
@@ -2646,29 +2702,51 @@ mod tests {
         );
         assert_eq!(state.file_cache_bound, 6);
 
-        // Sustained pressure past cooldown: second 25% step (48->36 MiB = 12 MiB,
-        // 192->144 MiB = 48 MiB; file bound 6->4).
+        // Sustained pressure past cooldown: first 25% cache-shedding step
+        // (Recent 64->48 MiB = 16 MiB, block cache 256->192 MiB = 64 MiB;
+        // file bound 6->4).
         let t1 = t0 + PRESSURE_RELIEF_COOLDOWN;
         assert_eq!(
             state.poll(true, 0, t1, Some(&store), &cache).unwrap(),
-            (12 << 20) + (48 << 20)
+            (16 << 20) + (64 << 20)
         );
         assert_eq!(state.file_cache_bound, 4);
 
-        // Recovery clears `last_relief` so a fresh pressure spike fires right
-        // away without waiting another 2s (36->27 MiB = 9 MiB, 144->108 MiB =
-        // 36 MiB; file bound 4->3).
-        assert_eq!(state.poll(false, 0, t1, Some(&store), &cache).unwrap(), 0);
-        let t2 = t1 + std::time::Duration::from_millis(10);
+        // Sustained pressure past second cooldown: second 25% cache-shedding
+        // step (48->36 MiB = 12 MiB, 192->144 MiB = 48 MiB; file bound 4->3).
+        let t1b = t1 + PRESSURE_RELIEF_COOLDOWN;
         assert_eq!(
-            state.poll(true, 0, t2, Some(&store), &cache).unwrap(),
-            (9 << 20) + (36 << 20)
+            state.poll(true, 0, t1b, Some(&store), &cache).unwrap(),
+            (12 << 20) + (48 << 20)
         );
         assert_eq!(state.file_cache_bound, 3);
 
+        // Recovery clears `last_relief` AND `gentle_step_taken`: a fresh
+        // pressure spike takes Stage 0 gentle relief first (file bound 3->2),
+        // then if sustained past cooldown sheds caches (36->27 MiB = 9 MiB,
+        // 144->108 MiB = 36 MiB; file bound 2->1).
+        assert_eq!(state.poll(false, 0, t1b, Some(&store), &cache).unwrap(), 0);
+        let t2 = t1b + std::time::Duration::from_millis(10);
+        assert_eq!(state.poll(true, 0, t2, Some(&store), &cache).unwrap(), 0);
+        assert_eq!(state.file_cache_bound, 2);
+        let t2b = t2 + PRESSURE_RELIEF_COOLDOWN;
+        assert_eq!(
+            state.poll(true, 0, t2b, Some(&store), &cache).unwrap(),
+            (9 << 20) + (36 << 20)
+        );
+        assert_eq!(state.file_cache_bound, 1);
+        // Once `file_cache_bound == 1`, a fresh rising edge after recovery
+        // cannot shrink files further so it sheds caches immediately.
+        assert_eq!(state.poll(false, 0, t2b, Some(&store), &cache).unwrap(), 0);
+        let t2c = t2b + std::time::Duration::from_millis(10);
+        assert_eq!(
+            state.poll(true, 0, t2c, Some(&store), &cache).unwrap(),
+            ((27 << 20) - (27 << 20) * 3 / 4) + ((108 << 20) - (108 << 20) * 3 / 4)
+        );
+
         // Headroom appears at `t3`, but dwelling < 10s must NOT grow yet, and
         // dipping headroom to 0 resets the dwell timer.
-        let t3 = t2 + std::time::Duration::from_secs(1);
+        let t3 = t2c + std::time::Duration::from_secs(1);
         assert_eq!(
             state
                 .poll(false, 2 << 30, t3, Some(&store), &cache)
@@ -2687,8 +2765,8 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert_eq!(state.file_cache_bound, 3);
-        assert_eq!(store.block_cache_capacity(), 108 << 20);
+        assert_eq!(state.file_cache_bound, 1);
+        assert_eq!(store.block_cache_capacity(), 81 << 20);
         assert_eq!(
             state
                 .poll(
@@ -4299,5 +4377,87 @@ mod tests {
         );
         drop(dead_utxo);
         let _ = fs::remove_dir_all(&dead_utxo_dir);
+
+        // Exercise `WINDOW_COALESCE_WAIT` out-of-order window coalescing inside
+        // `consume_ordered`: deliver height 1 first so `buffer` holds a future
+        // block while height 0 is missing, then stream a `Skipped` item, height 0,
+        // and a burst of ready + skipped items on `rx` while `recv_timeout` waits.
+        let coal_dir =
+            std::env::temp_dir().join(format!("bidx-coalesce-utxo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&coal_dir);
+        fs::create_dir_all(&coal_dir).unwrap();
+        let coal_utxo = UtxoStore::open(&coal_dir).unwrap();
+        let coal_out = coal_dir.join("out");
+        let (coal_tx, coal_rx) = bounded::<WorkItem>(16);
+        let producer = std::thread::spawn(move || {
+            // Send `Skipped(0)` first so `window.is_empty() && buffer.is_empty()`
+            // exits at height 1, then send `Block(3)` so `buffer` is non-empty
+            // while height 1 is missing.
+            coal_tx.send(WorkItem::Skipped { height: 0 }).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            coal_tx
+                .send(WorkItem::Block {
+                    height: 3,
+                    block: synthetic_full_block(3),
+                })
+                .unwrap();
+            // Send `Skipped(2)` within 60µs (< `WINDOW_COALESCE_WAIT`) so
+            // `recv_timeout` receives `Ok(WorkItem::Skipped)` directly! Then
+            // wait 2ms so the next `recv_timeout` hits `Err(Timeout) => break`.
+            std::thread::sleep(std::time::Duration::from_micros(60));
+            coal_tx.send(WorkItem::Skipped { height: 2 }).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            // Queue `Block(1)` + `Skipped(4)` + `Block(5)` together so
+            // `recv_timeout` gets `Block(1)` and its inner `try_recv` loop
+            // drains both `Skipped(4)` and `Block(5)`.
+            coal_tx
+                .send(WorkItem::Block {
+                    height: 1,
+                    block: synthetic_full_block(1),
+                })
+                .unwrap();
+            coal_tx.send(WorkItem::Skipped { height: 4 }).unwrap();
+            coal_tx
+                .send(WorkItem::Block {
+                    height: 5,
+                    block: synthetic_full_block(5),
+                })
+                .unwrap();
+            drop(coal_tx);
+        });
+        consume_ordered(
+            coal_rx,
+            0,
+            6,
+            SinkBackend::Parquet {
+                out_dir: coal_out,
+                blocks_per_part: 100,
+                start_part: 0,
+                sink_cfg: SinkConfig::default(),
+                part_tx: None,
+            },
+            &coal_utxo,
+            &ProgressBar::hidden(),
+            None,
+            &AtomicU64::new(0),
+            &DiskRecorder::new(DiskGuardConfig {
+                tracked_dirs: Vec::new(),
+                index_root: coal_dir.clone(),
+                checkpoint_file: coal_dir.join("ckpts"),
+                network: bidx_core::Network::Mainnet,
+            }),
+            &AtomicUsize::new(0),
+            &AtomicU32::new(0),
+            None,
+            &ThreadFileCache::with_capacity(&coal_dir, 2),
+            2,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        producer.join().unwrap();
+        drop(coal_utxo);
+        let _ = fs::remove_dir_all(&coal_dir);
     }
 }

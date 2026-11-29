@@ -21,6 +21,7 @@
 //! undo log inconsistent with the set (we use the WAL for live mode).
 
 use bidx_core::{Hash32, InputRow, OutputRow};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use rocksdb::{Options, WriteBatch, DB};
@@ -28,6 +29,7 @@ use rustc_hash::FxHashSet;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -216,13 +218,13 @@ fn make_key(txid: &[u8; 32], vout: u32) -> [u8; 36] {
 /// Approximate in-memory cost of one cache entry, used for eviction accounting.
 ///
 /// Strict upper bound on total heap bytes per resident entry in
-/// [`RecentUtxoCache`]: 84 bytes for [`CacheEntry`] (36B key + 45B packed UTXO
-/// fields + alignment; zero `prev`/`next` intrusive-list pointers) plus
+/// [`RecentUtxoCache`]: 92 bytes for [`CacheEntry`] (36B key + 45B packed UTXO
+/// fields + 8B cached hash; zero `prev`/`next` intrusive-list pointers) plus
 /// `< 21.4` bytes (`<= 2.67` `u64` buckets/entry) for the open-addressed hash
-/// index (`<= 106` B/entry for every capacity `>= 2`). Because `entries`
+/// index (`<= 114` B/entry for every capacity `>= 4`). Because `entries`
 /// reserves with `reserve_exact` capped at `max_entries`, the heap allocated by
 /// the cache never exceeds `budget_bytes`.
-const CACHE_ENTRY_COST: usize = 112;
+const CACHE_ENTRY_COST: usize = 116;
 
 /// Sentinel stored in `CacheEntry::height` to mark an empty/vacated ring slot.
 /// Valid Bitcoin block heights stay `< 2^31` for >40,000 years.
@@ -285,6 +287,12 @@ pub(crate) fn should_cache_utxo(val: &UtxoValue, tx_output_count: u32) -> bool {
 
 #[derive(Clone, Copy)]
 struct CacheEntry {
+    /// Cached 64-bit [`hash_outpoint`] (stored as little-endian bytes so
+    /// `CacheEntry` keeps 4-byte alignment and fits in 92 bytes instead of 96)
+    /// so FIFO eviction (`pop_oldest`, `evict_and_replace_slot`),
+    /// `compact_and_rehash`, and `ensure_bucket_capacity` never recompute
+    /// hashes over the 36-byte key.
+    hash_le: [u8; 8],
     /// Block height that created this UTXO, or [`SLOT_EMPTY_HEIGHT`] when this
     /// ring slot has been spent/evicted.
     height: u32,
@@ -296,15 +304,21 @@ struct CacheEntry {
 
 impl CacheEntry {
     #[inline]
-    fn new(key: [u8; 36], val: UtxoValue) -> Self {
+    fn new(key: [u8; 36], hash: u64, val: UtxoValue) -> Self {
         debug_assert_ne!(val.height, SLOT_EMPTY_HEIGHT);
         Self {
+            hash_le: hash.to_le_bytes(),
             height: val.height,
             value_sat_le: val.value_sat.to_le_bytes(),
             key,
             address_hash: val.address_hash,
             script_type: val.script_type,
         }
+    }
+
+    #[inline]
+    fn hash(&self) -> u64 {
+        u64::from_le_bytes(self.hash_le)
     }
 
     #[inline]
@@ -318,7 +332,8 @@ impl CacheEntry {
     }
 
     #[inline]
-    fn set_kv(&mut self, key: [u8; 36], val: UtxoValue) {
+    fn set_kv(&mut self, key: [u8; 36], hash: u64, val: UtxoValue) {
+        self.hash_le = hash.to_le_bytes();
         self.key = key;
         self.set_val(val);
     }
@@ -343,37 +358,60 @@ impl CacheEntry {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<CacheEntry>() == 84);
+const _: () = assert!(std::mem::size_of::<CacheEntry>() == 92);
 
-/// Fast `Hasher` tailored for 36-byte Bitcoin outpoints (`txid || vout_le`) in
-/// the per-window `pending` table. Uses [`hash_outpoint`] directly on the
-/// 36-byte key slice (avoiding `FxHasher`'s 5 chained 64-bit multiplies per
-/// lookup/insert across ~6 billion window operations).
+/// Key wrapper carrying a precomputed 64-bit [`hash_outpoint`] so `PendingMap`
+/// hashes each output/input outpoint once and preserves the hash on `drain()`
+/// for zero-rehash handoff into `RecentUtxoCache`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HashedOutpoint {
+    hash: u64,
+    key: [u8; 36],
+}
+
+impl HashedOutpoint {
+    #[inline]
+    fn new(key: [u8; 36]) -> Self {
+        Self {
+            hash: hash_outpoint(&key),
+            key,
+        }
+    }
+}
+
+impl std::hash::Hash for HashedOutpoint {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+/// Identity `Hasher` for [`HashedOutpoint`] keys (which already carry a
+/// full-avalanche SplitMix64 `u64` hash).
 #[derive(Default)]
-struct OutpointHasher(u64);
+struct IdentityU64Hasher(u64);
 
-impl Hasher for OutpointHasher {
+impl Hasher for IdentityU64Hasher {
     #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
 
+    // coverage-exempt: `HashedOutpoint::hash` always calls `write_u64`.
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        if let Ok(key) = <&[u8; 36]>::try_from(bytes) {
-            self.0 = hash_outpoint(key);
-        } else {
-            // coverage-exempt: only `[u8; 36]` keys are stored in `PendingMap`.
-            let mut h = 0u64;
-            for &b in bytes {
-                h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b as u64);
-            }
-            self.0 = h;
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b as u64);
         }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
     }
 }
 
-type PendingMap = HashMap<[u8; 36], (UtxoValue, u32), BuildHasherDefault<OutpointHasher>>;
+type PendingMap = HashMap<HashedOutpoint, (UtxoValue, u32), BuildHasherDefault<IdentityU64Hasher>>;
 
 /// Issue a non-faulting read prefetch hint for `ptr` to hide DRAM latency
 /// across multi-GiB `RecentUtxoCache` bucket probes.
@@ -420,9 +458,15 @@ fn hash_outpoint(key: &[u8; 36]) -> u64 {
     h ^ (h >> 31)
 }
 
+const BUCKET_SLOT_BITS: u32 = 30;
+const BUCKET_SLOT_MASK: u64 = (1u64 << BUCKET_SLOT_BITS) - 1;
+
 #[inline]
 fn max_entries_for(budget_bytes: usize) -> usize {
-    (budget_bytes / CACHE_ENTRY_COST).min((u32::MAX - 2) as usize)
+    // Cap at `2^29 - 2` (`~60 GiB` of `RecentUtxoCache`) so `slot + 1` fits in
+    // 30 bits (`BUCKET_SLOT_BITS`) and `bucket_cap_for(max_entries) <= 2^30`
+    // (`mask` fits in 30 bits), leaving 4 tag bits in each 64-bit bucket word.
+    (budget_bytes / CACHE_ENTRY_COST).min(((1u32 << 29) - 2) as usize)
 }
 
 #[inline]
@@ -430,6 +474,16 @@ fn bucket_cap_for(entries: usize) -> usize {
     (entries.saturating_mul(4) / 3 + 1)
         .next_power_of_two()
         .max(4)
+}
+
+#[inline]
+fn pack_bucket_word(h: u64, slot: u32) -> u64 {
+    (h & !BUCKET_SLOT_MASK) | ((slot as u64 + 1) & BUCKET_SLOT_MASK)
+}
+
+#[inline]
+fn bucket_slot(word: u64) -> usize {
+    ((word & BUCKET_SLOT_MASK) - 1) as usize
 }
 
 /// A strictly memory-bounded FIFO ring-buffer cache of the most recently
@@ -441,15 +495,18 @@ fn bucket_cap_for(entries: usize) -> usize {
 ///    DRAM misses across a ~10 GiB slab on each of ~2.17B hits. Because
 ///    eviction is strictly FIFO (never promoted on hit), storing entries in a
 ///    ring buffer lets `remove_hashed` mark `entries[slot]` empty in place with
-///    **zero** neighbor reads/writes and shrinks `CacheEntry` from 92B to 84B.
-/// 2. **Sequential eviction scan & zero hash tombstones.** Advancing `ring_head`
-///    skips already-spent holes linearly at hardware-prefetched memory
-///    bandwidth, while Knuth Algorithm R backward-shift deletion keeps the
-///    `u64` hash index 100% tombstone-free without rehashing.
+///    **zero** neighbor reads/writes and shrinks `CacheEntry` to 88B (with
+///    cached 64-bit hash).
+/// 2. **Zero-DRAM-miss Knuth Algorithm R deletion.** Each `u64` bucket word
+///    packs `(h & !BUCKET_SLOT_MASK) | (slot + 1)` where `h` was routed into
+///    its ideal bucket via `(h >> 30) & mask`. During backward-shift deletion
+///    (`remove_bucket`), every probed neighbor's exact `ideal` bucket is
+///    extracted straight from the L1-resident `u64` bucket word (`(b >> 30) & mask`)
+///    without ever dereferencing `self.entries[slot].key` or recomputing hashes.
 /// 3. **Exact byte cap & real OS memory reclamation under pressure.** `entries`
 ///    grows via `reserve_exact` clamped to `max_entries`, and `set_budget`
 ///    drops the old index first, compacts live entries into `0..len` in FIFO
-///    order, and calls `shrink_to` so glibc unmaps trailing pages cleanly.
+///    order, and releases trailing pages via `madvise(MADV_DONTNEED)`.
 struct RecentUtxoCache {
     /// Circular FIFO ring of slots. Empty slots have `height == SLOT_EMPTY_HEIGHT`.
     /// When `entries.len() < max_entries`, `ring_head` is the oldest slot and
@@ -457,7 +514,8 @@ struct RecentUtxoCache {
     /// where `ring_tail` is the next write slot).
     entries: Vec<CacheEntry>,
     /// Open-addressed linear-probing index: `0` = empty, else
-    /// `((tag32 as u64) << 32) | ((slot + 1) as u64)`.
+    /// `(h & !BUCKET_SLOT_MASK) | ((slot + 1) as u64)`, probed from
+    /// `ideal = ((h >> 30) as usize) & mask`.
     buckets: Vec<u64>,
     /// Number of live (non-empty) entries currently resident.
     len: usize,
@@ -508,15 +566,18 @@ impl RecentUtxoCache {
             return None;
         }
         let mask = self.buckets.len() - 1;
-        let tag = (h >> 32) as u32;
-        let mut pos = (h as usize) & mask;
+        let expected_top = h & !BUCKET_SLOT_MASK;
+        let mut pos = ((h >> BUCKET_SLOT_BITS) as usize) & mask;
         loop {
             let b = self.buckets[pos];
             if b == 0 {
                 return None;
             }
-            if (b >> 32) as u32 == tag && &self.entries[((b as u32) - 1) as usize].key == key {
-                return Some((pos, (b as u32) - 1));
+            if (b & !BUCKET_SLOT_MASK) == expected_top {
+                let slot = bucket_slot(b);
+                if &self.entries[slot].key == key {
+                    return Some((pos, slot as u32));
+                }
             }
             pos = (pos + 1) & mask;
         }
@@ -524,28 +585,25 @@ impl RecentUtxoCache {
 
     /// Stage-1 of 2-stage software-prefetched batch lookup: inspect the first
     /// bucket word for `h` (already prefetched into L1) and prefetch
-    /// `entries[slot]` whenever its 32-bit tag matches, hiding the second
-    /// multi-GiB DRAM miss before [`Self::remove_hashed`] compares the key.
+    /// `entries[slot]` whenever its 34-bit hash prefix matches, hiding the
+    /// second multi-GiB DRAM miss before [`Self::remove_hashed`] compares `key`.
     #[inline]
     fn prefetch_entry_for_hash(&self, h: u64) {
         if self.buckets.is_empty() {
             return;
         }
         let mask = self.buckets.len() - 1;
-        let tag = (h >> 32) as u32;
-        let b = self.buckets[(h as usize) & mask];
-        if b != 0 && (b >> 32) as u32 == tag {
-            let slot = ((b as u32) - 1) as usize;
-            prefetch_read(self.entries.as_ptr().wrapping_add(slot));
+        let b = self.buckets[((h >> BUCKET_SLOT_BITS) as usize) & mask];
+        if b != 0 && (b & !BUCKET_SLOT_MASK) == (h & !BUCKET_SLOT_MASK) {
+            prefetch_read(self.entries.as_ptr().wrapping_add(bucket_slot(b)));
         }
     }
 
     #[inline]
     fn insert_bucket(&mut self, slot: u32, h: u64) {
         let mask = self.buckets.len() - 1;
-        let tag = (h >> 32) as u32;
-        let word = ((tag as u64) << 32) | ((slot + 1) as u64);
-        let mut pos = (h as usize) & mask;
+        let word = pack_bucket_word(h, slot);
+        let mut pos = ((h >> BUCKET_SLOT_BITS) as usize) & mask;
         while self.buckets[pos] != 0 {
             pos = (pos + 1) & mask;
         }
@@ -553,8 +611,9 @@ impl RecentUtxoCache {
     }
 
     /// Knuth Algorithm R backward-shift deletion: removes `del_pos` leaving
-    /// zero tombstones so probe lengths stay constant across hundreds of
-    /// millions of create/spend cycles.
+    /// zero tombstones AND zero `self.entries` DRAM cache-line reads by
+    /// extracting each probed neighbor's exact `ideal` bucket straight from
+    /// the upper 34 bits of its `u64` bucket word.
     #[inline]
     fn remove_bucket(&mut self, del_pos: usize) {
         let mask = self.buckets.len() - 1;
@@ -566,8 +625,7 @@ impl RecentUtxoCache {
                 self.buckets[empty] = 0;
                 break;
             }
-            let slot = (b as u32) - 1;
-            let ideal = (hash_outpoint(&self.entries[slot as usize].key) as usize) & mask;
+            let ideal = ((b >> BUCKET_SLOT_BITS) as usize) & mask;
             if ((scan.wrapping_sub(ideal)) & mask) >= ((scan.wrapping_sub(empty)) & mask) {
                 self.buckets[empty] = b;
                 empty = scan;
@@ -597,7 +655,7 @@ impl RecentUtxoCache {
         let victim = self.advance_ring_head();
         let victim_key = self.entries[victim].key;
         let victim_val = self.entries[victim].value();
-        let victim_h = hash_outpoint(&victim_key);
+        let victim_h = self.entries[victim].hash();
         if let Some((victim_pos, _)) = self.find(&victim_key, victim_h) {
             self.remove_bucket(victim_pos);
         }
@@ -660,21 +718,16 @@ impl RecentUtxoCache {
             self.buckets = vec![0u64; bcap];
         }
         const REHASH_PREFETCH: usize = 16;
-        let mut hashes = [0u64; REHASH_PREFETCH];
         let pref_init = write_idx.min(REHASH_PREFETCH);
-        for (i, h_slot) in hashes.iter_mut().enumerate().take(pref_init) {
-            let h = hash_outpoint(&self.entries[i].key);
-            *h_slot = h;
-            self.prefetch_bucket(h);
+        for i in 0..pref_init {
+            self.prefetch_bucket(self.entries[i].hash());
         }
         for slot in 0..write_idx {
-            let h = hashes[slot & (REHASH_PREFETCH - 1)];
             let ahead = slot + REHASH_PREFETCH;
             if ahead < write_idx {
-                let ah = hash_outpoint(&self.entries[ahead].key);
-                hashes[ahead & (REHASH_PREFETCH - 1)] = ah;
-                self.prefetch_bucket(ah);
+                self.prefetch_bucket(self.entries[ahead].hash());
             }
+            let h = self.entries[slot].hash();
             self.insert_bucket(slot as u32, h);
         }
     }
@@ -691,7 +744,7 @@ impl RecentUtxoCache {
         self.buckets = vec![0u64; bcap];
         for idx in 0..self.entries.len() {
             if !self.entries[idx].is_empty() {
-                let h = hash_outpoint(&self.entries[idx].key);
+                let h = self.entries[idx].hash();
                 self.insert_bucket(idx as u32, h);
             }
         }
@@ -738,11 +791,11 @@ impl RecentUtxoCache {
     ) -> ([u8; 36], UtxoValue) {
         let victim_key = self.entries[slot].key;
         let victim_val = self.entries[slot].value();
-        let victim_h = hash_outpoint(&victim_key);
+        let victim_h = self.entries[slot].hash();
         if let Some((victim_pos, _)) = self.find(&victim_key, victim_h) {
             self.remove_bucket(victim_pos);
         }
-        self.entries[slot].set_kv(key, val);
+        self.entries[slot].set_kv(key, h, val);
         self.insert_bucket(slot as u32, h);
         let next_pos = if slot + 1 == self.entries.len() {
             0
@@ -812,7 +865,7 @@ impl RecentUtxoCache {
                         self.entries.reserve_exact(full_cap - self.entries.len());
                     }
                     let slot = self.entries.len() as u32;
-                    self.entries.push(CacheEntry::new(key, val));
+                    self.entries.push(CacheEntry::new(key, h, val));
                     self.ring_tail = self.entries.len();
                     self.insert_bucket(slot, h);
                     self.len += 1;
@@ -827,7 +880,7 @@ impl RecentUtxoCache {
         // If `compact_and_rehash` reclaimed holes above, `ring_tail == entries.len()`.
         if self.ring_tail == self.entries.len() {
             let slot = self.entries.len() as u32;
-            self.entries.push(CacheEntry::new(key, val));
+            self.entries.push(CacheEntry::new(key, h, val));
             self.ring_tail = self.entries.len();
             self.insert_bucket(slot, h);
             self.len += 1;
@@ -848,7 +901,7 @@ impl RecentUtxoCache {
                 let btarget = (self.len + 1).saturating_mul(2);
                 self.compact_and_rehash(btarget);
                 let slot = self.entries.len() as u32;
-                self.entries.push(CacheEntry::new(key, val));
+                self.entries.push(CacheEntry::new(key, h, val));
                 self.ring_tail = self.entries.len();
                 self.insert_bucket(slot, h);
                 self.len += 1;
@@ -858,7 +911,7 @@ impl RecentUtxoCache {
             return Some(self.evict_and_replace_slot(slot, key, h, val));
         }
         let slot = self.ring_tail as u32;
-        self.entries[self.ring_tail].set_kv(key, val);
+        self.entries[self.ring_tail].set_kv(key, h, val);
         self.ring_tail += 1;
         self.insert_bucket(slot, h);
         self.len += 1;
@@ -916,7 +969,7 @@ impl RecentUtxoCache {
         if self.buckets.is_empty() {
             return;
         }
-        let pos = (h as usize) & (self.buckets.len() - 1);
+        let pos = ((h >> BUCKET_SLOT_BITS) as usize) & (self.buckets.len() - 1);
         prefetch_read(self.buckets.as_ptr().wrapping_add(pos));
     }
 
@@ -1124,11 +1177,12 @@ fn read_varint(b: &mut &[u8]) -> Option<u64> {
 
 /// Default contiguous lookahead window size for [`UtxoStore::apply_window_in_place`].
 ///
-/// Resolving up to 32 ready blocks as one unit cancels cross-block spends
+/// Resolving up to 64 ready blocks as one unit cancels cross-block spends
 /// directly in `pending` before they ever touch [`RecentUtxoCache`] or
-/// RocksDB, and coalesces RocksDB `batched_multi_get_cf` and
-/// `WriteBatch` commits into ~16-32x larger key-sorted batches.
-pub const DEFAULT_UTXO_WINDOW_BLOCKS: usize = 32;
+/// RocksDB, halves `MultiGet` + `WriteBatch` round-trips across a full chain
+/// load (~15k windows instead of ~30k), and maximizes overlap between the
+/// pipelined background `WriteBatch` worker and the next window's Pass 1.
+pub const DEFAULT_UTXO_WINDOW_BLOCKS: usize = 64;
 
 /// Mutable view of one block inside a multi-block UTXO apply window.
 pub struct WindowBlock<'a> {
@@ -1169,16 +1223,22 @@ pub struct WindowStats {
 /// Minimum key count in a window's sorted DB misses before fanning
 /// `batched_multi_get_cf_opt` out across Rayon threads in parallel. Below this
 /// threshold a single-threaded `batched_multi_get_cf_opt` avoids Rayon dispatch
-/// overhead; above it (e.g. ~7,400 misses/window in mainnet heights 800k..977k),
-/// splitting contiguous sorted key ranges across cores parallelizes LZ4 block
-/// decompression, SST lookup, and NVMe I/O queue depth against the lock-free
-/// `HyperClockCache`.
+/// overhead; above it (e.g. ~7,400–14,800 misses/window in mainnet heights
+/// 800k..977k), splitting contiguous sorted key ranges across cores
+/// parallelizes LZ4 block decompression, SST lookup, and NVMe I/O queue depth
+/// against the lock-free `HyperClockCache`.
 const PARALLEL_MULTIGET_THRESHOLD: usize = 256;
 
-/// Target number of parallel key-range shards for large `batched_multi_get`
-/// windows (bounded so each shard still keeps a large sorted batch for
-/// RocksDB's internal `MultiGet` SST-block coalescing).
-const PARALLEL_MULTIGET_SHARDS: usize = 6;
+/// Minimum keys per parallel `MultiGet` shard so each shard still keeps a
+/// dense sorted key batch for RocksDB's internal SST-block coalescing.
+const MIN_KEYS_PER_MULTIGET_SHARD: usize = 256;
+
+/// Scale parallel `MultiGet` shard count with host CPU cores and batch size.
+pub(crate) fn multiget_shards_for(cores: usize, miss_count: usize) -> usize {
+    let max_by_cores = cores.clamp(4, 16);
+    let max_by_keys = (miss_count / MIN_KEYS_PER_MULTIGET_SHARD).max(2);
+    max_by_cores.min(max_by_keys)
+}
 
 #[derive(Default)]
 struct ApplyScratch {
@@ -1202,10 +1262,108 @@ struct ApplyScratch {
     commit_staged: Vec<([u8; 36], u64, UtxoValue)>,
 }
 
+/// Pipelined background `WriteBatch` worker for bulk UTXO indexing.
+///
+/// Window `N+1`'s Pass 1 (`pending` build/cancel + `RecentUtxoCache` lookup)
+/// runs purely in RAM and never touches RocksDB, while `db.write_opt(batch)`
+/// on Window `N` takes ~25–30ms inserting 20k–50k keys into the RocksDB
+/// skiplist memtable. Handing Window `N`'s `WriteBatch` to this dedicated
+/// single-flight thread lets Window `N+1`'s Pass 1 overlap completely with
+/// Window `N`'s skiplist insertion, joining right before Pass 2 (`MultiGet`)
+/// so RocksDB always sees exact sequential window state.
+struct AsyncBatchWriter {
+    tx: Option<Sender<WriteBatch>>,
+    ack_rx: Receiver<Result<u64, rocksdb::Error>>,
+    in_flight: Mutex<bool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncBatchWriter {
+    fn spawn(db: Arc<DB>) -> Self {
+        let (tx, rx) = bounded::<WriteBatch>(1);
+        let (ack_tx, ack_rx) = bounded::<Result<u64, rocksdb::Error>>(1);
+        let handle = std::thread::Builder::new()
+            .name("bidx-utxo-writer".into())
+            .spawn(move || {
+                let mut wo = rocksdb::WriteOptions::default();
+                wo.disable_wal(true);
+                while let Ok(batch) = rx.recv() {
+                    let t0 = std::time::Instant::now();
+                    let res = db
+                        .write_opt(batch, &wo)
+                        .map(|()| t0.elapsed().as_nanos() as u64);
+                    // coverage-exempt: `AsyncBatchWriter` stays alive until `shutdown` drops `tx` and joins.
+                    if ack_tx.send(res).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn bidx-utxo-writer thread");
+        Self {
+            tx: Some(tx),
+            ack_rx,
+            in_flight: Mutex::new(false),
+            handle: Some(handle),
+        }
+    }
+
+    /// Wait for any in-flight `WriteBatch` commit to finish, returning the
+    /// background `write_opt` wall-clock nanoseconds (`0` if idle).
+    #[inline]
+    fn sync(&self) -> Result<u64, UtxoError> {
+        let mut inflight = self.in_flight.lock();
+        if !*inflight {
+            return Ok(0);
+        }
+        *inflight = false;
+        match self.ack_rx.recv() {
+            Ok(res) => Ok(res?),
+            // coverage-exempt: writer thread never exits while `self.tx` is alive.
+            Err(_) => Ok(0),
+        }
+    }
+
+    /// Join any previous batch, then dispatch `batch` to the background writer
+    /// without blocking. Returns the completed *previous* batch's `write_opt`
+    /// duration in nanoseconds (`0` if none was in flight).
+    #[inline]
+    fn submit(&self, batch: WriteBatch) -> Result<u64, UtxoError> {
+        let mut inflight = self.in_flight.lock();
+        let prev_ns = if *inflight {
+            *inflight = false;
+            match self.ack_rx.recv() {
+                Ok(res) => res?,
+                // coverage-exempt: writer thread never exits while `self.tx` is alive.
+                Err(_) => 0,
+            }
+        } else {
+            0
+        };
+        if let Some(ref tx) = self.tx {
+            if tx.send(batch).is_ok() {
+                *inflight = true;
+            }
+        }
+        Ok(prev_ns)
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.sync();
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct UtxoStore {
-    db: DB,
+    db: Arc<DB>,
     path: PathBuf,
     scratch: Mutex<ApplyScratch>,
+    /// Pipelined single-flight `WriteBatch` worker active in bulk mode (`!undo_enabled`).
+    bg_writer: Option<AsyncBatchWriter>,
+    /// Host logical core count cached at open time for `MultiGet` shard sizing.
+    host_cores: usize,
     /// Bounded in-memory cache of the most recently created UTXOs. `None` when
     /// disabled (undo-enabled/live mode, where correctness is worth more than
     /// speed, and benchmarking the baseline). See `RecentUtxoCache`.
@@ -1667,6 +1825,11 @@ fn tuned_options(
     opts.set_block_based_table_factory(&block_opts);
     if statistics {
         opts.enable_statistics();
+        // Skip per-block/per-key C++ `clock_gettime` histogram sampling on the
+        // `MultiGet` / `HyperClockCache` hot path while preserving every
+        // `COUNT` ticker (`block.cache.*`, `bloom.*`, `flush/compact.bytes`,
+        // and `rocksdb.stats` stall lines).
+        opts.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptDetailedTimers);
         opts.set_stats_dump_period_sec(0);
     }
     opts
@@ -1862,6 +2025,23 @@ impl UtxoStore {
         )
     }
 
+    /// [`UtxoStore::open_planned_bulk`] with RocksDB statistics enabled.
+    pub fn open_planned_bulk_statistics(
+        path: &Path,
+        plan: &bidx_core::MemoryPlan,
+    ) -> Result<Self, UtxoError> {
+        Self::open_with(
+            path,
+            false,
+            false,
+            true,
+            plan.block_cache_bytes,
+            plan.recent_cache_bytes,
+            plan.memtable_budget_bytes,
+            true,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_with(
         path: &Path,
@@ -1946,12 +2126,22 @@ impl UtxoStore {
             rocksdb::ColumnFamilyDescriptor::new(CF_UNDO, aux_cf_opts.clone()),
             rocksdb::ColumnFamilyDescriptor::new(CF_META, aux_cf_opts),
         ];
-        let db = DB::open_cf_descriptors(&opts, path, cf_defs)?;
+        let db = Arc::new(DB::open_cf_descriptors(&opts, path, cf_defs)?);
         let _ = wal; // WAL is always on; bulk mode uses WriteOptions::disable_wal per write.
+        let bg_writer = if bulk {
+            Some(AsyncBatchWriter::spawn(Arc::clone(&db)))
+        } else {
+            None
+        };
+        let host_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
         Ok(UtxoStore {
             db,
             path: path.to_path_buf(),
             scratch: Mutex::new(ApplyScratch::default()),
+            bg_writer,
+            host_cores,
             recent: if recent_cache_bytes > 0 {
                 Some(Mutex::new(RecentUtxoCache::new(recent_cache_bytes)))
             } else {
@@ -1964,6 +2154,17 @@ impl UtxoStore {
             block_cache_max_bytes: block_cache_bytes,
             bulk_deferred_compaction: bulk && bulk_l0_batching,
         })
+    }
+
+    /// Ensure any pipelined background `WriteBatch` from the previous window
+    /// has completed in RocksDB before reading or mutating `self.db` directly.
+    #[inline]
+    fn sync_bg_writer(&self) -> Result<u64, UtxoError> {
+        if let Some(ref w) = self.bg_writer {
+            w.sync()
+        } else {
+            Ok(0)
+        }
     }
 
     fn cf_utxo(&self) -> &rocksdb::ColumnFamily {
@@ -1989,12 +2190,12 @@ impl UtxoStore {
         let mut cache_bypasses = 0u64;
         if let Some(ref cache) = self.recent {
             commit_staged.clear();
-            for (key, (val, tx_out_cnt)) in pending.drain() {
+            for (hk, (val, tx_out_cnt)) in pending.drain() {
                 if should_cache_utxo(&val, tx_out_cnt) {
-                    commit_staged.push((key, hash_outpoint(&key), val));
+                    commit_staged.push((hk.key, hk.hash, val));
                 } else {
                     cache_bypasses += 1;
-                    batch.put(key, val.encode());
+                    batch.put(hk.key, val.encode());
                 }
             }
             const PREFETCH_DIST: usize = 8;
@@ -2012,15 +2213,15 @@ impl UtxoStore {
                 }
             }
         } else {
-            for (key, (val, _)) in pending.drain() {
-                batch.put(key, val.encode());
+            for (hk, (val, _)) in pending.drain() {
+                batch.put(hk.key, val.encode());
             }
         }
         (cache_inserts, cache_evictions, cache_bypasses)
     }
 
     /// Execute `batched_multi_get_cf_opt` over a sorted slice of window misses,
-    /// splitting large batches across [`PARALLEL_MULTIGET_SHARDS`] Rayon tasks
+    /// splitting large batches across [`multiget_shards_for`] Rayon tasks
     /// so LZ4 block decompression, SST probes, and NVMe I/O scale across
     /// CPU cores against the lock-free `HyperClockCache`.
     ///
@@ -2052,7 +2253,8 @@ impl UtxoStore {
             return Ok(out);
         }
 
-        let chunk_len = window_misses.len().div_ceil(PARALLEL_MULTIGET_SHARDS);
+        let shards = multiget_shards_for(self.host_cores, window_misses.len());
+        let chunk_len = window_misses.len().div_ceil(shards);
         let shard_results: Result<Vec<Vec<Option<UtxoValue>>>, UtxoError> = window_misses
             .par_chunks(chunk_len)
             .map(|chunk| {
@@ -2127,7 +2329,7 @@ impl UtxoStore {
             let key = make_key(&tx.txid, out.output_index as u32);
             let tx_out_cnt = tx.output_count;
             pending.insert(
-                key,
+                HashedOutpoint::new(key),
                 (
                     UtxoValue {
                         value_sat: out.value_sat,
@@ -2153,17 +2355,17 @@ impl UtxoStore {
             if inp.is_coinbase {
                 continue;
             }
-            let key = make_key(&inp.prev_txid, inp.prev_vout);
-            if let Some((v, _)) = pending.remove(&key) {
+            let hk = HashedOutpoint::new(make_key(&inp.prev_txid, inp.prev_vout));
+            if let Some((v, _)) = pending.remove(&hk) {
                 if self.undo_enabled {
-                    same_block.insert(key);
+                    same_block.insert(hk.key);
                 }
                 pending_hits += 1;
                 resolved[idx] = Some((v, false));
             } else if has_recent {
-                cache_probes.push((key, hash_outpoint(&key), 0, idx as u32));
+                cache_probes.push((hk.key, hk.hash, 0, idx as u32));
             } else {
-                misses.push((idx, key));
+                misses.push((idx, hk.key));
             }
         }
 
@@ -2193,10 +2395,18 @@ impl UtxoStore {
         }
         let lookup_nanos = t_lookup.elapsed().as_nanos() as u64;
 
+        let mut db_write_nanos = self.sync_bg_writer()?;
+
         if !misses.is_empty() {
             db_lookups = misses.len() as u64;
-            misses.sort_unstable_by_key(|a| a.1);
-            let sorted_unique = misses.windows(2).all(|w| w[0].1 < w[1].1);
+            let mut sorted_unique = true;
+            misses.sort_unstable_by(|a, b| {
+                let cmp = a.1.cmp(&b.1);
+                if cmp == std::cmp::Ordering::Equal {
+                    sorted_unique = false;
+                }
+                cmp
+            });
             let cf = self.cf_utxo();
             let ro = build_utxo_read_options(self.undo_enabled, false);
             let t0 = std::time::Instant::now();
@@ -2245,17 +2455,16 @@ impl UtxoStore {
             batch.put_cf(&self.cf_undo(), undo_key(height), undo.encode());
         }
 
-        let mut db_write_nanos = 0u64;
         if !batch.is_empty() {
-            let mut wo = rocksdb::WriteOptions::default();
-            if self.undo_enabled {
-                wo.set_sync(true);
+            if let Some(ref bg) = self.bg_writer {
+                db_write_nanos += bg.submit(batch)?;
             } else {
-                wo.disable_wal(true);
+                let mut wo = rocksdb::WriteOptions::default();
+                wo.set_sync(true);
+                let t_write = std::time::Instant::now();
+                self.db.write_opt(batch, &wo)?;
+                db_write_nanos += t_write.elapsed().as_nanos() as u64;
             }
-            let t_write = std::time::Instant::now();
-            self.db.write_opt(batch, &wo)?;
-            db_write_nanos = t_write.elapsed().as_nanos() as u64;
         }
 
         Ok(WindowStats {
@@ -2338,10 +2547,11 @@ impl UtxoStore {
 
         // Pass 1: step sequentially through all blocks in the window so both
         // intra-block AND cross-block spends within the window cancel in
-        // `pending`. Inputs that miss `pending` are queued into `cache_probes`
-        // (with precomputed hashes) when `RecentUtxoCache` is enabled, then
-        // probed in one tight prefetch-pipelined sweep under a single lock so
-        // DRAM latency across the multi-GiB bucket table overlaps across probes.
+        // `pending` (running concurrently with any in-flight `AsyncBatchWriter`
+        // commit from the previous window). Inputs that miss `pending` are
+        // queued into `cache_probes` (with precomputed hashes) when
+        // `RecentUtxoCache` is enabled, then probed in one tight
+        // prefetch-pipelined sweep under a single lock.
         let t_lookup = std::time::Instant::now();
         let has_recent = self.recent.is_some();
         for (b_idx, b) in window.iter().enumerate() {
@@ -2356,7 +2566,7 @@ impl UtxoStore {
                 let key = make_key(&tx.txid, out.output_index as u32);
                 let tx_out_cnt = tx.output_count;
                 pending.insert(
-                    key,
+                    HashedOutpoint::new(key),
                     (
                         UtxoValue {
                             value_sat: out.value_sat,
@@ -2374,15 +2584,15 @@ impl UtxoStore {
                 if inp.is_coinbase {
                     continue;
                 }
-                let key = make_key(&inp.prev_txid, inp.prev_vout);
+                let hk = HashedOutpoint::new(make_key(&inp.prev_txid, inp.prev_vout));
                 let flat_idx = base + inp_idx;
-                if let Some((v, _)) = pending.remove(&key) {
+                if let Some((v, _)) = pending.remove(&hk) {
                     stats.pending_hits += 1;
                     window_resolved[flat_idx] = Some(v);
                 } else if has_recent {
-                    cache_probes.push((key, hash_outpoint(&key), b_idx as u16, flat_idx as u32));
+                    cache_probes.push((hk.key, hk.hash, b_idx as u16, flat_idx as u32));
                 } else {
-                    window_misses.push((key, b_idx as u16, flat_idx as u32));
+                    window_misses.push((hk.key, b_idx as u16, flat_idx as u32));
                 }
             }
         }
@@ -2413,14 +2623,27 @@ impl UtxoStore {
         }
         stats.lookup_nanos = t_lookup.elapsed().as_nanos() as u64;
 
+        // Join the previous window's background `WriteBatch` commit right
+        // before Pass 2 (`MultiGet`) so RocksDB memtables reflect all prior
+        // windows while Pass 1 overlapped with skiplist insertion.
+        stats.db_write_nanos += self.sync_bg_writer()?;
+
         let mut batch = WriteBatch::default();
 
         // Pass 2: coalesced key-sorted `batched_multi_get_cf_opt`
         // (fanned out across Rayon shards for large miss waves).
         if !window_misses.is_empty() {
             stats.db_lookups = window_misses.len() as u64;
-            window_misses.sort_unstable();
-            let sorted_unique = window_misses.windows(2).all(|w| w[0].0 < w[1].0);
+            let mut sorted_unique = true;
+            window_misses.sort_unstable_by(|a, b| {
+                let kcmp = a.0.cmp(&b.0);
+                if kcmp == std::cmp::Ordering::Equal {
+                    sorted_unique = false;
+                    a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2))
+                } else {
+                    kcmp
+                }
+            });
             let t0 = std::time::Instant::now();
             let results = self.multi_get_window_misses(window_misses, sorted_unique)?;
             stats.db_nanos = t0.elapsed().as_nanos() as u64;
@@ -2466,11 +2689,9 @@ impl UtxoStore {
         stats.cache_bypasses = cache_bypasses;
 
         if !batch.is_empty() {
-            let mut wo = rocksdb::WriteOptions::default();
-            wo.disable_wal(true);
-            let t_write = std::time::Instant::now();
-            self.db.write_opt(batch, &wo)?;
-            stats.db_write_nanos = t_write.elapsed().as_nanos() as u64;
+            if let Some(ref bg) = self.bg_writer {
+                stats.db_write_nanos += bg.submit(batch)?;
+            }
         }
 
         Ok(stats)
@@ -2488,6 +2709,7 @@ impl UtxoStore {
         E: From<UtxoError>,
         F: FnMut(&[u8; 32], u32, &UtxoValue) -> Result<(), E>,
     {
+        self.sync_bg_writer()?;
         self.evict_recent_to(0)?;
         let mut ro = build_utxo_read_options(true, rocksdb_io_uring_active());
         ro.fill_cache(false);
@@ -2516,6 +2738,7 @@ impl UtxoStore {
     /// Reverse the block applied at `height`, restoring spent outputs and
     /// removing created outpoints. Consumes the undo record.
     pub fn disconnect_block(&self, height: u32) -> Result<(), UtxoError> {
+        self.sync_bg_writer()?;
         let cf = self.cf_undo();
         let raw = self
             .db
@@ -2543,6 +2766,7 @@ impl UtxoStore {
 
     /// Persist the current chain tip.
     pub fn set_tip(&self, tip: &TipState) -> Result<(), UtxoError> {
+        self.sync_bg_writer()?;
         let mut b = [0u8; 36];
         b[..4].copy_from_slice(&tip.height.to_le_bytes());
         b[4..].copy_from_slice(tip.hash.as_bytes());
@@ -2554,6 +2778,7 @@ impl UtxoStore {
 
     /// Read the persisted tip, if any.
     pub fn tip(&self) -> Result<Option<TipState>, UtxoError> {
+        self.sync_bg_writer()?;
         match self.db.get_cf(&self.cf_meta(), META_TIP_KEY)? {
             Some(b) if b.len() == 36 => {
                 let mut height = [0u8; 4];
@@ -2591,6 +2816,7 @@ impl UtxoStore {
     /// `WriteBatch` chunks, dropping the cache mutex across every `write_opt`
     /// so no lock is held during RocksDB I/O.
     fn evict_recent_to(&self, target_entries: usize) -> Result<usize, UtxoError> {
+        self.sync_bg_writer()?;
         let Some(ref recent) = self.recent else {
             return Ok(0);
         };
@@ -2618,6 +2844,7 @@ impl UtxoStore {
     }
 
     pub fn flush(&self) -> Result<(), UtxoError> {
+        self.sync_bg_writer()?;
         self.evict_recent_to(0)?;
         self.db.flush()?;
         Ok(())
@@ -2632,6 +2859,7 @@ impl UtxoStore {
     /// A no-op (returns `false`) for any store not opened via
     /// [`UtxoStore::open_planned_bulk`]. Returns `true` when it finalized.
     pub fn finalize_bulk_load(&self) -> Result<bool, UtxoError> {
+        self.sync_bg_writer()?;
         if !self.bulk_deferred_compaction {
             return Ok(false);
         }
@@ -2803,6 +3031,7 @@ impl UtxoStore {
     /// declines to answer are reported as `"unavailable"` rather than
     /// omitted, so two runs can be diffed key-for-key.
     pub fn perf_properties(&self) -> Vec<(String, String)> {
+        let _ = self.sync_bg_writer();
         const KEYS: &[(&rocksdb::properties::PropName, &str)] = &[
             (
                 rocksdb::properties::CUR_SIZE_ALL_MEM_TABLES,
@@ -2898,6 +3127,7 @@ impl UtxoStore {
         if !self.statistics {
             return Vec::new();
         }
+        let _ = self.sync_bg_writer();
         self.db
             .property_value(rocksdb::properties::STATS)
             .ok()
@@ -2920,6 +3150,7 @@ impl UtxoStore {
         if !self.statistics {
             return Vec::new();
         }
+        let _ = self.sync_bg_writer();
         let raw = self
             .db
             .property_value(rocksdb::properties::OPTIONS_STATISTICS)
@@ -2980,6 +3211,9 @@ impl UtxoStore {
 
 impl Drop for UtxoStore {
     fn drop(&mut self) {
+        if let Some(ref mut bg) = self.bg_writer {
+            bg.shutdown();
+        }
         // Bulk stores write with `disable_wal(true)` and hold hot unspent
         // UTXOs exclusively in `RecentUtxoCache` until evicted or finalized.
         // Draining `RecentUtxoCache` and flushing unlogged memtables on drop
@@ -4807,6 +5041,7 @@ mod tests {
         // entered `RecentUtxoCache`, and because the cache is write-back,
         // neither has been written to RocksDB! Meanwhile both cold outputs
         // (0-sat burn + BareMultisig) bypassed RAM straight into RocksDB.
+        db.sync_bg_writer().unwrap();
         assert_eq!(db.cache_stats().unwrap().entries, 2);
         assert!(db.db.get_pinned(make_key(&tx_hot, 0)).unwrap().is_none());
         assert!(db.db.get_pinned(make_key(&tx_hot, 1)).unwrap().is_none());
@@ -5261,7 +5496,10 @@ mod tests {
         assert_eq!(ev_stats.cache_evictions, 1);
         assert_eq!(ev_stats.cache_bypasses, 1);
         assert!(ev_stats.commit_cache_nanos > 0);
-        assert!(ev_stats.db_write_nanos > 0);
+        // `db_write_nanos` is harvested asynchronously when the next window
+        // (or explicit `sync_bg_writer`) joins the pipelined `WriteBatch` worker.
+        let bg_write_nanos = tiny.sync_bg_writer().unwrap();
+        assert!(ev_stats.db_write_nanos + bg_write_nanos > 0);
         assert_eq!(tiny.cache_stats().unwrap().entries, 1);
         // The evicted output AND the cache-bypassed dust output were written to RocksDB.
         assert!(
@@ -6015,6 +6253,44 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
                 assert_eq!(got, Some(expected));
             }
         }
+
+        // Exercise back-to-back pipelined `AsyncBatchWriter::submit` (joining an
+        // already in-flight `WriteBatch`) and duplicate DB-miss spend within one
+        // `apply_window_in_place(len == 1)` (`apply_block_in_place` `sorted_unique = false`).
+        let mut wb0 = WriteBatch::default();
+        wb0.put(make_key(&[0x51; 32], 0), expected.encode());
+        let mut wb1 = WriteBatch::default();
+        wb1.put(make_key(&[0x52; 32], 0), expected.encode());
+        let bg = store.bg_writer.as_ref().unwrap();
+        assert_eq!(bg.submit(wb0).unwrap(), 0);
+        let _ = bg.submit(wb1).unwrap();
+        let _ = store.sync_bg_writer().unwrap();
+        assert!(store
+            .db
+            .get_pinned(make_key(&[0x51; 32], 0))
+            .unwrap()
+            .is_some());
+        assert!(store
+            .db
+            .get_pinned(make_key(&[0x52; 32], 0))
+            .unwrap()
+            .is_some());
+
+        let dup_tx = [0x61; 32];
+        let mut dup_row = bidx_core::BlockRow::default();
+        let mut dup_txs = vec![tx_row(1, 0, dup_tx)];
+        let mut dup_inputs = vec![
+            inp_row(1, 0, 0, dup_tx, [0x42; 32], 0, false),
+            inp_row(1, 0, 1, dup_tx, [0x42; 32], 0, false),
+        ];
+        let dup_stats = store
+            .apply_block_in_place(1, &mut dup_row, &mut dup_txs, &mut dup_inputs, &[])
+            .unwrap();
+        assert_eq!(dup_stats.db_lookups, 2);
+        assert_eq!(dup_stats.missing, 0);
+
+        assert_eq!(multiget_shards_for(1, 100), 2);
+        assert_eq!(multiget_shards_for(32, 10_000), 16);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

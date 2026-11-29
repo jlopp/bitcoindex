@@ -108,13 +108,13 @@ pub const GROW_DENOM: usize = 4;
 
 /// Percentage of the *cache* budget given to the recent-UTXO cache.
 ///
-/// Set to `58%` (leaving `42%` for RocksDB's shared `HyperClockCache`) so on
-/// 32 GiB hosts `HyperClockCache` holds ~7–9 GiB of uncompressed L6 SST data
-/// blocks — enough to keep the entire ~5.6–6.0 GiB compressed mainnet UTXO SST
-/// set warm in RAM during the height 800k..977k Ordinals/Runes wave instead of
-/// thrashing NVMe on ~18M data-block misses, while `RecentUtxoCache` still
-/// absorbs ~93–99.9% of non-pending spends in RAM.
-pub const RECENT_SHARE_PCT: u64 = 58;
+/// Set to `52%` (leaving `48%` for RocksDB's shared `HyperClockCache`) so on
+/// 32 GiB hosts `HyperClockCache` holds ~8.2–10.7 GiB of SST blocks — large
+/// enough to keep the entire ~8.4–8.7 GiB mainnet L5/L6 SST set warm in RAM
+/// during the height 800k..977k Ordinals/Runes wave instead of faulting ~52M
+/// 4 KiB data blocks off NVMe, while `RecentUtxoCache` still absorbs ~90–99.9%
+/// of non-pending spends in RAM.
+pub const RECENT_SHARE_PCT: u64 = 52;
 
 /// Smallest ceiling we will ever hand out. Below this the process cannot make
 /// useful progress, so clamping here (rather than returning a near-zero limit

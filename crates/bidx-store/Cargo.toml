@@ -22,6 +22,7 @@ rocksdb.workspace = true
 arrow.workspace = true
 parquet.workspace = true
 byteorder.workspace = true
+crossbeam-channel.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
 rayon.workspace = true

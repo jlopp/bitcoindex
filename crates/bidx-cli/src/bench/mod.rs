@@ -552,9 +552,9 @@ fn open_utxo_for_bench(
         planned.recent_cache_bytes = mb << 20;
     }
     if rocksdb_stats {
-        UtxoStore::open_planned_statistics(path, &planned)
+        UtxoStore::open_planned_bulk_statistics(path, &planned)
     } else {
-        UtxoStore::open_planned(path, &planned)
+        UtxoStore::open_planned_bulk(path, &planned)
     }
 }
 
@@ -1518,10 +1518,26 @@ fn bench_consume(
                     && (next + window.len() as u32) < end
                 {
                     let target_h = next + window.len() as u32;
-                    let Some(block) = buffer.remove(&target_h) else {
+                    if let Some(block) = buffer.remove(&target_h) {
+                        window.push((target_h, block));
+                        continue;
+                    }
+                    if window.is_empty() && buffer.is_empty() {
                         break;
-                    };
-                    window.push((target_h, block));
+                    }
+                    match rx.recv_timeout(crate::pipeline::WINDOW_COALESCE_WAIT) {
+                        Ok(WorkItem::Block { height, block }) => {
+                            buffer.insert(height, block);
+                            if let Some(d) = reorder_depth {
+                                d.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Ok(WorkItem::Skipped { height }) => {
+                            let _ = finish_sink(&mut sink_tx, &mut sink_handle);
+                            anyhow::bail!("bench did not expect a skipped height {height}");
+                        }
+                        Err(_) => break,
+                    }
                 }
                 if window.is_empty() {
                     break;
@@ -4187,5 +4203,98 @@ mod tests {
         let _ = std::fs::remove_file(&report);
         let _ = std::fs::remove_dir_all(&out_dir);
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Exercise `bench_consume` window coalescing (`recv_timeout` + `try_recv`)
+        // including unexpected `Skipped` items on both the `recv_timeout` path
+        // and the inner `try_recv` drain path.
+        use crossbeam_channel::bounded;
+        let file_cache = ThreadFileCache::with_capacity(&std::env::temp_dir(), 2);
+
+        // Case A: `recv_timeout` receives `Skipped { height: 0 }` while height 1 is buffered.
+        let (tx_a, rx_a) = bounded::<WorkItem>(8);
+        let prod_a = std::thread::spawn(move || {
+            tx_a.send(WorkItem::Block {
+                height: 1,
+                block: synth_block(1),
+            })
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(60));
+            tx_a.send(WorkItem::Skipped { height: 0 }).unwrap();
+        });
+        let out_a = consume_out_dir("coal-skip-a");
+        let err_a = bench_consume(
+            rx_a,
+            0,
+            2,
+            10,
+            false,
+            false,
+            false,
+            SinkConfig::default(),
+            &out_a,
+            None,
+            &BenchCounters::default(),
+            &ProgressBar::hidden(),
+            None,
+            None,
+            None,
+            &file_cache,
+            2,
+            None,
+            2,
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_a.contains("bench did not expect a skipped height 0"),
+            "{err_a}"
+        );
+        prod_a.join().unwrap();
+        let _ = std::fs::remove_dir_all(&out_a);
+
+        // Case B: `recv_timeout` receives `Block(0)` and completes the window cleanly.
+        let (tx_b, rx_b) = bounded::<WorkItem>(8);
+        let prod_b = std::thread::spawn(move || {
+            tx_b.send(WorkItem::Block {
+                height: 1,
+                block: synth_block(1),
+            })
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(60));
+            tx_b.send(WorkItem::Block {
+                height: 0,
+                block: synth_block(0),
+            })
+            .unwrap();
+        });
+        let out_b = consume_out_dir("coal-ok-b");
+        bench_consume(
+            rx_b,
+            0,
+            2,
+            10,
+            false,
+            false,
+            false,
+            SinkConfig::default(),
+            &out_b,
+            None,
+            &BenchCounters::default(),
+            &ProgressBar::hidden(),
+            None,
+            None,
+            None,
+            &file_cache,
+            2,
+            None,
+            2,
+            None,
+            None,
+        )
+        .unwrap();
+        prod_b.join().unwrap();
+        let _ = std::fs::remove_dir_all(&out_b);
     }
 }

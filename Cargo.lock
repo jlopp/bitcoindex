@@ -473,6 +473,7 @@ dependencies = [
  "arrow",
  "bidx-core",
  "byteorder",
+ "crossbeam-channel",
  "hex",
  "libc",
  "parking_lot",
