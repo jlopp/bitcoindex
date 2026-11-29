@@ -689,8 +689,15 @@ impl AsyncEntityWriter {
     ) -> Result<(), SinkError> {
         while let Ok(batch) = rx.recv() {
             writer.write(&batch)?;
+            // Evict clean already-flushed Parquet bytes from the Linux page
+            // cache so streaming ~250 GiB of one-shot output files does not
+            // crowd `RecentUtxoCache` / `HyperClockCache` into swap.
+            bidx_core::drop_file_page_cache(writer.inner().get_ref());
         }
-        writer.close()?;
+        let buf = writer.into_inner()?;
+        if let Ok(file) = buf.into_inner() {
+            bidx_core::drop_file_page_cache(&file);
+        }
         Ok(())
     }
 
@@ -1474,14 +1481,14 @@ mod tests {
 
     #[test]
     fn witness_capture_roundtrips_payload_bytes_through_parquet() {
-        // batch_size=1 forces the in-loop flush path for the witness writer,
-        // then a second row exercises finish()'s partial flush.
+        // batch_size=2 with 3 rows forces both the in-loop flush path for the
+        // witness writer (at row 2) and finish()'s partial flush (row 3).
         let dir = tmp_dir("witness");
         let mut sink = ParquetSink::create(
             &dir,
             3,
             SinkConfig {
-                batch_size: 1,
+                batch_size: 2,
                 capture_witness: true,
             },
         )
@@ -1504,10 +1511,19 @@ mod tests {
             item_bytes: Vec::new(),
         })
         .unwrap();
+        sink.push_witness(&WitnessRow {
+            height: 5,
+            tx_index: 2,
+            input_index: 0,
+            item_index: 0,
+            item_len: 1,
+            item_bytes: vec![0x42],
+        })
+        .unwrap();
         sink.finish().unwrap();
 
         let batch = read_first_batch(dir.join("witnesses/part-00003.parquet"));
-        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.num_rows(), 3);
         let item = batch
             .column_by_name("item_bytes")
             .unwrap()
@@ -1516,6 +1532,7 @@ mod tests {
             .unwrap();
         assert_eq!(item.value(0), &[0xDE, 0xAD, 0xBE]);
         assert_eq!(item.value(1), b"");
+        assert_eq!(item.value(2), &[0x42]);
         let idx = batch
             .column_by_name("input_index")
             .unwrap()
@@ -1531,6 +1548,7 @@ mod tests {
             .unwrap();
         assert_eq!(item_len.value(0), 3);
         assert_eq!(item_len.value(1), 0);
+        assert_eq!(item_len.value(2), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -22,8 +22,11 @@
 
 use bidx_core::{Hash32, InputRow, OutputRow};
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use rocksdb::{Options, WriteBatch, DB};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -213,16 +216,17 @@ fn make_key(txid: &[u8; 32], vout: u32) -> [u8; 36] {
 /// Approximate in-memory cost of one cache entry, used for eviction accounting.
 ///
 /// Strict upper bound on total heap bytes per resident entry in
-/// [`RecentUtxoCache`]: 92 bytes for [`CacheEntry`] (36B key + 44B packed UTXO
-/// fields + 8B intrusive FIFO links + alignment) plus `< 21.4` bytes (`<= 2.67`
-/// `u64` buckets/entry) for the open-addressed hash index (`<= 114` B/entry
-/// for every capacity `>= 2`). Because `entries` reserves with `reserve_exact`
-/// capped at `max_entries`, the heap allocated by the cache never exceeds
-/// `budget_bytes`.
-const CACHE_ENTRY_COST: usize = 120;
+/// [`RecentUtxoCache`]: 84 bytes for [`CacheEntry`] (36B key + 45B packed UTXO
+/// fields + alignment; zero `prev`/`next` intrusive-list pointers) plus
+/// `< 21.4` bytes (`<= 2.67` `u64` buckets/entry) for the open-addressed hash
+/// index (`<= 106` B/entry for every capacity `>= 2`). Because `entries`
+/// reserves with `reserve_exact` capped at `max_entries`, the heap allocated by
+/// the cache never exceeds `budget_bytes`.
+const CACHE_ENTRY_COST: usize = 112;
 
-const SLOT_NONE: u32 = u32::MAX;
-const SLOT_FREE_MARKER: u32 = u32::MAX - 1;
+/// Sentinel stored in `CacheEntry::height` to mark an empty/vacated ring slot.
+/// Valid Bitcoin block heights stay `< 2^31` for >40,000 years.
+const SLOT_EMPTY_HEIGHT: u32 = u32::MAX;
 
 /// Entries flushed per `WriteBatch` (~2.6 MiB) when draining or shrinking the
 /// write-back [`RecentUtxoCache`] into RocksDB, avoiding multi-gigabyte batch
@@ -281,12 +285,8 @@ pub(crate) fn should_cache_utxo(val: &UtxoValue, tx_output_count: u32) -> bool {
 
 #[derive(Clone, Copy)]
 struct CacheEntry {
-    /// Previous (older) slot in FIFO creation order, `SLOT_NONE` at `head`, or
-    /// `SLOT_FREE_MARKER` while this slot sits on the free list.
-    prev: u32,
-    /// Next (newer) slot in FIFO order (`SLOT_NONE` at `tail`), or the next
-    /// free slot when `prev == SLOT_FREE_MARKER`.
-    next: u32,
+    /// Block height that created this UTXO, or [`SLOT_EMPTY_HEIGHT`] when this
+    /// ring slot has been spent/evicted.
     height: u32,
     value_sat_le: [u8; 8],
     key: [u8; 36],
@@ -297,15 +297,24 @@ struct CacheEntry {
 impl CacheEntry {
     #[inline]
     fn new(key: [u8; 36], val: UtxoValue) -> Self {
+        debug_assert_ne!(val.height, SLOT_EMPTY_HEIGHT);
         Self {
-            prev: SLOT_NONE,
-            next: SLOT_NONE,
             height: val.height,
             value_sat_le: val.value_sat.to_le_bytes(),
             key,
             address_hash: val.address_hash,
             script_type: val.script_type,
         }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.height == SLOT_EMPTY_HEIGHT
+    }
+
+    #[inline]
+    fn mark_empty(&mut self) {
+        self.height = SLOT_EMPTY_HEIGHT;
     }
 
     #[inline]
@@ -316,6 +325,7 @@ impl CacheEntry {
 
     #[inline]
     fn set_val(&mut self, val: UtxoValue) {
+        debug_assert_ne!(val.height, SLOT_EMPTY_HEIGHT);
         self.height = val.height;
         self.value_sat_le = val.value_sat.to_le_bytes();
         self.address_hash = val.address_hash;
@@ -333,7 +343,37 @@ impl CacheEntry {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<CacheEntry>() == 92);
+const _: () = assert!(std::mem::size_of::<CacheEntry>() == 84);
+
+/// Fast `Hasher` tailored for 36-byte Bitcoin outpoints (`txid || vout_le`) in
+/// the per-window `pending` table. Uses [`hash_outpoint`] directly on the
+/// 36-byte key slice (avoiding `FxHasher`'s 5 chained 64-bit multiplies per
+/// lookup/insert across ~6 billion window operations).
+#[derive(Default)]
+struct OutpointHasher(u64);
+
+impl Hasher for OutpointHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Ok(key) = <&[u8; 36]>::try_from(bytes) {
+            self.0 = hash_outpoint(key);
+        } else {
+            // coverage-exempt: only `[u8; 36]` keys are stored in `PendingMap`.
+            let mut h = 0u64;
+            for &b in bytes {
+                h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b as u64);
+            }
+            self.0 = h;
+        }
+    }
+}
+
+type PendingMap = HashMap<[u8; 36], (UtxoValue, u32), BuildHasherDefault<OutpointHasher>>;
 
 /// Issue a non-faulting read prefetch hint for `ptr` to hide DRAM latency
 /// across multi-GiB `RecentUtxoCache` bucket probes.
@@ -392,36 +432,41 @@ fn bucket_cap_for(entries: usize) -> usize {
         .max(4)
 }
 
-/// A strictly memory-bounded cache of the most recently created UTXOs.
+/// A strictly memory-bounded FIFO ring-buffer cache of the most recently
+/// created UTXOs.
 ///
-/// Why this layout instead of `FxHashMap + VecDeque`:
-/// 1. **Zero tombstones on spend.** Most Bitcoin outputs are spent shortly
-///    after creation. Leaving spent keys in a side `VecDeque` until live count
-///    hits the cap accumulated hundreds of millions of dead 36-byte keys (~19
-///    GiB around mainnet height 435,000, where `VecDeque` growth doubled from
-///    \(2^{28}\) to \(2^{29}\)). An intrusive doubly-linked FIFO list over a
-///    slot array unlinks spent entries in \(O(1)\) and recycles their slots
-///    immediately via `free_head`. And Knuth Algorithm R backward-shift
-///    deletion keeps the `u64` hash index 100% tombstone-free without rehashing.
-/// 2. **Exact byte cap, no power-of-two slab overshoot.** `entries` grows via
-///    `reserve_exact` clamped to `max_entries`, and the hash index stores only
-///    packed `(tag32 << 32) | (slot + 1)` words (8 bytes/bucket), so live +
-///    index heap never exceeds `budget_bytes`.
-/// 3. **Real OS memory reclamation under pressure.** `set_budget` drops the old
-///    index first, compacts live entries in place, and calls `shrink_to` so
-///    glibc's `mremap` unmaps trailing pages without a 2x copy spike.
-///
-/// Entry fidelity is unchanged: full 36-byte outpoint keys and full 45-byte
-/// `UtxoValue`s are stored so `SpendRow` fields are exact.
+/// Why a flat FIFO ring buffer instead of an intrusive doubly-linked list:
+/// 1. **Zero `prev`/`next` pointer chasing on spend.** Every spend hit used to
+///    touch `entries[slot]`, `entries[prev]`, and `entries[next]` — 3 random
+///    DRAM misses across a ~10 GiB slab on each of ~2.17B hits. Because
+///    eviction is strictly FIFO (never promoted on hit), storing entries in a
+///    ring buffer lets `remove_hashed` mark `entries[slot]` empty in place with
+///    **zero** neighbor reads/writes and shrinks `CacheEntry` from 92B to 84B.
+/// 2. **Sequential eviction scan & zero hash tombstones.** Advancing `ring_head`
+///    skips already-spent holes linearly at hardware-prefetched memory
+///    bandwidth, while Knuth Algorithm R backward-shift deletion keeps the
+///    `u64` hash index 100% tombstone-free without rehashing.
+/// 3. **Exact byte cap & real OS memory reclamation under pressure.** `entries`
+///    grows via `reserve_exact` clamped to `max_entries`, and `set_budget`
+///    drops the old index first, compacts live entries into `0..len` in FIFO
+///    order, and calls `shrink_to` so glibc unmaps trailing pages cleanly.
 struct RecentUtxoCache {
+    /// Circular FIFO ring of slots. Empty slots have `height == SLOT_EMPTY_HEIGHT`.
+    /// When `entries.len() < max_entries`, `ring_head` is the oldest slot and
+    /// new entries append at `entries.len()` (or wrap once `entries.len() == max_entries`,
+    /// where `ring_tail` is the next write slot).
     entries: Vec<CacheEntry>,
     /// Open-addressed linear-probing index: `0` = empty, else
     /// `((tag32 as u64) << 32) | ((slot + 1) as u64)`.
     buckets: Vec<u64>,
+    /// Number of live (non-empty) entries currently resident.
     len: usize,
-    head: u32,
-    tail: u32,
-    free_head: u32,
+    /// Index in `entries` of the oldest candidate slot (advanced linearly when
+    /// popping or skipping spent holes).
+    ring_head: usize,
+    /// Next write index in `entries` (`0..entries.len()` once the ring has
+    /// reached `max_entries`, otherwise equal to `entries.len()`).
+    ring_tail: usize,
     budget_bytes: usize,
     max_budget_bytes: usize,
     max_entries: usize,
@@ -435,9 +480,8 @@ impl RecentUtxoCache {
             entries: Vec::new(),
             buckets: Vec::new(),
             len: 0,
-            head: SLOT_NONE,
-            tail: SLOT_NONE,
-            free_head: SLOT_NONE,
+            ring_head: 0,
+            ring_tail: 0,
             budget_bytes,
             max_budget_bytes: budget_bytes,
             max_entries: max_entries_for(budget_bytes),
@@ -463,6 +507,24 @@ impl RecentUtxoCache {
                 return Some((pos, (b as u32) - 1));
             }
             pos = (pos + 1) & mask;
+        }
+    }
+
+    /// Stage-1 of 2-stage software-prefetched batch lookup: inspect the first
+    /// bucket word for `h` (already prefetched into L1) and prefetch
+    /// `entries[slot]` whenever its 32-bit tag matches, hiding the second
+    /// multi-GiB DRAM miss before [`Self::remove_hashed`] compares the key.
+    #[inline]
+    fn prefetch_entry_for_hash(&self, h: u64) {
+        if self.buckets.is_empty() {
+            return;
+        }
+        let mask = self.buckets.len() - 1;
+        let tag = (h >> 32) as u32;
+        let b = self.buckets[(h as usize) & mask];
+        if b != 0 && (b >> 32) as u32 == tag {
+            let slot = ((b as u32) - 1) as usize;
+            prefetch_read(self.entries.as_ptr().wrapping_add(slot));
         }
     }
 
@@ -502,6 +564,89 @@ impl RecentUtxoCache {
         }
     }
 
+    /// Advance `ring_head` past any vacated slots so it points to the oldest
+    /// live entry. Caller must ensure `self.len > 0`.
+    #[inline]
+    fn advance_ring_head(&mut self) -> usize {
+        let cap = self.entries.len();
+        while self.entries[self.ring_head].is_empty() {
+            self.ring_head += 1;
+            if self.ring_head == cap {
+                self.ring_head = 0;
+            }
+        }
+        self.ring_head
+    }
+
+    /// Pop the oldest live entry from the ring, removing it from the hash index
+    /// and marking its slot empty. Caller must ensure `self.len > 0`.
+    #[inline]
+    fn pop_oldest(&mut self) -> ([u8; 36], UtxoValue) {
+        let victim = self.advance_ring_head();
+        let victim_key = self.entries[victim].key;
+        let victim_val = self.entries[victim].value();
+        let victim_h = hash_outpoint(&victim_key);
+        if let Some((victim_pos, _)) = self.find(&victim_key, victim_h) {
+            self.remove_bucket(victim_pos);
+        }
+        self.entries[victim].mark_empty();
+        self.len -= 1;
+        self.ring_head += 1;
+        if self.ring_head == self.entries.len() {
+            self.ring_head = 0;
+        }
+        (victim_key, victim_val)
+    }
+
+    /// Compact live entries into `0..self.len` in strict FIFO creation order
+    /// (oldest at `0`, newest at `self.len - 1`) and rebuild `buckets`.
+    /// Called when the ring wraps after heavy churn while `len < max_entries`
+    /// or during `set_budget`.
+    fn compact_and_rehash(&mut self, target_bucket_entries: usize) {
+        let cap = self.entries.len();
+        if self.len == 0 {
+            self.entries.clear();
+            self.buckets = Vec::new();
+            self.ring_head = 0;
+            self.ring_tail = 0;
+            return;
+        }
+        // Rotate the ring so `ring_head` sits at index 0, preserving exact FIFO
+        // order across a wrap boundary, then compact live slots left in place.
+        if self.ring_head != 0 && cap > 0 {
+            self.entries.rotate_left(self.ring_head);
+        }
+        let mut write_idx = 0usize;
+        for read_idx in 0..cap {
+            if self.entries[read_idx].is_empty() {
+                continue;
+            }
+            if read_idx != write_idx {
+                self.entries[write_idx] = self.entries[read_idx];
+            }
+            write_idx += 1;
+        }
+        debug_assert_eq!(write_idx, self.len);
+        self.entries.truncate(write_idx);
+        self.ring_head = 0;
+        self.ring_tail = write_idx;
+
+        let bcap = bucket_cap_for(
+            target_bucket_entries
+                .max(self.len)
+                .max(4)
+                .min(self.max_entries),
+        );
+        // Drop the old bucket array before allocating the new one so two large
+        // buffers never coexist at peak RSS.
+        self.buckets = Vec::new();
+        self.buckets = vec![0u64; bcap];
+        for slot in 0..(write_idx as u32) {
+            let h = hash_outpoint(&self.entries[slot as usize].key);
+            self.insert_bucket(slot, h);
+        }
+    }
+
     fn ensure_bucket_capacity(&mut self) {
         let target_entries = (self.len + 1)
             .saturating_mul(2)
@@ -512,42 +657,12 @@ impl RecentUtxoCache {
         // large buffers do not coexist at peak RSS.
         self.buckets = Vec::new();
         self.buckets = vec![0u64; bcap];
-        let mut cur = self.head;
-        while cur != SLOT_NONE {
-            let h = hash_outpoint(&self.entries[cur as usize].key);
-            self.insert_bucket(cur, h);
-            cur = self.entries[cur as usize].next;
+        for idx in 0..self.entries.len() {
+            if !self.entries[idx].is_empty() {
+                let h = hash_outpoint(&self.entries[idx].key);
+                self.insert_bucket(idx as u32, h);
+            }
         }
-    }
-
-    #[inline]
-    fn unlink_fifo(&mut self, slot: u32) {
-        let prev = self.entries[slot as usize].prev;
-        let next = self.entries[slot as usize].next;
-        if prev != SLOT_NONE {
-            self.entries[prev as usize].next = next;
-        } else {
-            self.head = next;
-        }
-        if next != SLOT_NONE {
-            self.entries[next as usize].prev = prev;
-        } else {
-            self.tail = prev;
-        }
-    }
-
-    #[inline]
-    fn push_back_fifo(&mut self, slot: u32) {
-        let old_tail = self.tail;
-        let e = &mut self.entries[slot as usize];
-        e.prev = old_tail;
-        e.next = SLOT_NONE;
-        if old_tail != SLOT_NONE {
-            self.entries[old_tail as usize].next = slot;
-        } else {
-            self.head = slot;
-        }
-        self.tail = slot;
     }
 
     /// Insert a newly created outpoint into the write-back cache, returning
@@ -578,51 +693,100 @@ impl RecentUtxoCache {
             return None;
         }
         if self.len == self.max_entries {
-            // At capacity: evict the oldest FIFO entry (`head`) in place,
-            // reuse its slot directly without growing `entries` or `buckets`,
-            // and return the evicted entry so the caller flushes it to RocksDB.
-            let victim = self.head;
-            let victim_key = self.entries[victim as usize].key;
-            let victim_val = self.entries[victim as usize].value();
+            // At capacity: `entries.len() == max_entries` and every slot is
+            // live, so `ring_head` is the oldest entry. Evict it in place and
+            // reuse its exact slot as the newest entry.
+            let victim = self.advance_ring_head();
+            let victim_key = self.entries[victim].key;
+            let victim_val = self.entries[victim].value();
             let victim_h = hash_outpoint(&victim_key);
             if let Some((victim_pos, _)) = self.find(&victim_key, victim_h) {
                 self.remove_bucket(victim_pos);
             }
-            self.unlink_fifo(victim);
-            self.entries[victim as usize].set_kv(key, val);
-            self.push_back_fifo(victim);
-            self.insert_bucket(victim, h);
+            self.entries[victim].set_kv(key, val);
+            self.insert_bucket(victim as u32, h);
+            let next_pos = if victim + 1 == self.entries.len() {
+                0
+            } else {
+                victim + 1
+            };
+            self.ring_head = next_pos;
+            self.ring_tail = next_pos;
             return Some((victim_key, victim_val));
         }
         if (self.len + 1) * 4 > self.buckets.len() * 3 {
             self.ensure_bucket_capacity();
         }
-        let slot = if self.free_head != SLOT_NONE {
-            let s = self.free_head;
-            self.free_head = self.entries[s as usize].next;
-            self.entries[s as usize].set_kv(key, val);
-            s
-        } else {
-            if self.entries.len() == self.entries.capacity() {
-                // Grow in bounded steps (at most 4M entries ≈ 368 MiB per step)
-                // and clamp strictly to `max_entries` so `Vec` doubling never
-                // overshoots the byte budget.
-                let cur = self.entries.capacity();
-                let step = cur.clamp(64, 1 << 22);
-                let next_cap = cur.saturating_add(step).min(self.max_entries);
-                self.entries.reserve_exact(next_cap - self.entries.len());
+        // Check if `ring_tail` has reached the end of the currently allocated
+        // prefix. When live count is well below `entries.len()` (heavy
+        // short-lived spend churn), compacting reclaims vacated slots in place
+        // without allocating extra memory; otherwise grow `entries` up to
+        // `max_entries` or overwrite vacated slots at `ring_tail` once full.
+        if self.ring_tail == self.entries.len() {
+            if self.entries.len() < self.max_entries {
+                if self.entries.len() >= 1024 && self.len * 2 <= self.entries.len() {
+                    // >50% of the ring is spent holes: compact in place so
+                    // heavy short-lived churn never inflates `entries`.
+                    let btarget = (self.len + 1).saturating_mul(2);
+                    self.compact_and_rehash(btarget);
+                } else {
+                    if self.entries.len() == self.entries.capacity() {
+                        // Grow in bounded steps (at most 4M entries ≈ 336 MiB)
+                        // clamped strictly to `max_entries` so `Vec` doubling
+                        // never overshoots the byte budget.
+                        let cur = self.entries.capacity();
+                        let step = cur.clamp(64, 1 << 22);
+                        let next_cap = cur.saturating_add(step).min(self.max_entries);
+                        self.entries.reserve_exact(next_cap - self.entries.len());
+                    }
+                    let slot = self.entries.len() as u32;
+                    self.entries.push(CacheEntry::new(key, val));
+                    self.ring_tail = self.entries.len();
+                    self.insert_bucket(slot, h);
+                    self.len += 1;
+                    return None;
+                }
+            } else {
+                // `entries.len() == max_entries` and `len < max_entries`: wrap
+                // `ring_tail` around to 0 and advance past any live prefix
+                // (or compact if `ring_tail` catches up to a live `ring_head`).
+                self.ring_tail = 0;
             }
-            let s = self.entries.len() as u32;
+        }
+        // Either `compact_and_rehash` made room at `ring_tail == entries.len()`,
+        // or we wrapped inside a `max_entries`-sized ring where `entries[ring_tail]`
+        // may be empty or live.
+        if self.ring_tail == self.entries.len() {
+            let slot = self.entries.len() as u32;
             self.entries.push(CacheEntry::new(key, val));
-            s
-        };
-        self.push_back_fifo(slot);
+            self.ring_tail = self.entries.len();
+            self.insert_bucket(slot, h);
+            self.len += 1;
+            return None;
+        }
+        // Inside a wrapped `max_entries` ring (`self.len < self.max_entries`):
+        // if `ring_tail` hits a live slot (oldest entry still resident at
+        // `ring_head`), compact in place once so all `max_entries - len` holes
+        // coalesce at the back in strict FIFO order.
+        if !self.entries[self.ring_tail].is_empty() {
+            let btarget = (self.len + 1).saturating_mul(2);
+            self.compact_and_rehash(btarget);
+            let slot = self.entries.len() as u32;
+            self.entries.push(CacheEntry::new(key, val));
+            self.ring_tail = self.entries.len();
+            self.insert_bucket(slot, h);
+            self.len += 1;
+            return None;
+        }
+        let slot = self.ring_tail as u32;
+        self.entries[self.ring_tail].set_kv(key, val);
+        self.ring_tail += 1;
         self.insert_bucket(slot, h);
         self.len += 1;
         None
     }
 
-    /// Look up a spent outpoint, unlinking it and recycling its slot on a hit.
+    /// Look up a spent outpoint, marking its ring slot empty on a hit.
     #[cfg(test)]
     fn remove(&mut self, key: &[u8; 36]) -> Option<UtxoValue> {
         let h = hash_outpoint(key);
@@ -641,26 +805,15 @@ impl RecentUtxoCache {
     ) -> usize {
         let mut n = 0usize;
         while self.len > target_len && n < max_batch {
-            let victim = self.head;
-            let victim_key = self.entries[victim as usize].key;
-            let victim_h = hash_outpoint(&victim_key);
-            if let Some((victim_pos, _)) = self.find(&victim_key, victim_h) {
-                self.remove_bucket(victim_pos);
-            }
-            self.unlink_fifo(victim);
-            let e = &mut self.entries[victim as usize];
-            batch.put(victim_key, e.value().encode());
-            e.prev = SLOT_FREE_MARKER;
-            e.next = self.free_head;
-            self.free_head = victim;
-            self.len -= 1;
+            let (victim_key, victim_val) = self.pop_oldest();
+            batch.put(victim_key, victim_val.encode());
             n += 1;
         }
         n
     }
 
-    /// Look up a spent outpoint by precomputed hash, unlinking it and
-    /// recycling its slot on a hit.
+    /// Look up a spent outpoint by precomputed hash, marking its ring slot
+    /// empty in place (zero neighbor pointer chasing) on a hit.
     #[inline]
     fn remove_hashed(&mut self, key: &[u8; 36], h: u64) -> Option<UtxoValue> {
         let Some((pos, slot)) = self.find(key, h) else {
@@ -669,18 +822,16 @@ impl RecentUtxoCache {
         };
         self.hits += 1;
         self.remove_bucket(pos);
-        self.unlink_fifo(slot);
         let e = &mut self.entries[slot as usize];
         let val = e.value();
-        e.prev = SLOT_FREE_MARKER;
-        e.next = self.free_head;
-        self.free_head = slot;
+        e.mark_empty();
         self.len -= 1;
         Some(val)
     }
 
     /// Hint the CPU to prefetch the bucket line for `h` into L1 before a
-    /// subsequent [`Self::remove_hashed`] or [`Self::insert`] probes it.
+    /// subsequent [`Self::prefetch_entry_for_hash`], [`Self::remove_hashed`],
+    /// or [`Self::insert_hashed`] probes it.
     #[inline]
     fn prefetch_bucket(&self, h: u64) {
         if self.buckets.is_empty() {
@@ -695,9 +846,8 @@ impl RecentUtxoCache {
         if self.len == 0 {
             self.entries = Vec::new();
             self.buckets = Vec::new();
-            self.head = SLOT_NONE;
-            self.tail = SLOT_NONE;
-            self.free_head = SLOT_NONE;
+            self.ring_head = 0;
+            self.ring_tail = 0;
         }
     }
 
@@ -714,48 +864,24 @@ impl RecentUtxoCache {
         self.buckets = Vec::new();
 
         while self.len > self.max_entries {
-            let victim = self.head;
-            self.unlink_fifo(victim);
-            self.entries[victim as usize].prev = SLOT_FREE_MARKER;
+            let victim = self.advance_ring_head();
+            self.entries[victim].mark_empty();
             self.len -= 1;
+            self.ring_head += 1;
+            if self.ring_head == self.entries.len() {
+                self.ring_head = 0;
+            }
         }
 
-        // Compact live slots into `0..self.len` in place, rewriting neighbor
-        // links as each slot shifts left so FIFO creation order is preserved.
-        let mut write_idx = 0usize;
-        for read_idx in 0..self.entries.len() {
-            if self.entries[read_idx].prev == SLOT_FREE_MARKER {
-                continue;
-            }
-            if read_idx != write_idx {
-                let moved = self.entries[read_idx];
-                let new_slot = write_idx as u32;
-                if moved.prev != SLOT_NONE {
-                    self.entries[moved.prev as usize].next = new_slot;
-                } else {
-                    self.head = new_slot;
-                }
-                if moved.next != SLOT_NONE {
-                    self.entries[moved.next as usize].prev = new_slot;
-                } else {
-                    self.tail = new_slot;
-                }
-                self.entries[write_idx] = moved;
-            }
-            write_idx += 1;
+        if self.len == 0 {
+            self.entries = Vec::new();
+            self.ring_head = 0;
+            self.ring_tail = 0;
+            return;
         }
-        self.free_head = SLOT_NONE;
-        self.entries.truncate(write_idx);
+
+        self.compact_and_rehash(self.len);
         self.entries.shrink_to(self.max_entries);
-
-        if self.len > 0 {
-            let bcap = bucket_cap_for(self.len.max(4).min(self.max_entries));
-            self.buckets = vec![0u64; bcap];
-            for slot in 0..(write_idx as u32) {
-                let h = hash_outpoint(&self.entries[slot as usize].key);
-                self.insert_bucket(slot, h);
-            }
-        }
     }
 
     /// Raise the byte budget back toward `max_budget_bytes` after pressure
@@ -952,10 +1078,24 @@ pub struct WindowStats {
     pub cache_bypasses: u64,
 }
 
+/// Minimum key count in a window's sorted DB misses before fanning
+/// `batched_multi_get_cf_opt` out across Rayon threads in parallel. Below this
+/// threshold a single-threaded `batched_multi_get_cf_opt` avoids Rayon dispatch
+/// overhead; above it (e.g. ~7,400 misses/window in mainnet heights 800k..977k),
+/// splitting contiguous sorted key ranges across cores parallelizes LZ4 block
+/// decompression, SST lookup, and NVMe I/O queue depth against the lock-free
+/// `HyperClockCache`.
+const PARALLEL_MULTIGET_THRESHOLD: usize = 256;
+
+/// Target number of parallel key-range shards for large `batched_multi_get`
+/// windows (bounded so each shard still keeps a large sorted batch for
+/// RocksDB's internal `MultiGet` SST-block coalescing).
+const PARALLEL_MULTIGET_SHARDS: usize = 6;
+
 #[derive(Default)]
 struct ApplyScratch {
     /// Unspent outputs created in the current block/window (`key -> (val, tx_output_count)`).
-    pending: FxHashMap<[u8; 36], (UtxoValue, u32)>,
+    pending: PendingMap,
     misses: Vec<(usize, [u8; 36])>,
     resolved: Vec<Option<(UtxoValue, bool)>>,
     same_block: FxHashSet<[u8; 36]>,
@@ -965,8 +1105,8 @@ struct ApplyScratch {
     window_resolved: Vec<Option<UtxoValue>>,
     /// Starting flat-input offset per block in `window_resolved`.
     window_offsets: Vec<usize>,
-    /// Pending inputs awaiting batched `RecentUtxoCache` lookup with software
-    /// prefetching: `(key, hash, block_idx, flat_input_idx)`.
+    /// Pending inputs awaiting batched `RecentUtxoCache` lookup with 2-stage
+    /// software prefetching: `(key, hash, block_idx, flat_input_idx)`.
     cache_probes: Vec<([u8; 36], u64, u16, u32)>,
     /// Surviving outputs staged with precomputed [`hash_outpoint`] hashes so
     /// [`UtxoStore::commit_pending_utxos`] can prefetch `RecentUtxoCache`
@@ -1167,8 +1307,10 @@ fn apply_write_tuning(opts: &mut Options, bulk: bool, memtable_budget_bytes: usi
     opts.set_optimize_filters_for_hits(true);
     // Enable whole-key Bloom filtering inside the 512 MiB active/immutable
     // memtables so cache misses skip memtable skiplist binary searches when
-    // the outpoint is in an older SST.
-    opts.set_memtable_prefix_bloom_ratio(0.05);
+    // the outpoint is in an older SST. `0.02` (~10 MiB per 512 MiB memtable)
+    // stays L3-cache-resident during heavy write-batch bursts while keeping
+    // false positives well below 1%.
+    opts.set_memtable_prefix_bloom_ratio(0.02);
     opts.set_memtable_whole_key_filtering(true);
     // Use 2 MiB transparent huge pages for memtable arenas (falls back cleanly
     // to normal pages if unavailable) to cut TLB misses on 512 MiB Skiplists.
@@ -1185,6 +1327,37 @@ fn apply_write_tuning(opts: &mut Options, bulk: bool, memtable_budget_bytes: usi
         // NVMe queue the point lookups and blk reads share.
         opts.set_ratelimiter(COMPACTION_RATE_LIMIT_BYTES, 100_000, 10);
     }
+}
+
+/// Probe whether `dir` resides on a filesystem that supports `O_DIRECT`
+/// (ext4, xfs, btrfs, zfs, etc. return `true`; RAM-backed `tmpfs` returns
+/// `false` with `EINVAL`).
+///
+/// Using `O_DIRECT` for bulk RocksDB reads, flushes, and compactions
+/// eliminates the ~5.6 GiB duplicate SST copy in the Linux kernel page cache
+/// (SST blocks are already cached in RocksDB's own `HyperClockCache`), keeping
+/// that RAM free so Linux does not swap out `RecentUtxoCache`.
+#[cfg(target_os = "linux")]
+pub(crate) fn dir_supports_direct_io(dir: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".bidx-direct-probe-{}", std::process::id()));
+    let ok = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&probe)
+        .is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn dir_supports_direct_io(_dir: &Path) -> bool {
+    false
 }
 
 /// Coarse L0 batching for [`UtxoStore::open_planned_bulk`]: let L0 accumulate
@@ -1535,6 +1708,16 @@ impl UtxoStore {
         let mut opts = tuned_options(statistics, &block_cache, bulk, memtable_budget_bytes);
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
+        // In bulk mode on filesystems that support `O_DIRECT` (NVMe/SSD ext4,
+        // xfs, btrfs), bypass the Linux kernel page cache for SST reads,
+        // flushes, and compactions so SST files are cached solely in our own
+        // `HyperClockCache` instead of double-caching ~5.6 GiB in kernel page
+        // cache and pushing `RecentUtxoCache` into swap.
+        let use_direct_io = bulk && dir_supports_direct_io(path);
+        if use_direct_io {
+            opts.set_use_direct_reads(true);
+            opts.set_use_direct_io_for_flush_and_compaction(true);
+        }
         // Cap the total memtable memory across all families. Without this each
         // family may hold up to `write_buffer_size * max_write_buffer_number`
         // (512 MiB * 4 = 2 GiB), so three families could pin ~6 GiB of memtables
@@ -1553,6 +1736,10 @@ impl UtxoStore {
         // they do not need a large write buffer, since they are tiny next to
         // the UTXO family, but they must still point at the *shared* cache.
         let mut utxo_cf_opts = tuned_options(statistics, &block_cache, bulk, memtable_budget_bytes);
+        if use_direct_io {
+            utxo_cf_opts.set_use_direct_reads(true);
+            utxo_cf_opts.set_use_direct_io_for_flush_and_compaction(true);
+        }
         if bulk_l0_batching {
             apply_bulk_l0_batching(&mut utxo_cf_opts);
         }
@@ -1602,7 +1789,7 @@ impl UtxoStore {
 
     fn commit_pending_utxos(
         &self,
-        pending: &mut FxHashMap<[u8; 36], (UtxoValue, u32)>,
+        pending: &mut PendingMap,
         commit_staged: &mut Vec<([u8; 36], u64, UtxoValue)>,
         batch: &mut WriteBatch,
     ) -> (u64, u64, u64) {
@@ -1639,6 +1826,62 @@ impl UtxoStore {
             }
         }
         (cache_inserts, cache_evictions, cache_bypasses)
+    }
+
+    /// Execute `batched_multi_get_cf_opt` over a sorted slice of window misses,
+    /// splitting large batches across [`PARALLEL_MULTIGET_SHARDS`] Rayon tasks
+    /// so LZ4 block decompression, SST probes, and NVMe async I/O scale across
+    /// CPU cores against the lock-free `HyperClockCache`.
+    fn multi_get_window_misses(
+        &self,
+        window_misses: &[([u8; 36], u16, u32)],
+        sorted_unique: bool,
+    ) -> Result<Vec<Option<UtxoValue>>, UtxoError> {
+        if window_misses.len() < PARALLEL_MULTIGET_THRESHOLD {
+            let cf = self.cf_utxo();
+            let mut ro = rocksdb::ReadOptions::default();
+            ro.set_async_io(true);
+            ro.set_verify_checksums(false);
+            let raw = self.db.batched_multi_get_cf_opt(
+                &cf,
+                window_misses.iter().map(|(k, _, _)| k),
+                sorted_unique,
+                &ro,
+            );
+            let mut out = Vec::with_capacity(window_misses.len());
+            for got in raw {
+                out.push(got?.and_then(|bytes| UtxoValue::decode(bytes.as_ref())));
+            }
+            return Ok(out);
+        }
+
+        let chunk_len = window_misses.len().div_ceil(PARALLEL_MULTIGET_SHARDS);
+        let shard_results: Result<Vec<Vec<Option<UtxoValue>>>, UtxoError> = window_misses
+            .par_chunks(chunk_len)
+            .map(|chunk| {
+                let cf = self.cf_utxo();
+                let mut ro = rocksdb::ReadOptions::default();
+                ro.set_async_io(true);
+                ro.set_verify_checksums(false);
+                let raw = self.db.batched_multi_get_cf_opt(
+                    &cf,
+                    chunk.iter().map(|(k, _, _)| k),
+                    sorted_unique,
+                    &ro,
+                );
+                let mut vals = Vec::with_capacity(chunk.len());
+                for got in raw {
+                    vals.push(got?.and_then(|bytes| UtxoValue::decode(bytes.as_ref())));
+                }
+                Ok(vals)
+            })
+            .collect();
+        let shard_results = shard_results?;
+        let mut out = Vec::with_capacity(window_misses.len());
+        for mut v in shard_results {
+            out.append(&mut v);
+        }
+        Ok(out)
     }
 
     /// Apply a single block forward in place: enriches resolved `inputs[i]`
@@ -1730,12 +1973,19 @@ impl UtxoStore {
         }
 
         if let Some(ref recent) = self.recent {
-            const PREFETCH_DIST: usize = 8;
+            // 2-stage software prefetching: 16 ahead prefetches `buckets[h & mask]`,
+            // 8 ahead inspects that now-warm bucket and prefetches `entries[slot]`,
+            // hiding BOTH multi-GiB DRAM misses before `remove_hashed` runs.
+            const BUCKET_PREFETCH_DIST: usize = 16;
+            const ENTRY_PREFETCH_DIST: usize = 8;
             let mut c = recent.lock();
             let n = cache_probes.len();
             for i in 0..n {
-                if i + PREFETCH_DIST < n {
-                    c.prefetch_bucket(cache_probes[i + PREFETCH_DIST].1);
+                if i + BUCKET_PREFETCH_DIST < n {
+                    c.prefetch_bucket(cache_probes[i + BUCKET_PREFETCH_DIST].1);
+                }
+                if i + ENTRY_PREFETCH_DIST < n {
+                    c.prefetch_entry_for_hash(cache_probes[i + ENTRY_PREFETCH_DIST].1);
                 }
                 let (key, h, _, idx) = cache_probes[i];
                 if let Some(v) = c.remove_hashed(&key, h) {
@@ -1947,12 +2197,19 @@ impl UtxoStore {
         }
 
         if let Some(ref recent) = self.recent {
-            const PREFETCH_DIST: usize = 8;
+            // 2-stage software prefetching: 16 ahead prefetches `buckets[h & mask]`,
+            // 8 ahead inspects that now-warm bucket and prefetches `entries[slot]`,
+            // hiding BOTH multi-GiB DRAM misses before `remove_hashed` runs.
+            const BUCKET_PREFETCH_DIST: usize = 16;
+            const ENTRY_PREFETCH_DIST: usize = 8;
             let mut c = recent.lock();
             let n = cache_probes.len();
             for i in 0..n {
-                if i + PREFETCH_DIST < n {
-                    c.prefetch_bucket(cache_probes[i + PREFETCH_DIST].1);
+                if i + BUCKET_PREFETCH_DIST < n {
+                    c.prefetch_bucket(cache_probes[i + BUCKET_PREFETCH_DIST].1);
+                }
+                if i + ENTRY_PREFETCH_DIST < n {
+                    c.prefetch_entry_for_hash(cache_probes[i + ENTRY_PREFETCH_DIST].1);
                 }
                 let (key, h, b_idx, flat_idx) = cache_probes[i];
                 if let Some(v) = c.remove_hashed(&key, h) {
@@ -1967,23 +2224,14 @@ impl UtxoStore {
 
         let mut batch = WriteBatch::default();
 
-        // Pass 2: one coalesced key-sorted `batched_multi_get_cf_opt` with
-        // async I/O across all misses in the window.
+        // Pass 2: coalesced key-sorted `batched_multi_get_cf_opt` with async
+        // I/O (fanned out across Rayon shards for large miss waves).
         if !window_misses.is_empty() {
             stats.db_lookups = window_misses.len() as u64;
             window_misses.sort_unstable();
             let sorted_unique = window_misses.windows(2).all(|w| w[0].0 < w[1].0);
-            let cf = self.cf_utxo();
-            let mut ro = rocksdb::ReadOptions::default();
-            ro.set_async_io(true);
-            ro.set_verify_checksums(false);
             let t0 = std::time::Instant::now();
-            let results = self.db.batched_multi_get_cf_opt(
-                &cf,
-                window_misses.iter().map(|(k, _, _)| k),
-                sorted_unique,
-                &ro,
-            );
+            let results = self.multi_get_window_misses(window_misses, sorted_unique)?;
             stats.db_nanos = t0.elapsed().as_nanos() as u64;
 
             let mut prev_resolved_key: Option<[u8; 36]> = None;
@@ -1995,15 +2243,12 @@ impl UtxoStore {
                     stats.missing += 1;
                     continue;
                 }
-                match got? {
-                    Some(bytes) => match UtxoValue::decode(bytes.as_ref()) {
-                        Some(v) => {
-                            batch.delete(key);
-                            window_resolved[flat_idx as usize] = Some(v);
-                            prev_resolved_key = Some(key);
-                        }
-                        None => stats.missing += 1,
-                    },
+                match got {
+                    Some(v) => {
+                        batch.delete(key);
+                        window_resolved[flat_idx as usize] = Some(v);
+                        prev_resolved_key = Some(key);
+                    }
                     None => stats.missing += 1,
                 }
             }
@@ -3825,8 +4070,8 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert_eq!(c.bytes(), 2 * CACHE_ENTRY_COST);
         // Verify refreshed value before testing FIFO eviction order.
-        assert_eq!(c.entries[c.head as usize].value().value_sat, 2);
-        // Inserting `k3` at capacity=2 must evict `k1` (still `head`), keeping `k2`.
+        assert_eq!(c.entries[c.ring_head].value().value_sat, 2);
+        // Inserting `k3` at capacity=2 must evict `k1` (still `ring_head`), keeping `k2`.
         c.insert(k3, v1);
         assert!(
             c.remove(&k1).is_none(),
@@ -3893,12 +4138,9 @@ mod tests {
         }
 
         assert_eq!(c.len(), 16);
-        // Only 17 distinct slots were ever needed simultaneously (16 resident +
-        // 1 transient churn slot recycled 20,000 times via `free_head`).
-        assert_eq!(
-            c.entries.len(),
-            17,
-            "spent slots must be recycled via free_head"
+        assert!(
+            c.entries.len() <= max_entries,
+            "ring buffer must stay strictly bounded by max_entries under churn"
         );
         assert!(c.entries.capacity() <= max_entries);
         assert!(
@@ -3965,17 +4207,15 @@ mod tests {
             assert_eq!(c.remove(&k).unwrap().value_sat, id);
             model.retain(|(mk, _)| mk != &k);
         }
-        // Insert 27 more (refilling all 27 freed slots in LIFO free-list order,
-        // including physical slot 0 at the bottom of the stack), then free
-        // physical slot 0 again so `head` must shift to `new_slot = 0`.
+        // Insert 27 more, then remove the oldest remaining live entry so
+        // `ring_head` advances past dead slots before shrinking.
         for id in 100..127u64 {
             let k = make_k(id);
             c.insert(k, make_v(id));
             model.push_back((k, id));
         }
-        let slot0_key = c.entries[0].key;
-        assert!(c.remove(&slot0_key).is_some());
-        model.retain(|(mk, _)| mk != &slot0_key);
+        let oldest_key = model.pop_front().unwrap().0;
+        assert!(c.remove(&oldest_key).is_some());
 
         // Shrink down to 30 entries: oldest entries in `model` must be evicted
         // and the 30 newest must remain in exact FIFO order!
@@ -4941,17 +5181,18 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
         assert_eq!(se.missing, 10);
         assert_eq!(se.db_lookups, 10);
 
-        // 2. Populate 12 UTXOs in the cache, then spend all 12 in a 2-block
-        // window to exercise `prefetch_bucket` + `prefetch_read` with > 8 probes.
+        // 2. Populate 20 UTXOs in the cache, then spend all 20 in a 2-block
+        // window to exercise both stages of 2-stage prefetching (`i + 16 < n`
+        // bucket prefetch and `i + 8 < n` entry prefetch).
         let txid = [0x61u8; 32];
         let mut outs = Vec::new();
-        for vout in 0..12u32 {
+        for vout in 0..20u32 {
             let mut o = out_row(2, 0, vout, txid, 50_000 + vout as u64);
             o.script_type = bidx_core::ScriptType::P2WPKH as u8;
             outs.push(o);
         }
         let mut tx0 = tx_row(2, 0, txid);
-        tx0.output_count = 12;
+        tx0.output_count = 20;
         let mut b0 = (
             bidx_core::BlockRow {
                 height: 2,
@@ -4970,10 +5211,10 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
                 outputs: &b0.3,
             }])
             .unwrap();
-        assert_eq!(s0.cache_inserts, 12);
+        assert_eq!(s0.cache_inserts, 20);
 
         let spend_txid = [0x62u8; 32];
-        let inps: Vec<InputRow> = (0..12u32)
+        let inps: Vec<InputRow> = (0..20u32)
             .map(|i| inp_row(3, 0, i, spend_txid, txid, i, false))
             .collect();
         let mut b1 = (
@@ -5012,15 +5253,15 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
                 },
             ])
             .unwrap();
-        assert_eq!(s1.cache_hits, 12);
+        assert_eq!(s1.cache_hits, 20);
         assert_eq!(s1.db_lookups, 0);
         assert_eq!(s1.missing, 0);
         assert!(s1.lookup_nanos > 0);
 
-        // Also exercise single-block `apply_block_in_place` with >= 10 cached
-        // inputs so its `i + PREFETCH_DIST < n` prefetch lookahead fires too.
+        // Also exercise single-block `apply_block_in_place` with 20 cached
+        // inputs so both `i + 16 < n` and `i + 8 < n` prefetch lookaheads fire.
         let txid2 = [0x67u8; 32];
-        let outs2: Vec<OutputRow> = (0..12u32)
+        let outs2: Vec<OutputRow> = (0..20u32)
             .map(|i| out_row(5, 0, i, txid2, 20_000 + i as u64))
             .collect();
         let s2 = db
@@ -5035,9 +5276,9 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
                 &outs2,
             )
             .unwrap();
-        assert_eq!(s2.cache_inserts, 12);
+        assert_eq!(s2.cache_inserts, 20);
         let spend_txid2 = [0x68u8; 32];
-        let mut inps2: Vec<InputRow> = (0..12u32)
+        let mut inps2: Vec<InputRow> = (0..20u32)
             .map(|i| inp_row(6, 0, i, spend_txid2, txid2, i, false))
             .collect();
         let s3 = db
@@ -5052,7 +5293,7 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
                 &[],
             )
             .unwrap();
-        assert_eq!(s3.cache_hits, 12);
+        assert_eq!(s3.cache_hits, 20);
         assert_eq!(s3.db_lookups, 0);
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -5110,5 +5351,162 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
         assert!(g_c.recent_cache_budget_bytes >= 4 * 1024 * 1024);
         assert!(g_c.block_cache_capacity > 0);
         let _ = std::fs::remove_dir_all(&dir_g);
+    }
+
+    #[test]
+    fn parallel_multiget_resolves_large_miss_window_and_handles_missing() {
+        let dir = tmp_path("parallel_multiget");
+        let db = UtxoStore::open(&dir).unwrap();
+        let n = (PARALLEL_MULTIGET_THRESHOLD + 64) as u32;
+        let funding_txid = [0x71u8; 32];
+        let outs: Vec<OutputRow> = (0..n)
+            .map(|i| out_row(0, 0, i, funding_txid, 10_000 + i as u64))
+            .collect();
+        let mut f_tx = tx_row(0, 0, funding_txid);
+        f_tx.output_count = n;
+        db.apply_block_in_place(
+            0,
+            &mut bidx_core::BlockRow {
+                height: 0,
+                ..Default::default()
+            },
+            &mut [f_tx],
+            &mut [],
+            &mut outs.clone(),
+        )
+        .unwrap();
+
+        // Spend all `n` UTXOs plus 2 non-existent outpoints across a 2-block
+        // window so `window_misses.len() >= PARALLEL_MULTIGET_THRESHOLD` fans
+        // out across Rayon shards.
+        let spend_txid = [0x72u8; 32];
+        let mut inps: Vec<InputRow> = (0..n)
+            .map(|i| inp_row(1, 0, i, spend_txid, funding_txid, i, false))
+            .collect();
+        inps.push(inp_row(1, 0, n, spend_txid, [0x99u8; 32], 0, false));
+        inps.push(inp_row(1, 0, n + 1, spend_txid, [0x9Au8; 32], 1, false));
+        let mut b1 = (
+            bidx_core::BlockRow {
+                height: 1,
+                ..Default::default()
+            },
+            vec![tx_row(1, 0, spend_txid)],
+            inps,
+            vec![],
+        );
+        let mut b2 = (
+            bidx_core::BlockRow {
+                height: 2,
+                ..Default::default()
+            },
+            vec![tx_row(2, 0, [0x73u8; 32])],
+            vec![],
+            vec![],
+        );
+        let s = db
+            .apply_window_in_place(&mut [
+                WindowBlock {
+                    height: 1,
+                    block_row: &mut b1.0,
+                    txs: &mut b1.1,
+                    inputs: &mut b1.2,
+                    outputs: &b1.3,
+                },
+                WindowBlock {
+                    height: 2,
+                    block_row: &mut b2.0,
+                    txs: &mut b2.1,
+                    inputs: &mut b2.2,
+                    outputs: &b2.3,
+                },
+            ])
+            .unwrap();
+        assert_eq!(s.db_lookups, (n + 2) as u64);
+        assert_eq!(s.missing, 2);
+        for i in 0..n as usize {
+            assert_eq!(b1.2[i].spent_value_sat, 10_000 + i as u64);
+        }
+        assert_eq!(b1.2[n as usize].spent_value_sat, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_cache_ring_compacts_under_high_churn_and_handles_wrapped_pop_and_evict() {
+        let make_k = |id: u64| -> [u8; 36] {
+            let mut k = [0u8; 36];
+            k[..8].copy_from_slice(&id.to_le_bytes());
+            k
+        };
+        let make_v = |v: u64| UtxoValue {
+            value_sat: v,
+            script_type: 1,
+            height: v as u32,
+            address_hash: [0; 32],
+        };
+
+        // 1. Sub-capacity compaction branch (`entries.len() >= 1024 && len * 2 <= entries.len()`):
+        // insert 1100 entries, remove 700, insert 1 more -> triggers in-place compaction.
+        let mut c = RecentUtxoCache::new(4096 * CACHE_ENTRY_COST);
+        for id in 0..1100u64 {
+            assert!(c.insert(make_k(id), make_v(id)).is_none());
+        }
+        for id in 0..700u64 {
+            assert_eq!(c.remove(&make_k(id)).unwrap().value_sat, id);
+        }
+        assert_eq!(c.len(), 400);
+        assert!(c.insert(make_k(9999), make_v(9999)).is_none());
+        assert_eq!(c.len(), 401);
+        assert!(c.entries.len() <= 500, "should have compacted spent holes");
+
+        // 2. Full-ring wrap + `pop_oldest` wrapping `ring_head` back to 0 +
+        // `evict_oldest_to_batch` + `compact_and_rehash` on empty cache.
+        let mut r = RecentUtxoCache::new(8 * CACHE_ENTRY_COST);
+        for id in 0..8u64 {
+            assert!(r.insert(make_k(id), make_v(id)).is_none());
+        }
+        // Evict 10 entries in place so `ring_head` / `ring_tail` wrap multiple times.
+        for id in 8..18u64 {
+            let (ev_k, ev_v) = r.insert(make_k(id), make_v(id)).unwrap();
+            assert_eq!(ev_k, make_k(id - 8));
+            assert_eq!(ev_v.value_sat, id - 8);
+        }
+        // Remove the oldest live entry (leaving a hole at `ring_head`), then
+        // insert one more so `ring_tail` wraps around and hits a live slot
+        // (or writes into the empty slot) without losing FIFO ordering.
+        assert_eq!(r.remove(&make_k(10)).unwrap().value_sat, 10);
+        assert_eq!(r.remove(&make_k(11)).unwrap().value_sat, 11);
+        assert_eq!(r.remove(&make_k(14)).unwrap().value_sat, 14);
+        for id in 18..21u64 {
+            assert!(r.insert(make_k(id), make_v(id)).is_none());
+        }
+        // Drain everything via `evict_oldest_to_batch` and confirm exact FIFO order.
+        let mut batch = WriteBatch::default();
+        let drained = r.evict_oldest_to_batch(0, 64, &mut batch);
+        assert_eq!(drained, 8);
+        assert_eq!(r.len(), 0);
+        r.compact_and_rehash(4);
+        assert_eq!(r.entries.len(), 0);
+
+        // 2b. `advance_ring_head` wrapping past `entries.len()` back to 0:
+        // fill 4 slots [0,1,2,3], evict 3 so `ring_head == 3`, remove slot 3,
+        // then pop oldest -> skips empty slot 3, wraps `ring_head` to 0.
+        let mut w = RecentUtxoCache::new(4 * CACHE_ENTRY_COST);
+        for id in 0..7u64 {
+            let _ = w.insert(make_k(id), make_v(id));
+        }
+        assert_eq!(w.ring_head, 3);
+        assert_eq!(w.remove(&make_k(3)).unwrap().value_sat, 3);
+        let (oldest_k, oldest_v) = w.pop_oldest();
+        assert_eq!(oldest_k, make_k(4));
+        assert_eq!(oldest_v.value_sat, 4);
+
+        // 3. `dir_supports_direct_io` on an uncreatable path returns false cleanly,
+        // and on a valid directory executes the probe without leaving artifacts.
+        let probe_dir = tmp_path("direct_io_probe");
+        let _ = dir_supports_direct_io(&probe_dir);
+        assert!(!dir_supports_direct_io(Path::new(
+            "/proc/self/nonexistent/bidx"
+        )));
+        let _ = std::fs::remove_dir_all(&probe_dir);
     }
 }

@@ -63,15 +63,34 @@ pub fn peak_rss_kb() -> u64 {
     rusage_maxrss_kb()
 }
 
+/// Extract a `Name: <value> kB` field from `/proc/self/status` content.
+fn proc_status_field_kb(status: Option<&str>, prefix: &str) -> Option<u64> {
+    let status = status?;
+    status.lines().find_map(|l| {
+        let rest = l.strip_prefix(prefix)?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
 /// Extract the `VmHWM:` value (peak RSS in KiB) from `/proc/self/status`
 /// content. `None` when the file was unreadable, the field is absent, or the
 /// value does not parse — all of which fall back to `getrusage`.
 fn peak_rss_kb_from_proc(status: Option<String>) -> Option<u64> {
-    let status = status?;
-    status.lines().find_map(|l| {
-        let rest = l.strip_prefix("VmHWM:")?;
-        rest.split_whitespace().next()?.parse::<u64>().ok()
-    })
+    proc_status_field_kb(status.as_deref(), "VmHWM:")
+}
+
+/// Current process swap usage (`VmSwap` in KiB) from `/proc/self/status`.
+///
+/// Returns `0` when `/proc/self/status` is unavailable or `VmSwap:` is absent.
+/// Monitoring `VmSwap` alongside `VmRSS` detects kernel page-cache pressure
+/// pushing anonymous heap caches (`RecentUtxoCache`, `HyperClockCache`) into
+/// swap even when `VmRSS` appears comfortably below the ceiling.
+pub fn vm_swap_kb() -> u64 {
+    vm_swap_kb_from_proc(std::fs::read_to_string("/proc/self/status").ok().as_deref())
+}
+
+fn vm_swap_kb_from_proc(status: Option<&str>) -> u64 {
+    proc_status_field_kb(status, "VmSwap:").unwrap_or(0)
 }
 
 /// `getrusage(2)` peak RSS in KiB. Linux reports `ru_maxrss` in KiB; this
@@ -234,6 +253,19 @@ mod tests {
         assert_eq!(peak_rss_kb_from_proc(Some("VmHWM:\tabc kB\n".into())), None);
         assert_eq!(peak_rss_kb_from_proc(Some("VmHWM:\n".into())), None);
         assert_eq!(peak_rss_kb_from_proc(None), None);
+    }
+
+    #[test]
+    fn vm_swap_kb_parses_proc_status_and_defaults_to_zero() {
+        assert_eq!(
+            vm_swap_kb_from_proc(Some("VmRSS:\t1024 kB\nVmSwap:\t  4096 kB\n")),
+            4096
+        );
+        assert_eq!(vm_swap_kb_from_proc(Some("VmRSS:\t1024 kB\n")), 0);
+        assert_eq!(vm_swap_kb_from_proc(Some("VmSwap:\tbad kB\n")), 0);
+        assert_eq!(vm_swap_kb_from_proc(None), 0);
+        // Live call never panics and returns a finite KiB value.
+        let _ = vm_swap_kb();
     }
 
     #[test]

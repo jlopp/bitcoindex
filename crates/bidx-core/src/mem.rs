@@ -106,12 +106,15 @@ pub const SHED_DENOM: usize = 4;
 pub const GROW_NUM: usize = 5;
 pub const GROW_DENOM: usize = 4;
 
-/// Percentage of the *cache* budget given to the recent-UTXO cache. It gets
-/// 70% because in bulk mode `RecentUtxoCache` is a selective write-back cache
-/// (holding only economically spendable UTXOs and cancelling ephemeral outputs
-/// in RAM with zero RocksDB writes), while `optimize_filters_for_hits` and
-/// hybrid Ribbon filters shrink the RocksDB block-cache filter footprint.
-pub const RECENT_SHARE_PCT: u64 = 70;
+/// Percentage of the *cache* budget given to the recent-UTXO cache.
+///
+/// Set to `58%` (leaving `42%` for RocksDB's shared `HyperClockCache`) so on
+/// 32 GiB hosts `HyperClockCache` holds ~7–9 GiB of uncompressed L6 SST data
+/// blocks — enough to keep the entire ~5.6–6.0 GiB compressed mainnet UTXO SST
+/// set warm in RAM during the height 800k..977k Ordinals/Runes wave instead of
+/// thrashing NVMe on ~18M data-block misses, while `RecentUtxoCache` still
+/// absorbs ~93–99.9% of non-pending spends in RAM.
+pub const RECENT_SHARE_PCT: u64 = 58;
 
 /// Smallest ceiling we will ever hand out. Below this the process cannot make
 /// useful progress, so clamping here (rather than returning a near-zero limit
@@ -266,6 +269,29 @@ pub fn plan_cache_budget(available_kb: u64, total_kb: u64) -> CacheBudget {
     plan_memory(available_kb, total_kb).caches()
 }
 
+/// Advise the Linux kernel to drop cached page-cache pages for `file` so
+/// one-shot bulk I/O (`blk*.dat` reads and finished Parquet part writes) does
+/// not bloat the kernel page cache and push anonymous heap caches
+/// (`RecentUtxoCache`, RocksDB `HyperClockCache`) into swap.
+///
+/// Best-effort no-op on non-Linux targets or filesystems that ignore `fadvise`.
+pub fn drop_file_page_cache(file: &std::fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file.as_raw_fd()` is a live open file descriptor owned by
+        // the borrow; `offset = 0, len = 0` advises the kernel for the whole
+        // file without mutating file contents or cursor state.
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+    }
+}
+
 /// Ask the system allocator to return unused heap pages to the OS.
 ///
 /// Under multi-threaded workloads (Rayon parse workers + RocksDB background
@@ -346,7 +372,7 @@ mod tests {
         // 32 GiB available, 32 GiB total: ceiling = 32 - 2 - 1 = 29 GiB,
         // file LRU = clamp(29/16 GiB / 128 MiB, 1, 6) = 6 files = 0.75 GiB,
         // overhead = 2 + 1.5 + 0.75 = 4.25 GiB, cache = (29 - 4.25) * 90% =
-        // 22.275 GiB, recent = 70% = 15.5925 GiB, block = 6.6825 GiB. Assert
+        // 22.275 GiB, split RECENT_SHARE_PCT / (100 - RECENT_SHARE_PCT). Assert
         // the exact arithmetic rather than a range so a change to any constant
         // is caught.
         let avail = 32 * 1024 * 1024; // KiB
@@ -472,6 +498,20 @@ mod tests {
         assert!(p.grow_kb() < p.soft_kb());
         const { assert!(GROW_PCT < RECOVER_PCT && RECOVER_PCT < SOFT_PCT) };
         const { assert!(SHED_NUM < SHED_DENOM && GROW_NUM > GROW_DENOM) };
+    }
+
+    #[test]
+    fn drop_file_page_cache_preserves_file_contents() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("bidx-fadvise-{}.tmp", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"bitcoin-page-cache-test").unwrap();
+            f.flush().unwrap();
+            drop_file_page_cache(&f);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"bitcoin-page-cache-test");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

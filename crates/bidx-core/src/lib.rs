@@ -16,7 +16,8 @@ pub use disk::{
 };
 pub use hash::{dsha256, hash160, Hash32};
 pub use mem::{
-    plan_cache_budget, plan_memory, plan_memory_for_host, trim_allocator, CacheBudget, MemoryPlan,
+    drop_file_page_cache, plan_cache_budget, plan_memory, plan_memory_for_host, trim_allocator,
+    CacheBudget, MemoryPlan,
 };
 pub use script::{classify_script, AddressHash, ScriptType};
 pub use sys::{

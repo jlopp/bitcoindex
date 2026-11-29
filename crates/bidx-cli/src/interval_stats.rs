@@ -5,7 +5,7 @@
 //! lookup latency, cache hit rates, RSS, and RocksDB LSM shape evolve across
 //! chain eras (pre-SegWit, SegWit, Ordinals/Runes).
 
-use crate::bench::metrics::{peak_rss_kb, ResourceSample};
+use crate::bench::metrics::{peak_rss_kb, vm_swap_kb, ResourceSample};
 use bidx_store::{RocksDbGauge, UtxoStore, WindowStats};
 use indicatif::ProgressBar;
 use serde::Serialize;
@@ -41,6 +41,8 @@ pub struct CheckpointReport {
     pub cache_bypasses: u64,
     pub rss_mb: f64,
     pub peak_rss_mb: f64,
+    #[serde(default)]
+    pub swap_mb: f64,
     pub recent_cache_mb: f64,
     pub recent_cache_budget_mb: f64,
     pub recent_cache_entries: usize,
@@ -76,7 +78,7 @@ impl CheckpointReport {
         format!(
             "[stats h={}..{}] {:>6.1} blk/s ({:.1}s) | apply {:.1}s (lkp {:.1}s db {:.1}s {:.1}us/k cmt {:.1}s wr {:.1}s win {:.1}) sink {:.1}s | \
              hits: pend {} cache {} ({:.1}%/{:.1}%) db {} (ins {} ev {} byp {})\n\
-             [stats h={}..{}] rss {:.0}MB (peak {:.0}MB) | ucache {:.0}/{:.0}MB ({:.0}%, {}k) bcache {:.0}/{:.0}MB (pin {:.0}MB) | \
+             [stats h={}..{}] rss {:.0}MB (peak {:.0}MB, swap {:.0}MB) | ucache {:.0}/{:.0}MB ({:.0}%, {}k) bcache {:.0}/{:.0}MB (pin {:.0}MB) | \
              sst {:.0}MB keys {:.1}M pend_cmp {:.0}MB comp {} {}",
             self.height_start,
             self.height_end,
@@ -102,6 +104,7 @@ impl CheckpointReport {
             self.height_end,
             self.rss_mb,
             self.peak_rss_mb,
+            self.swap_mb,
             self.recent_cache_mb,
             self.recent_cache_budget_mb,
             mib_pct,
@@ -262,6 +265,7 @@ impl IntervalStatsTracker {
         };
         let rss_mb = ResourceSample::now().rss_kb as f64 / 1024.0;
         let peak_rss_mb = peak_rss_kb() as f64 / 1024.0;
+        let swap_mb = vm_swap_kb() as f64 / 1024.0;
         let gauge: RocksDbGauge = utxo.map(UtxoStore::quick_gauge).unwrap_or_default();
         const MIB: f64 = 1024.0 * 1024.0;
 
@@ -290,6 +294,7 @@ impl IntervalStatsTracker {
             cache_bypasses: self.cache_bypasses,
             rss_mb,
             peak_rss_mb,
+            swap_mb,
             recent_cache_mb: gauge.recent_cache_bytes as f64 / MIB,
             recent_cache_budget_mb: gauge.recent_cache_budget_bytes as f64 / MIB,
             recent_cache_entries: gauge.recent_cache_entries,

@@ -1161,8 +1161,15 @@ fn rss_trips(rss_kb: u64, max_rss_kb: u64) -> bool {
     }
 }
 
+/// Swap threshold (KiB) above which the watchdog treats the process as under
+/// memory pressure (blocking cache growth and triggering gentle shedding) even
+/// if `VmRSS` alone sits below `soft_kb`, because anonymous pages have already
+/// been forced out to swap.
+const SWAP_PRESSURE_KB: u64 = 512 * 1024; // 512 MiB
+
 fn poll_watchdog_sample(
     rss_kb: u64,
+    swap_kb: u64,
     max_rss_kb: u64,
     soft_kb: u64,
     recover_kb: u64,
@@ -1171,16 +1178,17 @@ fn poll_watchdog_sample(
     pressured: &std::sync::atomic::AtomicBool,
     headroom_bytes: &std::sync::atomic::AtomicUsize,
 ) -> bool {
-    if rss_kb > soft_kb {
+    let footprint_kb = rss_kb.saturating_add(swap_kb);
+    if footprint_kb > soft_kb || swap_kb > SWAP_PRESSURE_KB {
         pressured.store(true, Ordering::SeqCst);
         headroom_bytes.store(0, Ordering::Relaxed);
     } else {
-        if rss_kb < recover_kb {
+        if footprint_kb < recover_kb {
             pressured.store(false, Ordering::SeqCst);
         }
-        if rss_kb < grow_kb {
+        if footprint_kb < grow_kb && swap_kb == 0 {
             let avail = bidx_core::mem::mem_available_kb();
-            let hb = compute_headroom_bytes(rss_kb, max_rss_kb, avail, host_total_kb);
+            let hb = compute_headroom_bytes(footprint_kb, max_rss_kb, avail, host_total_kb);
             headroom_bytes.store(hb, Ordering::Relaxed);
         } else {
             headroom_bytes.store(0, Ordering::Relaxed);
@@ -1191,7 +1199,8 @@ fn poll_watchdog_sample(
 
 impl OomWatchdog {
     /// Start a watchdog that aborts above `max_rss_kb`, signals pressure above
-    /// `80%` of it, and computes safe cache-recovery headroom below `68%` of it.
+    /// `SOFT_PCT` (or `>512 MiB` `VmSwap`), and computes safe cache-recovery
+    /// headroom below `GROW_PCT` when swap is zero.
     pub(crate) fn start(max_rss_kb: u64) -> Self {
         let tripped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pressured = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1206,8 +1215,10 @@ impl OomWatchdog {
         let handle = std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
             let rss = ResourceSample::now().rss_kb;
+            let swap = metrics::vm_swap_kb();
             if poll_watchdog_sample(
                 rss,
+                swap,
                 max_rss_kb,
                 soft_kb,
                 recover_kb,
@@ -2804,6 +2815,7 @@ mod tests {
         // Over soft threshold, below ceiling -> pressured = true, headroom = 0, not tripped.
         assert!(!poll_watchdog_sample(
             soft_kb + 100,
+            0,
             ceiling_kb,
             soft_kb,
             recover_kb,
@@ -2818,6 +2830,7 @@ mod tests {
         // Between `recover_kb` and `soft_kb` -> stays pressured (hysteresis), headroom = 0.
         assert!(!poll_watchdog_sample(
             recover_kb + 100,
+            0,
             ceiling_kb,
             soft_kb,
             recover_kb,
@@ -2832,6 +2845,7 @@ mod tests {
         // Between `grow_kb` and `recover_kb` -> clears pressure, headroom still 0.
         assert!(!poll_watchdog_sample(
             grow_kb + 100,
+            0,
             ceiling_kb,
             soft_kb,
             recover_kb,
@@ -2843,15 +2857,31 @@ mod tests {
         assert!(!p.load(Ordering::SeqCst));
         assert_eq!(h.load(Ordering::Relaxed), 0);
 
-        // Below `grow_kb` -> updates headroom via host `mem_available_kb()`.
+        // Below `grow_kb` with zero swap -> updates headroom via host `mem_available_kb()`.
         assert!(!poll_watchdog_sample(
-            1024, ceiling_kb, soft_kb, recover_kb, grow_kb, 1024, &p, &h,
+            1024, 0, ceiling_kb, soft_kb, recover_kb, grow_kb, 1024, &p, &h,
         ));
         assert!(!p.load(Ordering::SeqCst));
+
+        // Low RSS but heavy swap (> SWAP_PRESSURE_KB) -> pressured = true, headroom = 0.
+        assert!(!poll_watchdog_sample(
+            1024,
+            SWAP_PRESSURE_KB + 1024,
+            ceiling_kb,
+            soft_kb,
+            recover_kb,
+            grow_kb,
+            total_kb,
+            &p,
+            &h,
+        ));
+        assert!(p.load(Ordering::SeqCst));
+        assert_eq!(h.load(Ordering::Relaxed), 0);
 
         // Over ceiling -> trips.
         assert!(poll_watchdog_sample(
             ceiling_kb + 1,
+            0,
             ceiling_kb,
             soft_kb,
             recover_kb,

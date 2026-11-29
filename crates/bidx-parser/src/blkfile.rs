@@ -293,6 +293,7 @@ pub fn scan_blk_headers(
         });
         pos += 8 + len;
     }
+    bidx_core::drop_file_page_cache(&file);
     Ok(pos)
 }
 
@@ -345,6 +346,11 @@ fn read_xor_decoded_streaming(
         buf.extend_from_slice(&scratch[..n]);
         pos += n;
     }
+    // We now hold the plaintext file in our own `ThreadFileCache` LRU; drop the
+    // raw XOR-obfuscated bytes from the Linux page cache so reading ~750 GiB of
+    // one-shot blk files never pushes `RecentUtxoCache` or `HyperClockCache`
+    // into swap.
+    bidx_core::drop_file_page_cache(&file);
 
     if hinted.is_none() {
         let data_end = record_walk_end_decoded(&buf, first_raw_nonzero);
