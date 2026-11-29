@@ -600,8 +600,8 @@ impl RecentUtxoCache {
 
     /// Compact live entries into `0..self.len` in strict FIFO creation order
     /// (oldest at `0`, newest at `self.len - 1`) and rebuild `buckets`.
-    /// Called when the ring wraps after heavy churn while `len < max_entries`
-    /// or during `set_budget`.
+    /// Called only when `len <= entries.len() / 2` (amortizing the scan over
+    /// at least half the ring's worth of spent holes) or during `set_budget`.
     fn compact_and_rehash(&mut self, target_bucket_entries: usize) {
         let cap = self.entries.len();
         if self.len == 0 {
@@ -637,13 +637,33 @@ impl RecentUtxoCache {
                 .max(4)
                 .min(self.max_entries),
         );
-        // Drop the old bucket array before allocating the new one so two large
-        // buffers never coexist at peak RSS.
-        self.buckets = Vec::new();
-        self.buckets = vec![0u64; bcap];
-        for slot in 0..(write_idx as u32) {
-            let h = hash_outpoint(&self.entries[slot as usize].key);
-            self.insert_bucket(slot, h);
+        if self.buckets.len() == bcap {
+            // Reuse the existing bucket array in place to avoid unmapping and
+            // re-faulting multi-GiB anonymous pages.
+            self.buckets.fill(0);
+        } else {
+            // Drop the old bucket array before allocating the new one so two
+            // large buffers never coexist at peak RSS.
+            self.buckets = Vec::new();
+            self.buckets = vec![0u64; bcap];
+        }
+        const REHASH_PREFETCH: usize = 16;
+        let mut hashes = [0u64; REHASH_PREFETCH];
+        let pref_init = write_idx.min(REHASH_PREFETCH);
+        for (i, h_slot) in hashes.iter_mut().enumerate().take(pref_init) {
+            let h = hash_outpoint(&self.entries[i].key);
+            *h_slot = h;
+            self.prefetch_bucket(h);
+        }
+        for slot in 0..write_idx {
+            let h = hashes[slot & (REHASH_PREFETCH - 1)];
+            let ahead = slot + REHASH_PREFETCH;
+            if ahead < write_idx {
+                let ah = hash_outpoint(&self.entries[ahead].key);
+                hashes[ahead & (REHASH_PREFETCH - 1)] = ah;
+                self.prefetch_bucket(ah);
+            }
+            self.insert_bucket(slot as u32, h);
         }
     }
 
@@ -663,6 +683,35 @@ impl RecentUtxoCache {
                 self.insert_bucket(idx as u32, h);
             }
         }
+    }
+
+    /// Evict the live entry sitting at `slot` in place, overwrite it with
+    /// `(key, val)`, advance `ring_head`/`ring_tail` to the next ring slot,
+    /// and return the evicted `(victim_key, victim_val)`.
+    #[inline]
+    fn evict_and_replace_slot(
+        &mut self,
+        slot: usize,
+        key: [u8; 36],
+        h: u64,
+        val: UtxoValue,
+    ) -> ([u8; 36], UtxoValue) {
+        let victim_key = self.entries[slot].key;
+        let victim_val = self.entries[slot].value();
+        let victim_h = hash_outpoint(&victim_key);
+        if let Some((victim_pos, _)) = self.find(&victim_key, victim_h) {
+            self.remove_bucket(victim_pos);
+        }
+        self.entries[slot].set_kv(key, val);
+        self.insert_bucket(slot as u32, h);
+        let next_pos = if slot + 1 == self.entries.len() {
+            0
+        } else {
+            slot + 1
+        };
+        self.ring_head = next_pos;
+        self.ring_tail = next_pos;
+        (victim_key, victim_val)
     }
 
     /// Insert a newly created outpoint into the write-back cache, returning
@@ -697,22 +746,7 @@ impl RecentUtxoCache {
             // live, so `ring_head` is the oldest entry. Evict it in place and
             // reuse its exact slot as the newest entry.
             let victim = self.advance_ring_head();
-            let victim_key = self.entries[victim].key;
-            let victim_val = self.entries[victim].value();
-            let victim_h = hash_outpoint(&victim_key);
-            if let Some((victim_pos, _)) = self.find(&victim_key, victim_h) {
-                self.remove_bucket(victim_pos);
-            }
-            self.entries[victim].set_kv(key, val);
-            self.insert_bucket(victim as u32, h);
-            let next_pos = if victim + 1 == self.entries.len() {
-                0
-            } else {
-                victim + 1
-            };
-            self.ring_head = next_pos;
-            self.ring_tail = next_pos;
-            return Some((victim_key, victim_val));
+            return Some(self.evict_and_replace_slot(victim, key, h, val));
         }
         if (self.len + 1) * 4 > self.buckets.len() * 3 {
             self.ensure_bucket_capacity();
@@ -721,7 +755,7 @@ impl RecentUtxoCache {
         // prefix. When live count is well below `entries.len()` (heavy
         // short-lived spend churn), compacting reclaims vacated slots in place
         // without allocating extra memory; otherwise grow `entries` up to
-        // `max_entries` or overwrite vacated slots at `ring_tail` once full.
+        // `max_entries` or wrap `ring_tail` around the fixed-size ring.
         if self.ring_tail == self.entries.len() {
             if self.entries.len() < self.max_entries {
                 if self.entries.len() >= 1024 && self.len * 2 <= self.entries.len() {
@@ -748,14 +782,11 @@ impl RecentUtxoCache {
                 }
             } else {
                 // `entries.len() == max_entries` and `len < max_entries`: wrap
-                // `ring_tail` around to 0 and advance past any live prefix
-                // (or compact if `ring_tail` catches up to a live `ring_head`).
+                // `ring_tail` around to 0.
                 self.ring_tail = 0;
             }
         }
-        // Either `compact_and_rehash` made room at `ring_tail == entries.len()`,
-        // or we wrapped inside a `max_entries`-sized ring where `entries[ring_tail]`
-        // may be empty or live.
+        // If `compact_and_rehash` reclaimed holes above, `ring_tail == entries.len()`.
         if self.ring_tail == self.entries.len() {
             let slot = self.entries.len() as u32;
             self.entries.push(CacheEntry::new(key, val));
@@ -765,18 +796,28 @@ impl RecentUtxoCache {
             return None;
         }
         // Inside a wrapped `max_entries` ring (`self.len < self.max_entries`):
-        // if `ring_tail` hits a live slot (oldest entry still resident at
-        // `ring_head`), compact in place once so all `max_entries - len` holes
-        // coalesce at the back in strict FIFO order.
+        // if `ring_tail` hits a live slot, do NOT compact when occupancy is
+        // high (compacting a ~100M-entry ring to coalesce a handful of scattered
+        // holes would be O(N) per window). Instead:
+        // - If >= 50% of the ring is spent holes (`len * 2 <= entries.len()`),
+        //   compact once in place (amortized O(1) across `max_entries / 2`
+        //   reclaimed slots).
+        // - Otherwise, `entries[ring_tail]` is by ring construction the oldest
+        //   live FIFO entry: evict it in place in O(1) and advance `ring_tail`
+        //   past it (subsequent empty slots ahead are reused for free).
         if !self.entries[self.ring_tail].is_empty() {
-            let btarget = (self.len + 1).saturating_mul(2);
-            self.compact_and_rehash(btarget);
-            let slot = self.entries.len() as u32;
-            self.entries.push(CacheEntry::new(key, val));
-            self.ring_tail = self.entries.len();
-            self.insert_bucket(slot, h);
-            self.len += 1;
-            return None;
+            if self.len * 2 <= self.entries.len() {
+                let btarget = (self.len + 1).saturating_mul(2);
+                self.compact_and_rehash(btarget);
+                let slot = self.entries.len() as u32;
+                self.entries.push(CacheEntry::new(key, val));
+                self.ring_tail = self.entries.len();
+                self.insert_bucket(slot, h);
+                self.len += 1;
+                return None;
+            }
+            let slot = self.ring_tail;
+            return Some(self.evict_and_replace_slot(slot, key, h, val));
         }
         let slot = self.ring_tail as u32;
         self.entries[self.ring_tail].set_kv(key, val);
@@ -5465,24 +5506,45 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
             assert!(r.insert(make_k(id), make_v(id)).is_none());
         }
         // Evict 10 entries in place so `ring_head` / `ring_tail` wrap multiple times.
+        // Live ring slots: [16, 17, 10, 11, 12, 13, 14, 15], ring_head = ring_tail = 2.
         for id in 8..18u64 {
             let (ev_k, ev_v) = r.insert(make_k(id), make_v(id)).unwrap();
             assert_eq!(ev_k, make_k(id - 8));
             assert_eq!(ev_v.value_sat, id - 8);
         }
-        // Remove the oldest live entry (leaving a hole at `ring_head`), then
-        // insert one more so `ring_tail` wraps around and hits a live slot
-        // (or writes into the empty slot) without losing FIFO ordering.
-        assert_eq!(r.remove(&make_k(10)).unwrap().value_sat, 10);
-        assert_eq!(r.remove(&make_k(11)).unwrap().value_sat, 11);
+        // 2a. High-occupancy full ring with a scattered hole (len=7 > cap/2=4):
+        // ring_tail=2 sits on live oldest entry 10, while slot 6 (id=14) is empty.
+        // Inserting 18 MUST evict slot 2 (id=10) in O(1) without compacting the ring!
         assert_eq!(r.remove(&make_k(14)).unwrap().value_sat, 14);
-        for id in 18..21u64 {
-            assert!(r.insert(make_k(id), make_v(id)).is_none());
-        }
+        assert_eq!(r.entries.len(), 8);
+        let (ev_k, ev_v) = r.insert(make_k(18), make_v(18)).unwrap();
+        assert_eq!(ev_k, make_k(10));
+        assert_eq!(ev_v.value_sat, 10);
+        assert_eq!(
+            r.entries.len(),
+            8,
+            "high-occupancy wrapped insert must evict in place without compacting"
+        );
+        // Remove the next oldest entry (id=11 at slot 3 == ring_tail) so the
+        // next insert reuses the empty slot in O(1) with zero eviction.
+        assert_eq!(r.remove(&make_k(11)).unwrap().value_sat, 11);
+        assert!(r.insert(make_k(19), make_v(19)).is_none());
+        assert_eq!(r.len(), 7);
+        // Now drop occupancy to <= 50% (remove 3 entries so len=4 <= cap/2=4)
+        // while ring_tail sits on a live slot (slot 4, id=12). The next insert
+        // triggers amortized compaction and reuses the same bucket allocation
+        // in place (`bcap == self.buckets.len()`).
+        assert_eq!(r.remove(&make_k(13)).unwrap().value_sat, 13);
+        assert_eq!(r.remove(&make_k(15)).unwrap().value_sat, 15);
+        assert_eq!(r.remove(&make_k(16)).unwrap().value_sat, 16);
+        assert_eq!(r.len(), 4);
+        assert!(r.insert(make_k(20), make_v(20)).is_none());
+        assert_eq!(r.len(), 5);
+        assert_eq!(r.entries.len(), 5);
         // Drain everything via `evict_oldest_to_batch` and confirm exact FIFO order.
         let mut batch = WriteBatch::default();
         let drained = r.evict_oldest_to_batch(0, 64, &mut batch);
-        assert_eq!(drained, 8);
+        assert_eq!(drained, 5);
         assert_eq!(r.len(), 0);
         r.compact_and_rehash(4);
         assert_eq!(r.entries.len(), 0);
@@ -5499,6 +5561,40 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
         let (oldest_k, oldest_v) = w.pop_oldest();
         assert_eq!(oldest_k, make_k(4));
         assert_eq!(oldest_v.value_sat, 4);
+
+        // 2c. Steady-state regression: a large full ring (4096 entries) with
+        // small scattered spend bursts each window (e.g. 16 spends + 20 inserts
+        // across 500 windows) must NEVER trigger per-window compaction! With
+        // O(1) in-place eviction on live slots, occupancy drifts down only as
+        // spent holes accumulate and compacts at most once per `cap / 2` spent
+        // holes (~128 windows), rather than every single window.
+        let cap = 4096usize;
+        let mut s = RecentUtxoCache::new(cap * CACHE_ENTRY_COST);
+        for id in 0..cap as u64 {
+            assert!(s.insert(make_k(id), make_v(id)).is_none());
+        }
+        let mut next_id = cap as u64;
+        let mut compactions = 0usize;
+        let mut prev_entries_len = s.entries.len();
+        for _ in 0..500u64 {
+            // Spend 16 recently inserted entries (scattered holes behind `ring_tail`).
+            for j in 1..=16u64 {
+                let target = next_id - j * 3;
+                let _ = s.remove(&make_k(target));
+            }
+            for _ in 0..20 {
+                let _ = s.insert(make_k(next_id), make_v(next_id));
+                next_id += 1;
+            }
+            if s.entries.len() < prev_entries_len {
+                compactions += 1;
+            }
+            prev_entries_len = s.entries.len();
+        }
+        assert!(
+            compactions <= 3,
+            "expected at most 3 amortized compactions across 500 windows (vs 500 before fix), saw {compactions}"
+        );
 
         // 3. `dir_supports_direct_io` on an uncreatable path returns false cleanly,
         // and on a valid directory executes the probe without leaving artifacts.
