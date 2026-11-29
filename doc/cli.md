@@ -72,6 +72,7 @@ bidx parse \
 | `--rpc-url <URL>` | *(none)* | Enables the disk-space pre-flight (queries `getblockcount`). |
 | `--rpc-cookie <PATH>` | `~/.bitcoin/.cookie` for mainnet | Cookie file for the RPC call. |
 | `--skip-disk-check` | off | Skip the disk-space startup check entirely. |
+| `--skip-preflight` | off | Skip the **entire** startup pre-flight suite (nofile, memory, writability, lock probe, disk space). For containers/CI. |
 | `--network <NET>` | auto-detected | `mainnet`, `testnet3`, `testnet4`, `signet`, `regtest`. |
 | `--checkpoint-file <PATH>` | `<parent-of-utxo>/bidx-disk-checkpoints.txt` | Override the disk-check checkpoint path. |
 | `--capture-witness` | off | Also write raw witness stack elements to the optional `witnesses` Parquet table. Kept out of the hot tables by default. |
@@ -114,6 +115,7 @@ bidx live \
 | `--blocks-dir <PATH>` | mainnet | Used only to auto-detect the network for the checkpoint section. |
 | `--network <NET>` | auto-detected | Chain network override. |
 | `--skip-disk-check` | off | Skip the disk-space startup check. |
+| `--skip-preflight` | off | Skip the **entire** startup pre-flight suite (local `bitcoind` process, RPC/ZMQ checks, writability, lock probe, disk space). For containers/CI. |
 | `--checkpoint-file <PATH>` | `<parent-of-utxo>/bidx-disk-checkpoints.txt` | Override the checkpoint path. |
 | `--capture-witness` | off | Also append raw witness stack elements to the optional `witnesses` Parquet table (requires `--out`) and the `witnesses` ClickHouse table. |
 | `--ch-live` | off | Insert each applied block **directly** into ClickHouse, bypassing Parquet, for sub-minute tip freshness. |
@@ -399,6 +401,8 @@ bidx bench --mode full --blocks-dir ~/.bitcoin/blocks
 | `--utxo-cache-mb <MiB>` | `0` | Enable the in-memory recent-UTXO cache (bulk mode only). |
 | `--rocksdb-stats` | off | Emit a RocksDB internal-properties snapshot per trial. |
 | `--csv <PATH>` | *(none)* | Write per-trial JSON to this path; `-` for stdout. |
+| `--skip-disk-check` | off | Skip the 1.3x blockchain disk-space pre-flight. |
+| `--skip-preflight` | off | Skip the **entire** startup pre-flight suite (nofile, writability, disk space). For containers/CI. |
 
 ### Reading the output
 

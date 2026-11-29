@@ -132,6 +132,11 @@ pub struct ParseConfig {
     pub rpc_cookie: Option<PathBuf>,
     /// Allow the user to skip the disk-space guard explicitly.
     pub skip_disk_check: bool,
+    /// Skip the *entire* startup pre-flight suite (nofile, memory, directory
+    /// writability, RocksDB lock probe, and the disk-space checks) for `bidx
+    /// parse`. Intended for containers/CI and for operators who have already
+    /// validated the host; production runs should leave this `false`.
+    pub skip_preflight: bool,
     /// Override the checkpoint-file path. Defaults to
     /// `<parent-of-utxo>/bidx-disk-checkpoints.txt`.
     pub checkpoint_file: Option<PathBuf>,
@@ -188,15 +193,22 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     } else {
         Path::new("")
     };
-    crate::preflight::run_parse_preflight(
-        &cfg.blocks_dir,
-        &cfg.utxo,
-        preflight_out,
-        cfg.skip_disk_check,
-        cfg.block_cache_mb,
-        cfg.utxo_cache_mb,
-        cfg.stream_clickhouse.as_ref().map(|s| &s.loader),
-    )?;
+    if cfg.skip_preflight {
+        info!(
+            "--skip-preflight: bypassing all startup pre-flight checks \
+             (nofile, memory, directory writability, lock probe, disk space)"
+        );
+    } else {
+        crate::preflight::run_parse_preflight(
+            &cfg.blocks_dir,
+            &cfg.utxo,
+            preflight_out,
+            cfg.skip_disk_check,
+            cfg.block_cache_mb,
+            cfg.utxo_cache_mb,
+            cfg.stream_clickhouse.as_ref().map(|s| &s.loader),
+        )?;
+    }
 
     info!(?cfg.blocks_dir, "building chain index");
     let (mut index, stats) = bidx_parser::build_chain_index(&cfg.blocks_dir)?;
@@ -243,7 +255,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         tracked_dirs,
     };
 
-    if !cfg.skip_disk_check {
+    if !cfg.skip_disk_check && !cfg.skip_preflight {
         if let Some(rpc_url) = &cfg.rpc_url {
             let node = match cfg.rpc_transport.take() {
                 // Test/alternate transport injected by the caller.
@@ -531,6 +543,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     let consumer_done_w = Arc::clone(&consumer_done);
 
     let num_workers = pool.current_num_threads();
+    let first_worker_err: parking_lot::Mutex<Option<anyhow::Error>> = parking_lot::Mutex::new(None);
     let parse_result: Result<()> = pool.install(|| {
         (0..num_workers)
             .into_par_iter()
@@ -578,28 +591,45 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                         send_work_item(&tx, WorkItem::Block { height, block }, &watchdog_w)?;
                     }
                 })();
-                if r.is_err() {
-                    consumer_done_w.store(true, Ordering::Relaxed);
+                match r {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        record_worker_error(&first_worker_err, &consumer_done_w, e);
+                        Err(SecondaryWorkerAbort("worker aborted").into())
+                    }
                 }
-                r
             })
     });
-    // Close the channel so the consumer can terminate.
+    // Close the channel so the consumer can terminate, and ALWAYS join the
+    // consumer before surfacing `worker_err` so a secondary worker wakeup
+    // ("pipeline aborted while waiting on consumer" / "consumer dropped")
+    // never masks the true consumer/sink/ClickHouse root-cause error.
     drop(tx);
     drop(block_recycle_rx);
-    parse_result?;
+    let worker_err = if parse_result.is_err() {
+        first_worker_err.into_inner()
+    } else {
+        None
+    };
 
     let consumer_res = consumer
         .join()
         // coverage-exempt: consumer only returns Err by panicking (not in fixtures)
         .map_err(|_| anyhow::anyhow!("consumer panicked"))?;
-    if let Err(consumer_err) = consumer_res {
-        if let Some(h) = ch_part_handle.take() {
-            if let Ok(Err(ch_err)) = h.join() {
-                return Err(ch_err);
+    let consumer_err = match consumer_res {
+        Ok(()) => None,
+        Err(ce) => {
+            let mut root = ce;
+            if let Some(h) = ch_part_handle.take() {
+                if let Ok(Err(ch_err)) = h.join() {
+                    root = ch_err;
+                }
             }
+            Some(root)
         }
-        return Err(consumer_err);
+    };
+    if let Some(err) = resolve_pipeline_error(worker_err, consumer_err) {
+        return Err(err);
     }
 
     // Re-enable compaction and compact the UTXO family once, paying the
@@ -794,7 +824,8 @@ impl ThreadFileCache {
     }
 
     /// Like [`ThreadFileCache::new`] but with an explicit resident-file bound,
-    /// so a memory plan can scale the decoded-file heap with the ceiling.
+    /// used by unit tests that do not build a full `ChainIndex`.
+    #[cfg(test)]
     pub(crate) fn with_capacity(blocks_dir: &Path, capacity: usize) -> Self {
         Self::with_capacity_and_hints(blocks_dir, capacity, &[])
     }
@@ -1002,6 +1033,70 @@ impl Drop for DoneGuard<'_> {
     }
 }
 
+/// Error marker returned when a parse worker exits early solely because the
+/// ordered consumer (or another worker) already aborted and set `consumer_done`
+/// or dropped `rx`. Callers joining both sides use [`is_secondary_worker_abort`]
+/// so a sibling wakeup never masks the primary root-cause error.
+#[derive(Debug)]
+pub(crate) struct SecondaryWorkerAbort(pub(crate) &'static str);
+
+impl std::fmt::Display for SecondaryWorkerAbort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for SecondaryWorkerAbort {}
+
+pub(crate) fn is_secondary_worker_abort(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SecondaryWorkerAbort>().is_some()
+}
+
+/// Record a worker failure into `slot` while ensuring a primary root-cause
+/// worker error (e.g. a corrupt block or `BlkFile` I/O error) is never
+/// overwritten by a sibling worker's secondary wakeup abort, and CAN overwrite
+/// an earlier secondary abort if two workers raced.
+pub(crate) fn record_worker_error(
+    slot: &parking_lot::Mutex<Option<anyhow::Error>>,
+    consumer_done: &std::sync::atomic::AtomicBool,
+    err: anyhow::Error,
+) {
+    consumer_done.store(true, Ordering::Relaxed);
+    let mut guard = slot.lock();
+    match &*guard {
+        None => {
+            *guard = Some(err);
+        }
+        Some(existing)
+            if is_secondary_worker_abort(existing) && !is_secondary_worker_abort(&err) =>
+        {
+            *guard = Some(err);
+        }
+        Some(_) => {}
+    }
+}
+
+/// Prefer a primary worker error over a secondary wakeup abort, and prefer the
+/// consumer's root-cause error whenever the worker pool only exited because the
+/// consumer stopped (`SecondaryWorkerAbort`).
+pub(crate) fn resolve_pipeline_error(
+    worker_err: Option<anyhow::Error>,
+    consumer_err: Option<anyhow::Error>,
+) -> Option<anyhow::Error> {
+    match (worker_err, consumer_err) {
+        (None, None) => None,
+        (Some(w), None) => Some(w),
+        (None, Some(c)) => Some(c),
+        (Some(w), Some(c)) => {
+            if is_secondary_worker_abort(&w) {
+                Some(c)
+            } else {
+                Some(w)
+            }
+        }
+    }
+}
+
 /// Park a parse worker when its assigned `height` runs more than
 /// `reorder_high` blocks ahead of `next_height` (or when the consumer's
 /// reorder buffer is already above `reorder_high`).
@@ -1027,7 +1122,7 @@ pub(crate) fn wait_for_consumer(
             return Err(watchdog.tripped_error());
         }
         if consumer_done.load(Ordering::Relaxed) {
-            anyhow::bail!("pipeline aborted while waiting on consumer");
+            return Err(SecondaryWorkerAbort("pipeline aborted while waiting on consumer").into());
         }
         std::thread::sleep(std::time::Duration::from_micros(50));
     }
@@ -1046,7 +1141,7 @@ pub(crate) fn send_work_item(
         if watchdog.is_tripped() {
             watchdog.tripped_error()
         } else {
-            anyhow::anyhow!("consumer dropped")
+            SecondaryWorkerAbort("consumer dropped").into()
         }
     })
 }
@@ -1099,16 +1194,16 @@ impl PressureState {
         now: std::time::Instant,
         utxo: Option<&UtxoStore>,
         file_cache: &ThreadFileCache,
-    ) -> usize {
+    ) -> Result<usize> {
         if !pressured {
             self.last_relief = None;
             if headroom_bytes == 0 {
                 self.headroom_since = None;
-                return 0;
+                return Ok(0);
             }
             let since = *self.headroom_since.get_or_insert(now);
             if now.saturating_duration_since(since) < PRESSURE_GROW_COOLDOWN {
-                return 0;
+                return Ok(0);
             }
             self.headroom_since = Some(now);
             let mut grown = 0usize;
@@ -1133,19 +1228,21 @@ impl PressureState {
                     "watchdog: sustained RAM headroom; restoring cache capacity"
                 );
             }
-            return 0;
+            return Ok(0);
         }
 
         self.headroom_since = None;
         if let Some(prev) = self.last_relief {
             if now.saturating_duration_since(prev) < PRESSURE_RELIEF_COOLDOWN {
-                return 0;
+                return Ok(0);
             }
         }
         self.last_relief = Some(now);
         let mut freed = 0;
         if let Some(u) = utxo {
-            freed += u.relieve_pressure();
+            freed += u
+                .relieve_pressure()
+                .context("flush UTXO cache during memory pressure relief")?;
         }
         let next_bound = {
             use bidx_core::mem::{SHED_DENOM, SHED_NUM};
@@ -1173,7 +1270,7 @@ impl PressureState {
                 "watchdog: RSS over soft threshold; shedding cache memory"
             );
         }
-        freed
+        Ok(freed)
     }
 }
 
@@ -1302,7 +1399,7 @@ fn consume_ordered(
                     std::time::Instant::now(),
                     Some(utxo),
                     file_cache,
-                );
+                )?;
                 if w.is_tripped() {
                     return Err(w.tripped_error());
                 }
@@ -1814,6 +1911,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true, // no real disk-check against /tmp
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -1892,6 +1990,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -1941,6 +2040,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts2.txt")),
             orphan_blocks: None,
@@ -1979,6 +2079,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("c")),
             orphan_blocks: None,
@@ -1992,6 +2093,80 @@ mod tests {
         .err()
         .expect("should error");
         assert!(format!("{:#}", e).contains("empty range"));
+        let _ = fs::remove_dir_all(&blocks_dir);
+        let _ = fs::remove_dir_all(&out);
+        let _ = fs::remove_dir_all(&utxo);
+    }
+
+    #[test]
+    fn run_parse_skip_preflight_bypasses_the_startup_suite() {
+        let (blocks_dir, _) = make_chain(2);
+        let out = std::env::temp_dir().join(format!("bidx-nopf-out-{}", std::process::id()));
+        let utxo = std::env::temp_dir().join(format!("bidx-nopf-utxo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        let _ = fs::remove_dir_all(&utxo);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&utxo).unwrap();
+
+        // Control: without the bypass, a missing blocks dir is rejected by the
+        // pre-flight suite before any parsing begins.
+        let missing =
+            std::env::temp_dir().join(format!("bidx-nopf-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        let ctrl = run_parse(ParseConfig {
+            blocks_dir: missing,
+            out: out.clone(),
+            utxo: utxo.clone(),
+            start: 0,
+            end: None,
+            blocks_per_part: 1000,
+            threads: Some(1),
+            rpc_url: None,
+            rpc_cookie: None,
+            skip_disk_check: false,
+            skip_preflight: false,
+            network: Some(bidx_core::Network::Mainnet),
+            checkpoint_file: Some(utxo.join("c1")),
+            orphan_blocks: None,
+            capture_witness: false,
+            block_cache_mb: None,
+            utxo_cache_mb: None,
+            stats_interval: 0,
+            stream_clickhouse: None,
+            rpc_transport: None,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{ctrl:#}").contains("does not exist or is not a directory"),
+            "control should fail the pre-flight blocks-dir check: {ctrl:#}"
+        );
+
+        // With `--skip-preflight`, the whole suite is bypassed (even with the
+        // disk check *enabled*) and the run proceeds to completion.
+        run_parse(ParseConfig {
+            blocks_dir: blocks_dir.clone(),
+            out: out.clone(),
+            utxo: utxo.clone(),
+            start: 0,
+            end: None,
+            blocks_per_part: 1000,
+            threads: Some(1),
+            rpc_url: None,
+            rpc_cookie: None,
+            skip_disk_check: false,
+            skip_preflight: true,
+            network: Some(bidx_core::Network::Mainnet),
+            checkpoint_file: Some(utxo.join("c2")),
+            orphan_blocks: None,
+            capture_witness: false,
+            block_cache_mb: None,
+            utxo_cache_mb: None,
+            stats_interval: 0,
+            stream_clickhouse: None,
+            rpc_transport: None,
+        })
+        .expect("skip_preflight run should succeed");
+
         let _ = fs::remove_dir_all(&blocks_dir);
         let _ = fs::remove_dir_all(&out);
         let _ = fs::remove_dir_all(&utxo);
@@ -2445,26 +2620,28 @@ mod tests {
         let t0 = std::time::Instant::now();
 
         // No pressure and zero headroom: nothing changes.
-        assert_eq!(state.poll(false, 0, t0, Some(&store), &cache), 0);
+        assert_eq!(state.poll(false, 0, t0, Some(&store), &cache).unwrap(), 0);
         assert_eq!(state.file_cache_bound, 8);
 
         // Rising edge: trim 25% immediately. Recent 64->48 MiB (16 MiB) +
         // block cache 256->192 MiB (64 MiB) = 80 MiB; file bound 8->6.
         assert_eq!(
-            state.poll(true, 0, t0, Some(&store), &cache),
+            state.poll(true, 0, t0, Some(&store), &cache).unwrap(),
             (16 << 20) + (64 << 20)
         );
         assert_eq!(state.file_cache_bound, 6);
 
         // Still pressured inside the 2s cooldown: no further shedding yet.
         assert_eq!(
-            state.poll(
-                true,
-                0,
-                t0 + std::time::Duration::from_millis(500),
-                Some(&store),
-                &cache,
-            ),
+            state
+                .poll(
+                    true,
+                    0,
+                    t0 + std::time::Duration::from_millis(500),
+                    Some(&store),
+                    &cache,
+                )
+                .unwrap(),
             0
         );
         assert_eq!(state.file_cache_bound, 6);
@@ -2473,7 +2650,7 @@ mod tests {
         // 192->144 MiB = 48 MiB; file bound 6->4).
         let t1 = t0 + PRESSURE_RELIEF_COOLDOWN;
         assert_eq!(
-            state.poll(true, 0, t1, Some(&store), &cache),
+            state.poll(true, 0, t1, Some(&store), &cache).unwrap(),
             (12 << 20) + (48 << 20)
         );
         assert_eq!(state.file_cache_bound, 4);
@@ -2481,10 +2658,10 @@ mod tests {
         // Recovery clears `last_relief` so a fresh pressure spike fires right
         // away without waiting another 2s (36->27 MiB = 9 MiB, 144->108 MiB =
         // 36 MiB; file bound 4->3).
-        assert_eq!(state.poll(false, 0, t1, Some(&store), &cache), 0);
+        assert_eq!(state.poll(false, 0, t1, Some(&store), &cache).unwrap(), 0);
         let t2 = t1 + std::time::Duration::from_millis(10);
         assert_eq!(
-            state.poll(true, 0, t2, Some(&store), &cache),
+            state.poll(true, 0, t2, Some(&store), &cache).unwrap(),
             (9 << 20) + (36 << 20)
         );
         assert_eq!(state.file_cache_bound, 3);
@@ -2492,27 +2669,36 @@ mod tests {
         // Headroom appears at `t3`, but dwelling < 10s must NOT grow yet, and
         // dipping headroom to 0 resets the dwell timer.
         let t3 = t2 + std::time::Duration::from_secs(1);
-        assert_eq!(state.poll(false, 2 << 30, t3, Some(&store), &cache), 0);
         assert_eq!(
-            state.poll(
-                false,
-                2 << 30,
-                t3 + std::time::Duration::from_secs(5),
-                Some(&store),
-                &cache,
-            ),
+            state
+                .poll(false, 2 << 30, t3, Some(&store), &cache)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            state
+                .poll(
+                    false,
+                    2 << 30,
+                    t3 + std::time::Duration::from_secs(5),
+                    Some(&store),
+                    &cache,
+                )
+                .unwrap(),
             0
         );
         assert_eq!(state.file_cache_bound, 3);
         assert_eq!(store.block_cache_capacity(), 108 << 20);
         assert_eq!(
-            state.poll(
-                false,
-                0,
-                t3 + std::time::Duration::from_secs(6),
-                Some(&store),
-                &cache
-            ),
+            state
+                .poll(
+                    false,
+                    0,
+                    t3 + std::time::Duration::from_secs(6),
+                    Some(&store),
+                    &cache
+                )
+                .unwrap(),
             0
         );
 
@@ -2520,36 +2706,54 @@ mod tests {
         // up to their exact initial caps (`64 MiB`, `256 MiB`, `8` files) and
         // then becomes a quiet no-op.
         let mut t_grow = t3 + std::time::Duration::from_secs(7);
-        assert_eq!(state.poll(false, 2 << 30, t_grow, Some(&store), &cache), 0);
+        assert_eq!(
+            state
+                .poll(false, 2 << 30, t_grow, Some(&store), &cache)
+                .unwrap(),
+            0
+        );
         for _ in 0..8 {
             t_grow += PRESSURE_GROW_COOLDOWN;
-            assert_eq!(state.poll(false, 2 << 30, t_grow, Some(&store), &cache), 0);
+            assert_eq!(
+                state
+                    .poll(false, 2 << 30, t_grow, Some(&store), &cache)
+                    .unwrap(),
+                0
+            );
         }
         assert_eq!(store.cache_stats().unwrap().budget_bytes, 64 << 20);
         assert_eq!(store.block_cache_capacity(), 256 << 20);
         assert_eq!(state.file_cache_bound, 8);
         // Extra dwell once already at max is a quiet no-op.
         t_grow += PRESSURE_GROW_COOLDOWN;
-        assert_eq!(state.poll(false, 2 << 30, t_grow, Some(&store), &cache), 0);
+        assert_eq!(
+            state
+                .poll(false, 2 << 30, t_grow, Some(&store), &cache)
+                .unwrap(),
+            0
+        );
 
         // With no store (`None`), file-LRU lever still shrinks down to floor 1
         // and recovers back up to max.
         let mut s2 = PressureState::new(3);
-        assert_eq!(s2.poll(true, 0, t0, None, &cache), 0);
+        assert_eq!(s2.poll(true, 0, t0, None, &cache).unwrap(), 0);
         assert_eq!(s2.file_cache_bound, 2);
         assert_eq!(
-            s2.poll(true, 0, t0 + PRESSURE_RELIEF_COOLDOWN, None, &cache),
+            s2.poll(true, 0, t0 + PRESSURE_RELIEF_COOLDOWN, None, &cache)
+                .unwrap(),
             0
         );
         assert_eq!(s2.file_cache_bound, 1);
         assert_eq!(
-            s2.poll(true, 0, t0 + PRESSURE_RELIEF_COOLDOWN * 2, None, &cache),
+            s2.poll(true, 0, t0 + PRESSURE_RELIEF_COOLDOWN * 2, None, &cache)
+                .unwrap(),
             0
         );
         assert_eq!(s2.file_cache_bound, 1);
-        assert_eq!(s2.poll(false, 2 << 30, t0, None, &cache), 0);
+        assert_eq!(s2.poll(false, 2 << 30, t0, None, &cache).unwrap(), 0);
         assert_eq!(
-            s2.poll(false, 2 << 30, t0 + PRESSURE_GROW_COOLDOWN, None, &cache),
+            s2.poll(false, 2 << 30, t0 + PRESSURE_GROW_COOLDOWN, None, &cache)
+                .unwrap(),
             0
         );
         assert_eq!(s2.file_cache_bound, 2);
@@ -2869,6 +3073,7 @@ mod tests {
             rpc_url: Some("http://unused".into()),
             rpc_cookie: None,
             skip_disk_check: false,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -2931,6 +3136,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: false,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -2970,6 +3176,7 @@ mod tests {
             rpc_url: Some("http://127.0.0.1:1".into()),
             rpc_cookie: None, // no credentials → NodeClient::new errors
             skip_disk_check: false,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -3031,6 +3238,7 @@ mod tests {
             rpc_url: Some("http://unused".into()),
             rpc_cookie: None,
             skip_disk_check: false,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -3110,6 +3318,7 @@ mod tests {
             rpc_url: Some("http://unused".into()),
             rpc_cookie: None,
             skip_disk_check: false,
+            skip_preflight: false,
             network: None,         // exercise auto-detect
             checkpoint_file: None, // exercise the default-path fallback
             orphan_blocks: None,
@@ -3155,6 +3364,7 @@ mod tests {
             rpc_url: Some("http://unused".into()),
             rpc_cookie: None,
             skip_disk_check: false,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -3241,6 +3451,7 @@ mod tests {
             rpc_url: Some("http://unused".into()),
             rpc_cookie: None,
             skip_disk_check: false,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -3307,6 +3518,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -3408,6 +3620,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -3484,6 +3697,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo_direct.join("ckpts.txt")),
             orphan_blocks: None,
@@ -3545,6 +3759,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("c1")),
             orphan_blocks: None,
@@ -3576,6 +3791,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("c2")),
             orphan_blocks: None,
@@ -3622,6 +3838,7 @@ mod tests {
                 rpc_url: None,
                 rpc_cookie: None,
                 skip_disk_check: true,
+                skip_preflight: false,
                 network: Some(bidx_core::Network::Mainnet),
                 checkpoint_file: Some(utxo.join(format!("c-{tag}"))),
                 orphan_blocks: None,
@@ -3668,6 +3885,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("c4")),
             orphan_blocks: None,
@@ -3709,6 +3927,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("c5")),
             orphan_blocks: None,
@@ -3748,6 +3967,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("c6")),
             orphan_blocks: None,
@@ -3789,6 +4009,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("c7")),
             orphan_blocks: None,
@@ -3939,6 +4160,7 @@ mod tests {
             rpc_url: None,
             rpc_cookie: None,
             skip_disk_check: true,
+            skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(bad_utxo.join("ckpts.txt")),
             orphan_blocks: None,
@@ -3954,5 +4176,128 @@ mod tests {
         let _ = fs::remove_dir_all(&bad_dir);
         let _ = fs::remove_dir_all(&bad_out);
         let _ = fs::remove_dir_all(&bad_utxo);
+
+        // Exercise `record_worker_error` and `resolve_pipeline_error` on every
+        // `(primary, secondary)` combination so secondary worker wakeups never
+        // mask a consumer/sink root-cause error or a primary parse error.
+        let slot: parking_lot::Mutex<Option<anyhow::Error>> = parking_lot::Mutex::new(None);
+        let cd = std::sync::atomic::AtomicBool::new(false);
+        record_worker_error(
+            &slot,
+            &cd,
+            SecondaryWorkerAbort("pipeline aborted while waiting on consumer").into(),
+        );
+        assert!(cd.load(Ordering::Relaxed));
+        assert!(is_secondary_worker_abort(slot.lock().as_ref().unwrap()));
+        // Another secondary abort does not overwrite.
+        record_worker_error(&slot, &cd, SecondaryWorkerAbort("consumer dropped").into());
+        assert_eq!(
+            slot.lock().as_ref().unwrap().to_string(),
+            "pipeline aborted while waiting on consumer"
+        );
+        // A primary worker error DOES overwrite an earlier secondary abort.
+        record_worker_error(&slot, &cd, anyhow::anyhow!("corrupt block at h=42"));
+        assert_eq!(
+            slot.lock().as_ref().unwrap().to_string(),
+            "corrupt block at h=42"
+        );
+        // Once a primary error is recorded, a subsequent error does not overwrite it.
+        record_worker_error(&slot, &cd, anyhow::anyhow!("later worker error"));
+        assert_eq!(
+            slot.lock().as_ref().unwrap().to_string(),
+            "corrupt block at h=42"
+        );
+
+        assert!(resolve_pipeline_error(None, None).is_none());
+        assert_eq!(
+            resolve_pipeline_error(Some(anyhow::anyhow!("w-only")), None)
+                .unwrap()
+                .to_string(),
+            "w-only"
+        );
+        assert_eq!(
+            resolve_pipeline_error(None, Some(anyhow::anyhow!("c-only")))
+                .unwrap()
+                .to_string(),
+            "c-only"
+        );
+        assert_eq!(
+            resolve_pipeline_error(
+                Some(SecondaryWorkerAbort("pipeline aborted while waiting on consumer").into()),
+                Some(anyhow::anyhow!("No space left on device")),
+            )
+            .unwrap()
+            .to_string(),
+            "No space left on device"
+        );
+        assert_eq!(
+            resolve_pipeline_error(
+                Some(anyhow::anyhow!("corrupt varint")),
+                Some(anyhow::anyhow!("channel closed early")),
+            )
+            .unwrap()
+            .to_string(),
+            "corrupt varint"
+        );
+
+        // deterministically exercise `consume_ordered`'s `sink_tx.send.is_err()`
+        // -> `reap_dead_sink` branch by making `out_dir` a regular file so
+        // `ParquetSink::create` fails immediately on `sink_thread` startup,
+        // then feeding `SINK_CHANNEL_DEPTH + 2` blocks through `consume_ordered`.
+        let n_dead = (SINK_CHANNEL_DEPTH + 2) as u32;
+        let dead_utxo_dir =
+            std::env::temp_dir().join(format!("bidx-dead-sink-utxo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dead_utxo_dir);
+        fs::create_dir_all(&dead_utxo_dir).unwrap();
+        let dead_utxo = UtxoStore::open(&dead_utxo_dir).unwrap();
+        let dead_out_file = dead_utxo_dir.join("not-a-dir");
+        fs::write(&dead_out_file, b"regular file").unwrap();
+        let (dead_tx, dead_rx) = bounded::<WorkItem>(n_dead as usize);
+        for h in 0..n_dead {
+            dead_tx
+                .send(WorkItem::Block {
+                    height: h,
+                    block: synthetic_full_block(h),
+                })
+                .unwrap();
+        }
+        drop(dead_tx);
+        let dead_err = consume_ordered(
+            dead_rx,
+            0,
+            n_dead,
+            SinkBackend::Parquet {
+                out_dir: dead_out_file,
+                blocks_per_part: 100,
+                start_part: 0,
+                sink_cfg: SinkConfig::default(),
+                part_tx: None,
+            },
+            &dead_utxo,
+            &ProgressBar::hidden(),
+            None,
+            &AtomicU64::new(0),
+            &DiskRecorder::new(DiskGuardConfig {
+                tracked_dirs: Vec::new(),
+                index_root: dead_utxo_dir.clone(),
+                checkpoint_file: dead_utxo_dir.join("ckpts"),
+                network: bidx_core::Network::Mainnet,
+            }),
+            &AtomicUsize::new(0),
+            &AtomicU32::new(0),
+            None,
+            &ThreadFileCache::with_capacity(&dead_utxo_dir, 2),
+            2,
+            None,
+            None,
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{dead_err:#}").contains("sink thread failed"),
+            "{dead_err:#}"
+        );
+        drop(dead_utxo);
+        let _ = fs::remove_dir_all(&dead_utxo_dir);
     }
 }

@@ -172,6 +172,13 @@ enum Cmd {
         #[arg(long)]
         skip_disk_check: bool,
 
+        /// Skip the *entire* startup pre-flight suite: file-descriptor and
+        /// memory checks, directory writability, the RocksDB lock probe, and
+        /// the disk-space checks. Intended for containers/CI; production runs
+        /// should leave this off.
+        #[arg(long)]
+        skip_preflight: bool,
+
         /// Chain network override (auto-detected from the first blk file when
         /// absent: mainnet / testnet3 / testnet4 / signet / regtest).
         #[arg(long, value_enum)]
@@ -311,7 +318,9 @@ enum Cmd {
         /// Skip the disk-space startup check.
         #[arg(long)]
         skip_disk_check: bool,
-        /// Skip Bitcoin Core local process & ZMQ `getzmqnotifications` startup checks.
+        /// Skip the *entire* startup pre-flight suite: the Bitcoin Core local
+        /// process + ZMQ `getzmqnotifications` checks, directory writability &
+        /// RocksDB lock probe, and the disk-space checks.
         #[arg(long)]
         skip_preflight: bool,
         /// Override the disk-check checkpoint file path.
@@ -475,6 +484,7 @@ fn run(cli: Cli) -> Result<()> {
             rpc_url,
             rpc_cookie,
             skip_disk_check,
+            skip_preflight,
             network,
             checkpoint_file,
             capture_witness,
@@ -535,6 +545,7 @@ fn run(cli: Cli) -> Result<()> {
                 rpc_url,
                 rpc_cookie,
                 skip_disk_check,
+                skip_preflight,
                 network: network.map(Into::into),
                 checkpoint_file,
                 orphan_blocks: None,
@@ -699,7 +710,10 @@ fn run(cli: Cli) -> Result<()> {
                 max_reorg_depth,
                 blocks_dir,
                 network: network.map(Into::into),
-                skip_disk_check,
+                // `--skip-preflight` is the umbrella bypass: it also disables
+                // the growth-projection disk check that otherwise runs after
+                // the live-node suite (both are pre-flight work).
+                skip_disk_check: skip_disk_check || skip_preflight,
                 skip_preflight,
                 checkpoint_file,
                 capture_witness,
@@ -768,6 +782,31 @@ mod tests {
         assert!(c.is_ok(), "{:?}", c.err());
         // Bench with sensible args
         let c = Cli::try_parse_from(["bidx", "bench", "--blocks-dir", "/tmp/x", "--mode", "full"]);
+        assert!(c.is_ok(), "{:?}", c.err());
+        // The umbrella `--skip-preflight` flag parses on every pre-flight subcommand.
+        let c = Cli::try_parse_from([
+            "bidx",
+            "parse",
+            "--blocks-dir",
+            "/tmp/x",
+            "--out",
+            "/tmp/y",
+            "--utxo",
+            "/tmp/z",
+            "--skip-preflight",
+        ]);
+        assert!(c.is_ok(), "{:?}", c.err());
+        let c = Cli::try_parse_from(["bidx", "live", "--utxo", "/tmp/z", "--skip-preflight"]);
+        assert!(c.is_ok(), "{:?}", c.err());
+        let c = Cli::try_parse_from([
+            "bidx",
+            "bench",
+            "--blocks-dir",
+            "/tmp/x",
+            "--mode",
+            "full",
+            "--skip-preflight",
+        ]);
         assert!(c.is_ok(), "{:?}", c.err());
         // Serve with no config (defaults + env).
         let c = Cli::try_parse_from(["bidx", "serve"]);

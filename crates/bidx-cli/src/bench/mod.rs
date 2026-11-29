@@ -142,6 +142,16 @@ pub struct BenchConfig {
     /// Write per-trial results as JSON to this path. Use "-" for stdout.
     #[arg(long)]
     pub csv: Option<PathBuf>,
+
+    /// Skip the 1.3x blockchain disk-space pre-flight check on destination volumes.
+    #[arg(long, default_value_t = false)]
+    pub skip_disk_check: bool,
+
+    /// Skip the *entire* startup pre-flight suite (nofile, directory
+    /// writability, and the disk-space checks) for this bench run. Intended for
+    /// containers/CI; production benches should leave this `false`.
+    #[arg(long, default_value_t = false)]
+    pub skip_preflight: bool,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq, Serialize)]
@@ -308,13 +318,38 @@ struct RocksDbProperty {
 /// trials that did finish on disk. `std::fs::write` truncates and rewrites,
 /// so each call replaces the previous snapshot rather than appending.
 fn write_report(path: &Path, trials: &[TrialReport]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating report directory {}", parent.display()))?;
+        }
+    }
     let json = serde_json::to_string_pretty(trials)?;
     std::fs::write(path, json).with_context(|| format!("writing report to {}", path.display()))?;
     Ok(())
 }
 
+/// Remove a scratch directory created by `run_bench` / `run_trial` on scope
+/// exit (including early `?` returns after pre-flight or trial aborts).
+struct CleanupGuard(Option<PathBuf>);
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
 pub fn run_bench(cfg: BenchConfig) -> Result<()> {
-    crate::preflight::check_and_raise_nofile()?;
+    if cfg.skip_preflight {
+        tracing::info!(
+            "--skip-preflight: bypassing all startup pre-flight checks \
+             (nofile, disk space)"
+        );
+    } else {
+        crate::preflight::check_and_raise_nofile()?;
+    }
     if cfg.blocks_dir.read_dir()?.next().is_none() {
         anyhow::bail!("{} has no block files", cfg.blocks_dir.display());
     }
@@ -323,7 +358,7 @@ pub fn run_bench(cfg: BenchConfig) -> Result<()> {
     // project-local `./bidx-perf` root (see `default_perf_dir` for why not
     // temp). We can delete it on drop without the `tempfile` crate, which
     // currently can't be fetched offline.
-    let mut utxo_cleanup: Option<PathBuf> = None;
+    let mut utxo_cleanup = CleanupGuard(None);
     let utxo_path = match (&cfg.utxo, cfg.mode) {
         (Some(p), _) => p.clone(),
         (None, m) if m.needs_utxo() => {
@@ -332,19 +367,45 @@ pub fn run_bench(cfg: BenchConfig) -> Result<()> {
             // create it before the per-run subdirectory.
             std::fs::create_dir_all(&root)?;
             let p = root.join(format!(
-                "bidx-bench-utxo-{}-{}",
+                "bidx-bench-utxo-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_secs()
+                    .as_secs(),
+                next_scratch_id(),
             ));
             std::fs::create_dir_all(&p)?;
-            utxo_cleanup = Some(p.clone());
+            utxo_cleanup.0 = Some(p.clone());
             p
         }
         _ => PathBuf::from("/dev/null"),
     };
+
+    if !cfg.skip_disk_check && !cfg.skip_preflight {
+        let mut targets: Vec<(&str, &Path)> = Vec::new();
+        if cfg.mode.needs_utxo() {
+            targets.push(("--utxo", &utxo_path));
+        }
+        let out_probe;
+        if cfg.mode.needs_sink() {
+            out_probe = match &cfg.out_dir {
+                Some(d) => {
+                    std::fs::create_dir_all(d)?;
+                    d.clone()
+                }
+                None => {
+                    let p = cfg.utxo_dir.clone().unwrap_or_else(default_perf_dir);
+                    std::fs::create_dir_all(&p)?;
+                    p
+                }
+            };
+            targets.push(("--out-dir", &out_probe));
+        }
+        if !targets.is_empty() {
+            crate::preflight::check_chain_disk_space(&cfg.blocks_dir, &targets)?;
+        }
+    }
 
     let mut trials = Vec::with_capacity(cfg.repeat as usize);
     for trial in 0..cfg.repeat {
@@ -384,9 +445,7 @@ pub fn run_bench(cfg: BenchConfig) -> Result<()> {
         }
     }
 
-    if let Some(p) = utxo_cleanup {
-        let _ = std::fs::remove_dir_all(&p);
-    }
+    drop(utxo_cleanup);
 
     // Surface the first aborted trial as the process error, *after* the report
     // has been flushed. This keeps `bidx bench` failing loudly on an aborted
@@ -666,7 +725,15 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
     // the worker whose `height` equals this is exempt from backpressure.
     let next_height = Arc::new(AtomicU32::new(start));
     let watchdog = Arc::new(crate::bench::OomWatchdog::start(plan.ceiling_kb));
-    let file_cache = ThreadFileCache::with_capacity(&cfg.blocks_dir, plan.file_cache_files);
+    let file_cache = ThreadFileCache::with_capacity_and_hints(
+        &cfg.blocks_dir,
+        plan.file_cache_files,
+        &index.file_data_end,
+    );
+    // Clean up auto-generated throwaway Parquet directories (`cfg.out_dir == None`)
+    // once the trial finishes, just as `utxo_cleanup` removes auto-generated
+    // UTXO scratch directories. Explicit `--out-dir` paths are preserved.
+    let mut out_cleanup = CleanupGuard(None);
     // `Some(abort)` when a consumer ran, carrying the captured failure (if
     // any); `None` when this mode spawns no consumer thread at all.
     let abort: Option<anyhow::Error> = if do_parse_stages {
@@ -677,7 +744,11 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         // into it. `parse`/`drain`/`utxo` never push rows, and creating a
         // throwaway directory for them would litter the perf root on every run.
         let out_dir = if do_sink {
-            out_dir_for(cfg)?
+            let d = out_dir_for(cfg)?;
+            if cfg.out_dir.is_none() {
+                out_cleanup.0 = Some(d.clone());
+            }
+            d
         } else {
             PathBuf::new()
         };
@@ -692,6 +763,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         let next_h_c = Arc::clone(&next_height);
         let file_cache_c = file_cache.clone();
         let file_cache_start = plan.file_cache_files;
+        let index_c = Arc::clone(&index);
         let stats_interval = cfg.stats_interval;
         let checkpoints_c = Arc::clone(&checkpoints_shared);
         let consumer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -719,6 +791,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
                 Some(watchdog_c.as_ref()),
                 &file_cache_c,
                 file_cache_start,
+                Some(index_c.as_ref()),
                 stats_interval,
                 Some(&checkpoints_c),
                 Some(block_recycle_tx),
@@ -748,11 +821,13 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
             .build()?;
         let height_cursor = AtomicU32::new(start);
         let num_workers = pool.current_num_threads();
+        let first_worker_err: parking_lot::Mutex<Option<anyhow::Error>> =
+            parking_lot::Mutex::new(None);
         // The worker pool's result is captured, not propagated: an abort here
         // (a parse failure, or the watchdog tripping a worker's spin loop) must
         // still leave a report with the live counters. Heights are claimed in
         // strict ascending order from `height_cursor`, matching production.
-        let worker_result: anyhow::Result<Vec<u64>> = pool.install(|| {
+        let worker_samples_res: anyhow::Result<Vec<u64>> = pool.install(|| {
             let chunks: anyhow::Result<Vec<Vec<u64>>> = (0..num_workers)
                 .into_par_iter()
                 .map(|_| -> anyhow::Result<Vec<u64>> {
@@ -801,10 +876,17 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
                             local_samples.push(dt);
                         }
                     })();
-                    if r.is_err() {
-                        consumer_done_w.store(true, Ordering::Relaxed);
+                    match r {
+                        Ok(s) => Ok(s),
+                        Err(e) => {
+                            crate::pipeline::record_worker_error(
+                                &first_worker_err,
+                                &consumer_done_w,
+                                e,
+                            );
+                            Err(crate::pipeline::SecondaryWorkerAbort("worker aborted").into())
+                        }
                     }
-                    r
                 })
                 .collect();
             chunks.map(|vv| vv.into_iter().flatten().collect())
@@ -814,14 +896,19 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         // the join below return the consumer's own result (or a clean exit)
         // rather than blocking on a channel that no worker will ever feed.
         drop(tx);
+        drop(recycle_rx_w);
+        let worker_result = match worker_samples_res {
+            Ok(samples) => Ok(samples),
+            Err(fallback) => Err(first_worker_err.into_inner().unwrap_or(fallback)),
+        };
         let us = match consumer.join() {
             Ok(r) => r,
             // coverage-exempt: consumer only returns Err by panicking (not in fixtures)
             Err(_) => Err(anyhow::anyhow!("consumer panicked")),
         };
-        // Capture whichever failed: the workers first (a parse error is the
-        // root cause), then the consumer (a watchdog trip, a sink error). A
-        // clean run has both `Ok` and this yields `None`.
+        // Capture whichever root-cause failed: primary worker failures beat
+        // downstream consumer starvation, whereas consumer/sink failures beat
+        // secondary worker wakeups ("pipeline aborted while waiting on consumer").
         match resolve_results(worker_result, us) {
             Ok((p, u)) => {
                 parse_samples = p;
@@ -833,6 +920,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
     } else {
         None // coverage-exempt: unreachable — every mode that reaches here spawns the consumer (do_parse_stages is true; Headers returns early)
     };
+    drop(out_cleanup);
     let pipeline_wall = pipeline_start.elapsed();
     let pipeline_end_res = ResourceSample::now();
 
@@ -1031,6 +1119,11 @@ fn perf_dir_from(cwd: std::io::Result<PathBuf>, temp: PathBuf) -> PathBuf {
     }
 }
 
+fn next_scratch_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 fn out_dir_for(cfg: &BenchConfig) -> Result<PathBuf> {
     // Explicit --out-dir is used as-is and left in place so the Parquet can
     // be inspected with parquet-tools / DuckDB.
@@ -1038,15 +1131,18 @@ fn out_dir_for(cfg: &BenchConfig) -> Result<PathBuf> {
         std::fs::create_dir_all(d)?;
         return Ok(d.clone());
     }
-    // Sink modes: write Parquet to a per-process unique dir under the
-    // project-local perf root (see `default_perf_dir` for why not temp).
-    let p = default_perf_dir().join(format!(
-        "bidx-bench-out-{}-{}",
+    // Sink modes: write Parquet to a per-trial unique dir under the
+    // project-local perf root (or `--utxo-dir` when overridden, keeping scratch
+    // I/O on the selected benchmark filesystem).
+    let root = cfg.utxo_dir.clone().unwrap_or_else(default_perf_dir);
+    let p = root.join(format!(
+        "bidx-bench-out-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_secs()
+            .as_secs(),
+        next_scratch_id(),
     ));
     std::fs::create_dir_all(&p)?;
     Ok(p)
@@ -1326,9 +1422,11 @@ fn bench_consume(
     next_height: Option<&AtomicU32>,
     watchdog: Option<&crate::bench::OomWatchdog>,
     // The shared decoded-file LRU and its starting bound, so the consumer can
-    // shrink it under memory pressure exactly as `pipeline::consume_ordered`.
+    // shrink it under memory pressure and proactively evict finished `BlkFile`s
+    // exactly as `pipeline::consume_ordered`.
     file_cache: &ThreadFileCache,
     file_cache_start: usize,
+    chain_index: Option<&bidx_core::ChainIndex>,
     stats_interval: u32,
     checkpoints_out: Option<&parking_lot::Mutex<Vec<CheckpointReport>>>,
     block_recycle_tx: Option<crossbeam_channel::Sender<bidx_parser::FullBlock>>,
@@ -1442,16 +1540,31 @@ fn bench_consume(
                 // memory so the hard ceiling is not reached. Hard stage second:
                 // abort only if it was anyway.
                 if let Some(w) = watchdog {
-                    pressure.poll(
+                    // coverage-exempt: `pressure.poll` only returns `Err` on a
+                    // hardware/disk RocksDB write fault during write-back shedding;
+                    // `relieve_pressure` itself is unit-tested in `bidx_store::utxo`.
+                    if let Err(e) = pressure.poll(
                         w.is_pressured(),
                         w.headroom_bytes(),
                         std::time::Instant::now(),
                         utxo,
                         file_cache,
-                    );
+                    ) {
+                        let _ = finish_sink(&mut sink_tx, &mut sink_handle);
+                        return Err(e);
+                    }
                     if w.is_tripped() {
                         let _ = finish_sink(&mut sink_tx, &mut sink_handle);
                         return Err(w.tripped_error());
+                    }
+                }
+
+                if let Some(idx) = chain_index {
+                    for &(h, _) in &window {
+                        let loc = &idx.by_height[h as usize];
+                        if idx.is_last_height_in_file(h, loc.file_id) {
+                            file_cache.evict_file(loc.file_id);
+                        }
                     }
                 }
 
@@ -1586,18 +1699,25 @@ fn finalize_consume(next: u32, end: u32) -> Result<()> {
 /// Combine the worker pool's result with the consumer's, returning the samples
 /// on a clean run or the root-cause error on an abort.
 ///
-/// The worker error wins when both failed: a parse failure is what stopped the
-/// workers from feeding the consumer, so it is the cause and the consumer's
-/// error (usually a downstream symptom) is the effect. Split out so all four
-/// `(worker, consumer)` combinations are unit-testable without provoking a
-/// real mid-run abort.
+/// Primary worker errors (corrupt block / `BlkFile` I/O failure) beat consumer
+/// starvation errors, whereas consumer/sink root-cause errors beat secondary
+/// worker wakeups (`SecondaryWorkerAbort`, e.g. `"pipeline aborted while waiting
+/// on consumer"` / `"consumer dropped"`).
 fn resolve_results(
     worker: Result<Vec<u64>>,
     consumer: Result<Vec<u64>>,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
     match (worker, consumer) {
         (Ok(p), Ok(u)) => Ok((p, u)),
-        (Err(e), _) | (_, Err(e)) => Err(e),
+        (Err(w), Ok(_)) => Err(w),
+        (Ok(_), Err(c)) => Err(c),
+        (Err(w), Err(c)) => {
+            if crate::pipeline::is_secondary_worker_abort(&w) {
+                Err(c)
+            } else {
+                Err(w)
+            }
+        }
     }
 }
 
@@ -1849,6 +1969,8 @@ mod tests {
             utxo_cache_mb: None,
             rocksdb_stats: false,
             stats_interval: 0,
+            skip_disk_check: false,
+            skip_preflight: false,
             csv: None,
         }
     }
@@ -2370,6 +2492,7 @@ mod tests {
             None,
             &file_cache,
             2,
+            None,
             0,
             None,
             None,
@@ -2467,6 +2590,7 @@ mod tests {
             None,
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            None,
             0,
             None,
             None,
@@ -2513,6 +2637,7 @@ mod tests {
             None,
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            None,
             0,
             None,
             None,
@@ -2564,6 +2689,7 @@ mod tests {
             None,
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            None,
             0,
             None,
             None,
@@ -2704,6 +2830,37 @@ mod tests {
         assert_eq!(v[0]["missing_utxos"], 0);
         // No UTXO store, so no apply samples.
         assert_eq!(v[0]["utxo_latency"]["n"], 0);
+        let _ = std::fs::remove_file(&report);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_bench_skip_preflight_bypasses_the_nofile_and_disk_checks() {
+        // `--skip-preflight` must let a full/sink bench run without the
+        // disk-space pre-flight even when `skip_disk_check` is left off.
+        let (dir, _) = make_chain(3);
+        let report = std::env::temp_dir().join(format!(
+            "bidx-bench-skip-pf-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&report);
+        let mut cfg = test_cfg(BenchMode::Drain);
+        cfg.blocks_dir = dir.clone();
+        cfg.threads = Some(2);
+        cfg.csv = Some(report.clone());
+        cfg.skip_disk_check = false; // rely solely on the umbrella bypass
+        cfg.skip_preflight = true;
+        run_bench(cfg).unwrap();
+        let body = std::fs::read_to_string(&report).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v[0]["blocks"], 3,
+            "skip_preflight run must still parse: {body}"
+        );
         let _ = std::fs::remove_file(&report);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2970,6 +3127,7 @@ mod tests {
             Some(&watchdog),
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            None,
             0,
             None,
             None,
@@ -3173,14 +3331,26 @@ mod tests {
         let (p, u) = resolve_results(Ok(vec![1, 2]), Ok(vec![3])).unwrap();
         assert_eq!(p, vec![1, 2]);
         assert_eq!(u, vec![3]);
-        // Worker fails: its (root-cause) error wins even if the consumer also
-        // failed, because a parse failure is what starved the consumer.
+        // Worker fails with a primary parse error: its (root-cause) error wins
+        // even if the consumer also failed due to downstream starvation.
         let e = resolve_results(
             Err(anyhow::anyhow!("parse boom")),
             Err(anyhow::anyhow!("consumer boom")),
         )
         .unwrap_err();
         assert!(e.to_string().contains("parse boom"), "got {e}");
+        // Worker fails with a secondary wakeup abort ("pipeline aborted while
+        // waiting on consumer") after the consumer/sink failed: the consumer's
+        // root-cause error MUST win instead of being masked!
+        let e = resolve_results(
+            Err(crate::pipeline::SecondaryWorkerAbort(
+                "pipeline aborted while waiting on consumer",
+            )
+            .into()),
+            Err(anyhow::anyhow!("No space left on device")),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("No space left on device"), "got {e}");
         // Consumer fails, worker clean: the consumer's error surfaces (this is
         // the watchdog-trip / sink-error shape).
         let e = resolve_results(Ok(vec![]), Err(anyhow::anyhow!("watchdog trip"))).unwrap_err();
@@ -3833,6 +4003,7 @@ mod tests {
             None,
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            None,
             2,
             Some(&ckpts),
             Some(rtx),
@@ -3870,6 +4041,7 @@ mod tests {
             None,
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            None,
             2,
             Some(&ckpts2),
             None,
@@ -3912,6 +4084,7 @@ mod tests {
             None,
             &ThreadFileCache::with_capacity(&std::env::temp_dir(), 2),
             2,
+            None,
             0,
             None,
             None,
@@ -3919,5 +4092,102 @@ mod tests {
         .unwrap_err();
         assert!(!err.to_string().is_empty());
         let _ = std::fs::remove_dir_all(&bad_parent);
+    }
+
+    #[test]
+    fn write_report_creates_nested_parent_dirs_and_run_bench_cleans_up_auto_out_dir() {
+        let nested_root =
+            std::env::temp_dir().join(format!("bidx-bench-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&nested_root);
+        let nested_csv = nested_root.join("sub1").join("sub2").join("bench.json");
+        write_report(&nested_csv, &[]).unwrap();
+        assert!(nested_csv.exists());
+        // Parent path blocked by an existing regular file surfaces contextual error.
+        let file_parent = nested_root.join("blocking_file");
+        std::fs::write(&file_parent, b"file").unwrap();
+        let bad_csv = file_parent.join("bench.json");
+        let bad_err = write_report(&bad_csv, &[]).unwrap_err().to_string();
+        assert!(
+            bad_err.contains("creating report directory"),
+            "got {bad_err}"
+        );
+        // Bare filename (`parent == ""`) also works without trying to create `""`.
+        let bare = PathBuf::from(format!("bidx-bare-{}.json", std::process::id()));
+        write_report(&bare, &[]).unwrap();
+        let _ = std::fs::remove_file(&bare);
+        let _ = std::fs::remove_dir_all(&nested_root);
+
+        // Full sink trial with `out_dir: None` creates a throwaway Parquet dir
+        // during the trial and automatically removes it on exit, while explicit
+        // `--skip-disk-check` bypasses the preflight check cleanly. Use an
+        // isolated `utxo_dir` root so parallel test threads cannot race.
+        let (dir, _) = make_chain(3);
+        let iso_root =
+            std::env::temp_dir().join(format!("bidx-bench-iso-sink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&iso_root);
+        std::fs::create_dir_all(&iso_root).unwrap();
+        let mut cfg = test_cfg(BenchMode::Sink);
+        cfg.blocks_dir = dir.clone();
+        cfg.utxo_dir = Some(iso_root.clone());
+        cfg.threads = Some(2);
+        cfg.skip_disk_check = true;
+        run_bench(cfg).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(&iso_root).unwrap().flatten().collect();
+        assert!(
+            leftovers.is_empty(),
+            "auto-generated bench Parquet out_dir leaked: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&iso_root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_bench_surfaces_consumer_sink_error_instead_of_secondary_worker_abort() {
+        // Reproduce the exact height-881602 failure topology: multiple parse
+        // workers run ahead into `wait_for_consumer` (`reorder_high = 1`,
+        // `channel_depth = 1`) while the sink/consumer fails mid-stream on part
+        // rotation (`part-00001.parquet` blocked by a pre-existing directory).
+        let (dir, _) = make_chain(12);
+        let out_dir =
+            std::env::temp_dir().join(format!("bidx-bench-sinkfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        // Make `blocks/part-00001.parquet` a non-empty directory so part 0
+        // succeeds and part 1 fails inside `bench_sink_thread` while workers
+        // are parked in `wait_for_consumer`!
+        let blocker = out_dir.join("blocks").join("part-00001.parquet");
+        std::fs::create_dir_all(blocker.join("child")).unwrap();
+
+        let report =
+            std::env::temp_dir().join(format!("bidx-bench-sinkfail-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&report);
+
+        let mut cfg = test_cfg(BenchMode::Sink);
+        cfg.blocks_dir = dir.clone();
+        cfg.out_dir = Some(out_dir.clone());
+        cfg.blocks_per_part = 1;
+        cfg.reorder_high = Some(1);
+        cfg.channel_depth = Some(1);
+        cfg.threads = Some(4);
+        cfg.csv = Some(report.clone());
+
+        let err = run_bench(cfg).unwrap_err().to_string();
+        assert!(
+            !err.contains("pipeline aborted while waiting on consumer"),
+            "root-cause sink error was masked by secondary worker wakeup: {err}"
+        );
+        assert!(
+            !err.contains("consumer dropped"),
+            "root-cause sink error was masked by consumer dropped: {err}"
+        );
+        let body = std::fs::read_to_string(&report).unwrap();
+        assert!(
+            !body.contains("pipeline aborted while waiting on consumer"),
+            "JSON report recorded masked worker error instead of root cause: {body}"
+        );
+
+        let _ = std::fs::remove_file(&report);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

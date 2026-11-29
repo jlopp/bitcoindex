@@ -4,10 +4,10 @@
 //! locks, unpruned/unsynced Bitcoin Core expectations, and missing ZMQ
 //! publishers *before* multi-hour indexing or live tip-tracking runs begin:
 //!
-//! 1. **2x Blockchain Disk Space Check**: every destination filesystem (`--utxo`
+//! 1. **1.3x Blockchain Disk Space Check**: every destination filesystem (`--utxo`
 //!    and `--out`) must have `(free_bytes + existing_bidx_bytes_on_volume) >=
-//!    2 * blocks_dir_chain_bytes` so UTXO RocksDB + SST compactions + Parquet /
-//!    ClickHouse outputs have at least twice the raw blockchain size in room.
+//!    1.3 * blocks_dir_chain_bytes` so UTXO RocksDB + SST compactions + Parquet /
+//!    ClickHouse outputs have at least 30% headroom over the raw blockchain size.
 //!    Mount-aware via `st_dev` so separate volumes are checked independently
 //!    without double-counting shared volumes.
 //! 2. **Open File Descriptor (`RLIMIT_NOFILE`) Check & Auto-Raise**: raises soft
@@ -53,9 +53,15 @@ pub const HARD_MIN_AVAILABLE_RAM_KB: u64 = 1024 * 1024;
 /// Recommended minimum `MemAvailable` (4 GiB in KiB) for mainnet bulk indexing.
 pub const WARN_AVAILABLE_RAM_KB: u64 = 4 * 1024 * 1024;
 
-/// Required multiplier of raw `blk*.dat` chain bytes that destination volumes
-/// must accommodate (`2x` the current blockchain size in `blocks_dir`).
-pub const CHAIN_DISK_MULTIPLIER: u64 = 2;
+/// Numerator/denominator of the required multiplier of raw `blk*.dat` chain
+/// bytes that destination volumes must accommodate (`1.3x` the current
+/// blockchain size in `blocks_dir`). Expressed as `13 / 10` so the comparison
+/// stays in integer arithmetic (no float rounding at the boundary).
+pub const CHAIN_DISK_MULTIPLIER_NUM: u64 = 13;
+pub const CHAIN_DISK_MULTIPLIER_DEN: u64 = 10;
+
+/// Human-readable form of the multiplier for logs and error messages.
+pub const CHAIN_DISK_MULTIPLIER_LABEL: &str = "1.3x";
 
 /// Pure volume measurement used by [`evaluate_chain_disk_space`].
 #[derive(Debug, Clone)]
@@ -64,19 +70,22 @@ pub struct VolumeTarget {
     pub label: String,
     pub stat: FsStat,
     /// Bytes already occupied on this volume by `bidx`'s own target directories
-    /// (counted toward the 2x budget so resuming an existing run is idempotent).
+    /// (counted toward the 1.3x budget so resuming an existing run is idempotent).
     pub existing_bidx_bytes: u64,
 }
 
-/// Pure evaluation of the 2x-blockchain-size disk space requirement across one
+/// Pure evaluation of the 1.3x-blockchain-size disk space requirement across one
 /// or more destination paths. Groups targets by `dev_id` so two directories on
 /// the same filesystem are checked once against their combined existing usage,
-/// while separate mounts each verify `free + existing >= 2 * chain_bytes`.
+/// while separate mounts each verify `free + existing >= 1.3 * chain_bytes`.
 pub fn evaluate_chain_disk_space(chain_bytes: u64, targets: &[VolumeTarget]) -> Result<()> {
     if chain_bytes == 0 || targets.is_empty() {
         return Ok(());
     }
-    let required_bytes = chain_bytes.saturating_mul(CHAIN_DISK_MULTIPLIER);
+    // `chain_bytes * 13 / 10`, guarding against overflow on the multiply.
+    let required_bytes = chain_bytes
+        .saturating_mul(CHAIN_DISK_MULTIPLIER_NUM)
+        .saturating_div(CHAIN_DISK_MULTIPLIER_DEN);
 
     // Group targets sharing the same underlying filesystem (`dev_id`).
     let mut groups: Vec<(u64, u64, u64, Vec<&str>)> = Vec::new();
@@ -102,11 +111,12 @@ pub fn evaluate_chain_disk_space(chain_bytes: u64, targets: &[VolumeTarget]) -> 
             let deficit = required_bytes.saturating_sub(effective_capacity);
             anyhow::bail!(
                 "insufficient disk space on destination volume ({joined}): \
-                 ingesting {:.2} GiB of blockchain data requires at least 2x chain size \
+                 ingesting {:.2} GiB of blockchain data requires at least {} chain size \
                  ({:.2} GiB), but only {:.2} GiB is available ({:.2} GiB free + {:.2} GiB \
                  existing index; short by {:.2} GiB). Free disk space or pass \
                  `--skip-disk-check` to override.",
                 gib(chain_bytes),
+                CHAIN_DISK_MULTIPLIER_LABEL,
                 gib(required_bytes),
                 gib(effective_capacity),
                 gib(free_bytes),
@@ -119,13 +129,14 @@ pub fn evaluate_chain_disk_space(chain_bytes: u64, targets: &[VolumeTarget]) -> 
             chain_gib = format_args!("{:.2}", gib(chain_bytes)),
             required_gib = format_args!("{:.2}", gib(required_bytes)),
             free_gib = format_args!("{:.2}", gib(free_bytes)),
-            "2x blockchain disk-space check OK"
+            "{} blockchain disk-space check OK",
+            CHAIN_DISK_MULTIPLIER_LABEL,
         );
     }
     Ok(())
 }
 
-/// Check that destination directories have at least `2x` the size of `blk*.dat`
+/// Check that destination directories have at least `1.3x` the size of `blk*.dat`
 /// in `blocks_dir`.
 pub fn check_chain_disk_space(blocks_dir: &Path, target_dirs: &[(&str, &Path)]) -> Result<()> {
     let chain_bytes = blocks_dir_chain_bytes(blocks_dir);
@@ -322,7 +333,7 @@ pub fn run_parse_preflight(
         verify_dir_writable("--out", out_dir)?;
     }
 
-    // 5. 2x blockchain disk-space check across destination volumes.
+    // 5. 1.3x blockchain disk-space check across destination volumes.
     if !skip_disk_check {
         let mut targets: Vec<(&str, &Path)> = vec![("--utxo", utxo_dir)];
         if !out_dir.as_os_str().is_empty() {
@@ -582,7 +593,7 @@ pub fn run_live_preflight(
         verify_dir_writable("--out", out)?;
     }
 
-    // 3. Optional 2x blockchain disk check when `--blocks-dir` is supplied.
+    // 3. Optional 1.3x blockchain disk check when `--blocks-dir` is supplied.
     if !skip_disk_check {
         if let Some(bdir) = blocks_dir {
             let mut targets: Vec<(&str, &Path)> = vec![("--utxo", utxo_dir)];
@@ -698,15 +709,15 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_chain_disk_space_enforces_2x_per_mount_and_combines_shared_mounts() {
+    fn evaluate_chain_disk_space_enforces_1_3x_per_mount_and_combines_shared_mounts() {
         init_tracing();
         let gib = 1u64 << 30;
 
         // Empty or zero chain bytes -> passes trivially.
         assert!(evaluate_chain_disk_space(0, &[]).is_ok());
 
-        // Single volume: chain = 100 GiB -> requires 200 GiB.
-        // 150 GiB free + 60 GiB existing bidx data = 210 GiB >= 200 GiB -> OK!
+        // Single volume: chain = 100 GiB -> requires 130 GiB (1.3x).
+        // 150 GiB free + 60 GiB existing bidx data = 210 GiB >= 130 GiB -> OK!
         let ok_shared = vec![
             VolumeTarget {
                 label: "/mnt/nvme/utxo (--utxo)".into(),
@@ -727,8 +738,40 @@ mod tests {
         ];
         assert!(evaluate_chain_disk_space(100 * gib, &ok_shared).is_ok());
 
+        // Exactly at the boundary: 130 GiB == 1.3 * 100 GiB -> OK (inclusive).
+        assert!(evaluate_chain_disk_space(
+            100 * gib,
+            &[VolumeTarget {
+                label: "/mnt/edge/utxo (--utxo)".into(),
+                stat: FsStat {
+                    dev_id: 3,
+                    free_bytes: 130 * gib,
+                },
+                existing_bidx_bytes: 0,
+            }],
+        )
+        .is_ok());
+
+        // Just below the boundary: 129 GiB < 130 GiB -> fails.
+        let below = evaluate_chain_disk_space(
+            100 * gib,
+            &[VolumeTarget {
+                label: "/mnt/short/utxo (--utxo)".into(),
+                stat: FsStat {
+                    dev_id: 4,
+                    free_bytes: 129 * gib,
+                },
+                existing_bidx_bytes: 0,
+            }],
+        )
+        .unwrap_err();
+        assert!(
+            format!("{below:#}").contains("1.3x chain size"),
+            "got: {below:#}"
+        );
+
         // Separate volumes (`dev_id` 1 vs 2): volume 1 has 250 GiB (OK), volume 2
-        // only has 180 GiB (< 200 GiB) -> fails naming volume 2!
+        // only has 120 GiB (< 130 GiB) -> fails naming volume 2!
         let fail_second_mount = vec![
             VolumeTarget {
                 label: "/mnt/fast/utxo (--utxo)".into(),
@@ -742,14 +785,14 @@ mod tests {
                 label: "/mnt/slow/out (--out)".into(),
                 stat: FsStat {
                     dev_id: 2,
-                    free_bytes: 180 * gib,
+                    free_bytes: 120 * gib,
                 },
                 existing_bidx_bytes: 0,
             },
         ];
         let err = evaluate_chain_disk_space(100 * gib, &fail_second_mount).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("2x chain size"), "got: {msg}");
+        assert!(msg.contains("1.3x chain size"), "got: {msg}");
         assert!(msg.contains("/mnt/slow/out"), "got: {msg}");
     }
 

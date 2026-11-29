@@ -476,15 +476,27 @@ struct RecentUtxoCache {
 
 impl RecentUtxoCache {
     fn new(budget_bytes: usize) -> Self {
+        let max_entries = max_entries_for(budget_bytes);
+        // Reserve `max_entries` virtual address space once up front (`mmap`
+        // `MAP_ANONYMOUS` reserves virtual memory lazily with 0 KiB `VmRSS`
+        // until pages are touched). This guarantees `insert_hashed` and
+        // `grow_budget` NEVER call `realloc` on multi-GiB `CacheEntry` slabs
+        // (eliminating the ~8–16 GiB old+new buffer RSS spikes that previously
+        // tripped the soft watchdog in a sawtooth loop around height 813k).
+        let entries = if max_entries > 0 {
+            Vec::with_capacity(max_entries)
+        } else {
+            Vec::new()
+        };
         Self {
-            entries: Vec::new(),
+            entries,
             buckets: Vec::new(),
             len: 0,
             ring_head: 0,
             ring_tail: 0,
             budget_bytes,
             max_budget_bytes: budget_bytes,
-            max_entries: max_entries_for(budget_bytes),
+            max_entries,
             hits: 0,
             misses: 0,
         }
@@ -685,6 +697,34 @@ impl RecentUtxoCache {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn madvise_spare_capacity(entries: &mut Vec<CacheEntry>) {
+        let len = entries.len();
+        let cap = entries.capacity();
+        if cap <= len {
+            return;
+        }
+        let page = 4096usize;
+        let base = unsafe { entries.as_mut_ptr().add(len) as usize };
+        let end = unsafe { entries.as_mut_ptr().add(cap) as usize };
+        let aligned_start = (base + page - 1) & !(page - 1);
+        let aligned_end = end & !(page - 1);
+        if aligned_end > aligned_start {
+            // SAFETY: `[aligned_start .. aligned_end)` lies strictly inside
+            // `entries`'s uninitialized spare capacity (`[len .. cap)`) and is
+            // 4 KiB page-aligned. `MADV_DONTNEED` releases physical RAM pages
+            // (`VmRSS`) immediately while preserving the virtual reservation so
+            // subsequent `grow_budget` + `push` never triggers `realloc`.
+            unsafe {
+                libc::madvise(
+                    aligned_start as *mut libc::c_void,
+                    aligned_end - aligned_start,
+                    libc::MADV_DONTNEED,
+                );
+            }
+        }
+    }
+
     /// Evict the live entry sitting at `slot` in place, overwrite it with
     /// `(key, val)`, advance `ring_head`/`ring_tail` to the next ring slot,
     /// and return the evicted `(victim_key, victim_val)`.
@@ -765,13 +805,11 @@ impl RecentUtxoCache {
                     self.compact_and_rehash(btarget);
                 } else {
                     if self.entries.len() == self.entries.capacity() {
-                        // Grow in bounded steps (at most 4M entries ≈ 336 MiB)
-                        // clamped strictly to `max_entries` so `Vec` doubling
-                        // never overshoots the byte budget.
-                        let cur = self.entries.capacity();
-                        let step = cur.clamp(64, 1 << 22);
-                        let next_cap = cur.saturating_add(step).min(self.max_entries);
-                        self.entries.reserve_exact(next_cap - self.entries.len());
+                        // Only reached if `release_if_empty` (`flush`) cleared
+                        // the initial virtual reservation and the cache is
+                        // subsequently reused. Reserve `max_budget_bytes` once.
+                        let full_cap = max_entries_for(self.max_budget_bytes).max(self.max_entries);
+                        self.entries.reserve_exact(full_cap - self.entries.len());
                     }
                     let slot = self.entries.len() as u32;
                     self.entries.push(CacheEntry::new(key, val));
@@ -915,13 +953,22 @@ impl RecentUtxoCache {
         }
 
         if self.len == 0 {
-            self.entries = Vec::new();
+            self.entries.clear();
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            Self::madvise_spare_capacity(&mut self.entries);
             self.ring_head = 0;
             self.ring_tail = 0;
             return;
         }
 
         self.compact_and_rehash(self.len);
+        // Release physical pages (`VmRSS`) in `[len .. capacity)` via
+        // `MADV_DONTNEED` rather than `shrink_to` (`mremap`), keeping the
+        // virtual reservation intact so `grow_budget` never triggers `realloc`
+        // (old + new multi-GiB slabs coexisting in `VmRSS`).
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        Self::madvise_spare_capacity(&mut self.entries);
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         self.entries.shrink_to(self.max_entries);
     }
 
@@ -2521,7 +2568,7 @@ impl UtxoStore {
     ///
     /// Returns the bytes of cache capacity removed, so a caller can log the
     /// effect.
-    pub fn relieve_pressure(&self) -> usize {
+    pub fn relieve_pressure(&self) -> Result<usize, UtxoError> {
         use bidx_core::mem::{SHED_DENOM, SHED_NUM};
         let mut freed = 0usize;
         if let Some(ref recent) = self.recent {
@@ -2531,7 +2578,7 @@ impl UtxoStore {
                 // into a state where it holds nothing yet reports as enabled.
                 (c.budget_bytes / SHED_DENOM * SHED_NUM).max(CACHE_ENTRY_COST)
             };
-            let _ = self.evict_recent_to(max_entries_for(target));
+            self.evict_recent_to(max_entries_for(target))?;
             let mut c = recent.lock();
             let before = c.budget_bytes;
             if target < before {
@@ -2558,7 +2605,7 @@ impl UtxoStore {
             // reflects the relief immediately.
             bidx_core::trim_allocator();
         }
-        freed
+        Ok(freed)
     }
 
     /// Grow previously shed cache budgets back toward their initial planned
@@ -4146,8 +4193,14 @@ mod tests {
         assert_eq!(c2.len(), 1);
         c2.set_budget(0);
         assert_eq!(c2.len(), 0);
-        assert_eq!(c2.entries.capacity(), 0);
+        assert_eq!(c2.entries.len(), 0);
+        assert_eq!(c2.entries.capacity(), 4);
         assert_eq!(c2.buckets.capacity(), 0);
+        c2.release_if_empty();
+        assert_eq!(c2.entries.capacity(), 0);
+        // Also cover `madvise_spare_capacity` early-return when `cap == len == 0`.
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        RecentUtxoCache::madvise_spare_capacity(&mut c2.entries);
     }
 
     #[test]
@@ -4230,7 +4283,9 @@ mod tests {
         assert_eq!(c.remove(&make_k(20)).unwrap().value_sat, 20); // unlink tail
         c.set_budget(64 * CACHE_ENTRY_COST);
         assert_eq!(c.len(), 18);
-        assert!(c.entries.capacity() <= 64);
+        assert_eq!(c.entries.len(), 18);
+        assert_eq!(c.max_entries, 64);
+        assert_eq!(c.entries.capacity(), 128);
 
         // Case B: rebuild a fresh cache, delete slot 0 and odd slots, refill out
         // of physical order so `head` and `tail` sit past dead slots, then
@@ -4267,9 +4322,10 @@ mod tests {
         }
         assert_eq!(c.len(), 30);
         assert_eq!(c.entries.len(), 30);
-        assert!(c.entries.capacity() <= 30);
+        assert_eq!(c.max_entries, 30);
+        assert_eq!(c.entries.capacity(), 128);
         assert!(
-            c.entries.capacity() * std::mem::size_of::<CacheEntry>()
+            c.entries.len() * std::mem::size_of::<CacheEntry>()
                 + c.buckets.capacity() * std::mem::size_of::<u64>()
                 <= 30 * CACHE_ENTRY_COST
         );
@@ -4365,7 +4421,7 @@ mod tests {
         assert_eq!(db.reclaim_headroom(0), 0);
         assert_eq!(db.reclaim_headroom(1 << 30), 0);
 
-        let freed = db.relieve_pressure();
+        let freed = db.relieve_pressure().unwrap();
         // Recent cache trimmed 25% (64 MiB -> 48 MiB) plus block cache trimmed
         // 25% (256 MiB -> 192 MiB) = 80 MiB.
         assert_eq!(freed, (16 << 20) + (64 << 20));
@@ -4376,7 +4432,7 @@ mod tests {
         assert!(after.bytes <= after.budget_bytes);
 
         // A second call trims another 25%: recent 48->36 MiB, block 192->144 MiB.
-        let freed2 = db.relieve_pressure();
+        let freed2 = db.relieve_pressure().unwrap();
         assert_eq!(freed2, (12 << 20) + (48 << 20));
         assert_eq!(db.block_cache_capacity(), 144 << 20);
         assert_eq!(db.cache_stats().unwrap().budget_bytes, 36 << 20);
@@ -4411,7 +4467,11 @@ mod tests {
         // Open with both caches at their minimum floor (64 MiB block cache,
         // 1-entry recent cache) so `relieve_pressure` stops immediately at 0.
         let db = UtxoStore::open_tuned(&dir, 64 << 20, CACHE_ENTRY_COST).unwrap();
-        assert_eq!(db.relieve_pressure(), 0, "already at both cache floors");
+        assert_eq!(
+            db.relieve_pressure().unwrap(),
+            0,
+            "already at both cache floors"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
