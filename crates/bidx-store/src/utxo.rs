@@ -1420,12 +1420,22 @@ fn apply_write_tuning(opts: &mut Options, bulk: bool, memtable_budget_bytes: usi
 /// Probe whether the running Linux kernel allows `io_uring_setup` (required
 /// before RocksDB can initialize thread-local `io_uring` rings).
 ///
-/// Even when `bidx-store` is compiled with `--features io-uring`, a container
-/// seccomp profile (e.g. Docker's default seccomp on older runtimes) or a
-/// kernel with `kernel.io_uring_disabled = 2` can reject `io_uring_setup`
-/// with `EPERM`/`ENOSYS`. Probing once per process lets `RocksDbIOUringEnable`
-/// and [`rocksdb_io_uring_active`] fall back cleanly to synchronous POSIX I/O
-/// instead of failing mid-run with `NotSupported: ReadAsync`.
+/// Note on RocksDB's weak `RocksDbIOUringEnable` hook: `librocksdb-sys`'s
+/// bundled `build_version.cc` already defines a strong C symbol
+/// `extern "C" bool RocksDbIOUringEnable() { return true; }`, so we must NOT
+/// export a duplicate `#[no_mangle] RocksDbIOUringEnable` from Rust (doing so
+/// fails final binary linking under `lld` with `duplicate symbol:
+/// RocksDbIOUringEnable`).
+///
+/// If a container seccomp profile (e.g. older Docker runtimes) or
+/// `kernel.io_uring_disabled = 2` blocks `io_uring_setup`:
+/// - `PosixRandomAccessFile::MultiRead` calls `CreateIOUring()` -> `nullptr`
+///   and automatically falls back inside RocksDB to synchronous `MultiRead`;
+/// - `PosixRandomAccessFile::ReadAsync` (invoked only when
+///   `ReadOptions::set_async_io(true)` is set) returns `NotSupported("ReadAsync")`.
+/// Probing `SYS_io_uring_setup` once per process in [`rocksdb_io_uring_active`]
+/// lets [`build_utxo_read_options`] leave `async_io` off on restricted kernels
+/// so `ReadAsync` is never called when `io_uring_setup` is blocked.
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 fn kernel_supports_io_uring() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1461,20 +1471,6 @@ fn kernel_supports_io_uring() -> bool {
     })
 }
 
-/// Weak-symbol opt-in hook consulted by RocksDB's `PosixFileSystem::IsIOUringEnabled()`
-/// (`env/fs_posix.cc`) when built with `ROCKSDB_IOURING_PRESENT` (`--features io-uring`).
-///
-/// Without exporting this symbol, `RocksDbIOUringEnable` resolves to `nullptr`
-/// and RocksDB silently leaves `io_uring` disabled even when compiled against
-/// `liburing`. Exporting it here enables RocksDB's `io_uring`-backed
-/// `PosixRandomAccessFile::MultiRead` and `ReadAsync` whenever the running
-/// kernel permits `io_uring_setup`.
-#[cfg(all(feature = "io-uring", target_os = "linux"))]
-#[no_mangle]
-pub extern "C" fn RocksDbIOUringEnable() -> bool {
-    kernel_supports_io_uring()
-}
-
 /// Returns `true` if this binary was compiled with RocksDB `io_uring` support
 /// (`--features io-uring` on Linux) **and** the running kernel permits
 /// `io_uring_setup`.
@@ -1489,16 +1485,26 @@ pub fn rocksdb_io_uring_active() -> bool {
     }
 }
 
-/// Build [`rocksdb::ReadOptions`] for UTXO point/batch lookups and sequential
-/// scans, enabling `async_io` (via `io_uring` `ReadAsync`) only when
-/// `async_io_enabled` is `true` (i.e. [`rocksdb_io_uring_active()`] is `true`).
+/// Build [`rocksdb::ReadOptions`] for UTXO sequential iterator scans,
+/// enabling `async_io` (via `io_uring` `ReadAsync` double-buffered prefetching
+/// in `FilePrefetchBuffer`) only when `async_io_enabled` is `true`.
 ///
-/// When RocksDB is built without `io-uring` (or the kernel blocks
-/// `io_uring_setup`), `PosixRandomAccessFile::ReadAsync` unconditionally
-/// returns `NotSupported("ReadAsync")`. Under `TwoLevelIndexSearch` +
-/// `O_DIRECT`, a sorted `MultiGet` hitting 3+ sequential index partitions
-/// triggers implicit readahead -> `ReadAsync` and aborts the run if `async_io`
-/// is left on.
+/// **Important — `MultiGet` vs. sequential scans in RocksDB 8.10:**
+/// - `batched_multi_get_cf_opt` (`MultiGet`) **already** uses `io_uring`
+///   (`PosixRandomAccessFile::MultiRead` submitting up to 256 `readv` SQEs in a
+///   single `io_uring_submit_and_wait`) whenever RocksDB is compiled with
+///   `--features io-uring` — regardless of `ReadOptions::set_async_io`.
+/// - Setting `set_async_io(true)` on a `MultiGet` over `TwoLevelIndexSearch`
+///   partitions is **unsafe** in RocksDB 8.10: `PartitionedIndexIterator`'s
+///   implicit `FilePrefetchBuffer::ReadAsync` submits an unawaited `Posix_IOHandle`
+///   into the same `thread_local_io_urings_` ring that `MultiRead` then drains
+///   synchronously, causing `MultiRead` to reap the `Posix_IOHandle` CQE as a
+///   `WrappedReadRequest*` (`Bad cqe data from IO uring`) and segfault when
+///   `Poll`/`AbortIO` later tears down the iterator.
+/// - Therefore `batched_multi_get_cf_opt` callers pass `async_io_enabled = false`
+///   (getting full `io_uring` batched `MultiRead` safely), while pure sequential
+///   iterator scans (`for_each_live_utxo`) pass `rocksdb_io_uring_active()` so
+///   `FilePrefetchBuffer` overlaps 4 MiB SST reads via `ReadAsync`.
 #[inline]
 pub(crate) fn build_utxo_read_options(
     verify_checksums: bool,
@@ -2019,20 +2025,20 @@ impl UtxoStore {
     /// CPU cores against the lock-free `HyperClockCache`.
     ///
     /// When compiled with `--features io-uring` on a Linux kernel that permits
-    /// `io_uring_setup` ([`rocksdb_io_uring_active()`]), `async_io` is enabled
-    /// on `ReadOptions` and RocksDB's `PosixRandomAccessFile::MultiRead` /
-    /// `ReadAsync` submit batched SQEs via `io_uring`. Otherwise `async_io` is
-    /// left off to avoid `NotSupported: ReadAsync` on cold partitioned-index
-    /// auto-readahead under `O_DIRECT`.
+    /// `io_uring_setup` ([`rocksdb_io_uring_active()`]), RocksDB's
+    /// `PosixRandomAccessFile::MultiRead` automatically submits batched `readv`
+    /// SQEs via `io_uring` (`io_uring_submit_and_wait`) without setting
+    /// `ReadOptions::set_async_io(true)` (which must remain `false` on
+    /// `MultiGet` to avoid RocksDB 8.10's `thread_local_io_urings_` CQE
+    /// collision between `PartitionedIndexIterator` `ReadAsync` and `MultiRead`).
     fn multi_get_window_misses(
         &self,
         window_misses: &[([u8; 36], u16, u32)],
         sorted_unique: bool,
     ) -> Result<Vec<Option<UtxoValue>>, UtxoError> {
-        let async_io = rocksdb_io_uring_active();
         if window_misses.len() < PARALLEL_MULTIGET_THRESHOLD {
             let cf = self.cf_utxo();
-            let ro = build_utxo_read_options(false, async_io);
+            let ro = build_utxo_read_options(false, false);
             let raw = self.db.batched_multi_get_cf_opt(
                 &cf,
                 window_misses.iter().map(|(k, _, _)| k),
@@ -2051,7 +2057,7 @@ impl UtxoStore {
             .par_chunks(chunk_len)
             .map(|chunk| {
                 let cf = self.cf_utxo();
-                let ro = build_utxo_read_options(false, async_io);
+                let ro = build_utxo_read_options(false, false);
                 let raw = self.db.batched_multi_get_cf_opt(
                     &cf,
                     chunk.iter().map(|(k, _, _)| k),
@@ -2192,7 +2198,7 @@ impl UtxoStore {
             misses.sort_unstable_by_key(|a| a.1);
             let sorted_unique = misses.windows(2).all(|w| w[0].1 < w[1].1);
             let cf = self.cf_utxo();
-            let ro = build_utxo_read_options(self.undo_enabled, rocksdb_io_uring_active());
+            let ro = build_utxo_read_options(self.undo_enabled, false);
             let t0 = std::time::Instant::now();
             let results = self.db.batched_multi_get_cf_opt(
                 &cf,
@@ -5899,14 +5905,16 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
         assert_eq!(inputs2[0].spent_value_sat, 61_000);
         assert_eq!(inputs3[299].spent_value_sat, 1_000 + 60_001 + 299 * 150);
 
-        // 3. Prove `build_utxo_read_options` toggles `async_io` accurately on
-        //    this exact cold partitioned-index SST + O_DIRECT store:
-        //    - When `rocksdb_io_uring_active()` is false (non-`io-uring` build
-        //      or kernel without `io_uring_setup`), forcing `async_io = true`
-        //      reproduces `Not implemented: ReadAsync`.
-        //    - When `rocksdb_io_uring_active()` is true (`--features io-uring`
-        //      on a kernel permitting `io_uring_setup`), `async_io = true`
-        //      succeeds cleanly via `io_uring` `ReadAsync`.
+        // 3. Exercise `for_each_live_utxo` (sequential iterator scan with 4 MiB
+        //    readahead + `async_io = rocksdb_io_uring_active()`) over the cold
+        //    O_DIRECT SST, and verify `build_utxo_read_options` prevents the
+        //    `Not implemented: ReadAsync` failure when `io_uring` is compiled out:
+        //    - `for_each_live_utxo` succeeds under both `--features io-uring`
+        //      (driving `FilePrefetchBuffer` double-buffered `io_uring`
+        //      `ReadAsync`) and default features (synchronous 4 MiB readahead).
+        //    - Without `io-uring` compiled in, forcing `async_io = true` on a
+        //      cold partitioned-index `MultiGet` reproduces `Not implemented:
+        //      ReadAsync` (proving why `MultiGet` must keep `async_io = false`).
         drop(store);
         let cold_store = UtxoStore::open_with(
             &dir,
@@ -5919,39 +5927,43 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
             false,
         )
         .unwrap();
-        let async_ro = build_utxo_read_options(false, true);
-        let probe_keys: Vec<[u8; 36]> = (0..1000u32)
-            .map(|k| {
-                let i = k * 119;
-                let mut txid = [0u8; 32];
-                txid[0..4].copy_from_slice(&(i * 30_000).to_be_bytes());
-                txid[4..8].copy_from_slice(&i.to_le_bytes());
-                make_key(&txid, 0)
+        let mut scanned = 0u64;
+        let total = cold_store
+            .for_each_live_utxo::<UtxoError, _>(|_txid, vout, val| {
+                assert_eq!(vout, 0);
+                assert!(val.value_sat >= 1_000);
+                scanned += 1;
+                Ok(())
             })
-            .collect();
-        let saw_read_async_err = {
+            .expect("for_each_live_utxo must succeed with conditional async_io");
+        assert_eq!(total, u64::from(N_KEYS) - 800);
+        assert_eq!(scanned, total);
+
+        #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+        if dir_supports_direct_io(&dir) {
+            let forced_async_ro = build_utxo_read_options(false, true);
+            let probe_keys: Vec<[u8; 36]> = (0..1000u32)
+                .map(|k| {
+                    let i = k * 119;
+                    let mut txid = [0u8; 32];
+                    txid[0..4].copy_from_slice(&(i * 30_000).to_be_bytes());
+                    txid[4..8].copy_from_slice(&i.to_le_bytes());
+                    make_key(&txid, 0)
+                })
+                .collect();
             let async_results = cold_store.db.batched_multi_get_cf_opt(
                 &cold_store.cf_utxo(),
                 probe_keys.iter(),
                 true,
-                &async_ro,
+                &forced_async_ro,
             );
-            async_results
+            let saw_read_async_err = async_results
                 .iter()
-                .any(|r| matches!(r, Err(e) if e.to_string().contains("ReadAsync")))
-        };
-        if dir_supports_direct_io(&dir) {
-            if rocksdb_io_uring_active() {
-                assert!(
-                    !saw_read_async_err,
-                    "expected cold partitioned-index MultiGet with async_io=true to succeed when io_uring is active"
-                );
-            } else {
-                assert!(
-                    saw_read_async_err,
-                    "expected cold partitioned-index MultiGet with async_io=true on O_DIRECT to reproduce Not implemented: ReadAsync"
-                );
-            }
+                .any(|r| matches!(r, Err(e) if e.to_string().contains("ReadAsync")));
+            assert!(
+                saw_read_async_err,
+                "expected cold partitioned-index MultiGet with forced async_io=true on O_DIRECT to reproduce Not implemented: ReadAsync when built without io-uring"
+            );
         }
 
         drop(cold_store);
@@ -5961,13 +5973,20 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
     #[test]
     fn rocksdb_io_uring_active_and_read_options_builder() {
         // Without the `io-uring` feature (or on non-Linux), `rocksdb_io_uring_active()`
-        // must always be false. With `io-uring` on Linux, it matches the weak
-        // RocksDB hook `RocksDbIOUringEnable()`.
+        // must always be false. With `io-uring` on Linux, it matches the cached
+        // `kernel_supports_io_uring()` probe, and `librocksdb-sys`'s own
+        // `build_version.cc` must provide `RocksDbIOUringEnable() == true`.
         #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
         assert!(!rocksdb_io_uring_active());
 
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
-        assert_eq!(rocksdb_io_uring_active(), RocksDbIOUringEnable());
+        {
+            extern "C" {
+                fn RocksDbIOUringEnable() -> bool;
+            }
+            assert!(unsafe { RocksDbIOUringEnable() });
+            assert_eq!(rocksdb_io_uring_active(), kernel_supports_io_uring());
+        }
 
         // Exercise all four combinations of `(verify_checksums, async_io_enabled)`
         // through real reads so every branch in `build_utxo_read_options` is

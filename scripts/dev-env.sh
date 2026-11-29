@@ -19,16 +19,35 @@
 # Idempotent: safe to source repeatedly. Values you set yourself are kept.
 
 # Must be sourced, not executed, so the exports reach your shell.
-if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
-    echo "dev-env: source this file, do not execute it:" >&2
-    echo "  source scripts/dev-env.sh" >&2
-    exit 1
+# Support both bash (`BASH_SOURCE`) and POSIX `/bin/sh` / `dash` (where
+# `BASH_SOURCE` is unset and sourcing leaves `$0` set to the caller, not
+# `dev-env.sh`).
+if [ -n "${BASH_VERSION:-}" ]; then
+    # shellcheck disable=SC3028,SC3054 # guarded by BASH_VERSION
+    if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+        echo "dev-env: source this file, do not execute it:" >&2
+        echo "  source scripts/dev-env.sh" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC3028,SC3054
+    _dev_env_root="$(
+        cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd
+    )"
+else
+    case "${0##*/}" in
+        dev-env.sh)
+            echo "dev-env: source this file, do not execute it:" >&2
+            echo "  . scripts/dev-env.sh" >&2
+            exit 1
+            ;;
+    esac
+    if [ -f "./Cargo.toml" ] && [ -f "./scripts/build-shim.sh" ]; then
+        _dev_env_root="$(pwd)"
+    else
+        echo "dev-env: under POSIX sh, source this file from the repository root" >&2
+        return 1
+    fi
 fi
-
-# Resolve the repo root from this file's location, so it works from any cwd.
-_dev_env_root="$(
-    cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd
-)"
 
 # --- 1. the bindgen header shim --------------------------------------------
 if [ ! -f "$_dev_env_root/.build-shim/include/stdbool.h" ]; then

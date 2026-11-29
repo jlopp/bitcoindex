@@ -329,6 +329,36 @@ install_binary() {
 }
 
 # --- source build fallback -------------------------------------------------
+detect_libclang_path() {
+    if [ -n "${LIBCLANG_PATH:-}" ] \
+        && [ -n "$(find "$LIBCLANG_PATH" -maxdepth 1 -name 'libclang*.so*' 2>/dev/null | head -1)" ]; then
+        printf '%s' "$LIBCLANG_PATH"
+        return 0
+    fi
+    if command -v ldconfig >/dev/null 2>&1; then
+        _dir="$(
+            ldconfig -p 2>/dev/null \
+                | awk '/libclang(-[0-9.]+)?\.so/ { print $NF; exit }' \
+                | xargs -r dirname 2>/dev/null || true
+        )"
+        if [ -n "$_dir" ] \
+            && [ -n "$(find "$_dir" -maxdepth 1 -name 'libclang*.so*' 2>/dev/null | head -1)" ]; then
+            printf '%s' "$_dir"
+            return 0
+        fi
+    fi
+    for _d in /usr/lib/llvm-*/lib \
+              /usr/lib/"$(uname -m)"-linux-gnu \
+              /usr/lib/aarch64-linux-gnu \
+              /usr/lib64 /usr/local/lib; do
+        if [ -n "$(find "$_d" -maxdepth 1 -name 'libclang*.so*' 2>/dev/null | head -1)" ]; then
+            printf '%s' "$_d"
+            return 0
+        fi
+    done
+    return 1
+}
+
 install_liburing_dev() {
     if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists liburing 2>/dev/null; then
         return 0
@@ -365,9 +395,14 @@ build_from_source() {
             fi
         fi
     fi
+    clone_branch_args=""
+    if [ -n "$VERSION" ]; then
+        clone_branch_args="--branch $VERSION"
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         info "would clone https://github.com/$REPO.git and build with cargo:"
-        printf '  would run: git clone --depth 1 https://github.com/%s.git <tmp>/src\n' "$REPO"
+        printf '  would run: git clone --depth 1%s https://github.com/%s.git <tmp>/src\n' \
+            "${clone_branch_args:+ $clone_branch_args}" "$REPO"
         printf '  would run: ./scripts/build-shim.sh\n'
         if [ -n "$cargo_features" ]; then
             printf '  would run: cargo build --release --locked -p bidx-cli %s\n' "$cargo_features"
@@ -390,13 +425,21 @@ build_from_source() {
     fi
     src="$(mktemp -d)"
     trap 'rm -rf "$src"' EXIT
-    git clone --depth 1 "https://github.com/$REPO.git" "$src/src" \
-        || die "git clone failed"
+    if [ -n "$VERSION" ]; then
+        git clone --depth 1 --branch "$VERSION" "https://github.com/$REPO.git" "$src/src" \
+            || die "git clone failed (ref '$VERSION')"
+    else
+        git clone --depth 1 "https://github.com/$REPO.git" "$src/src" \
+            || die "git clone failed"
+    fi
     ( cd "$src/src" \
         && ./scripts/build-shim.sh \
+        && if _clang_dir="$(detect_libclang_path)"; then
+               export LIBCLANG_PATH="$_clang_dir"
+           fi \
         && export BINDGEN_EXTRA_CLANG_ARGS="-I$PWD/.build-shim/include" \
-        && export CXXFLAGS="-include cstdint" \
-        && if [ -n "$cargo_features" ]; then
+        && export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-include cstdint" \
+        && if [ -n "$cargo_features" ] && grep -q '^io-uring[[:space:]]*=' crates/bidx-cli/Cargo.toml 2>/dev/null; then
                cargo build --release --locked -p bidx-cli --features io-uring
            else
                cargo build --release --locked -p bidx-cli
