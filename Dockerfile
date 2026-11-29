@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         cmake \
         pkg-config \
         libzmq3-dev \
+        liburing-dev \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -47,7 +48,7 @@ RUN set -eux; \
         [ -f "crates/$c/src/lib.rs" ] || echo '' > "crates/$c/src/lib.rs"; \
     done; \
     echo 'fn main() {}' > crates/bidx-cli/src/main.rs; \
-    cargo build --release -p bidx-cli || true
+    cargo build --release -p bidx-cli --features io-uring || true
 
 # Real sources, then the actual build.
 COPY crates ./crates
@@ -64,7 +65,7 @@ RUN set -eux; \
     ./scripts/build-shim.sh /src/.build-shim/include; \
     export BINDGEN_EXTRA_CLANG_ARGS="-I/src/.build-shim/include"; \
     export CXXFLAGS="-include cstdint"; \
-    cargo build --release --locked -p bidx-cli; \
+    cargo build --release --locked -p bidx-cli --features io-uring; \
     cp target/release/bidx /usr/local/bin/bidx
 
 # ---------------------------------------------------------------------------
@@ -81,6 +82,7 @@ LABEL org.opencontainers.image.title="bitcoindex" \
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libzmq5 \
+        liburing2 \
         libstdc++6 \
         curl \
         gnupg \

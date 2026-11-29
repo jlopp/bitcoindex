@@ -12,6 +12,12 @@ description = "bidx command-line interface"
 name = "bidx"
 path = "src/main.rs"
 
+[features]
+default = []
+# Forward RocksDB Linux io_uring support to `bidx-store`.
+# Requires `liburing-dev` (or distro equivalent) at build time on Linux.
+io-uring = ["bidx-store/io-uring"]
+
 [dependencies]
 bidx-core.workspace = true
 bidx-parser.workspace = true

@@ -28,8 +28,9 @@ repository instead.
 brew install jlopp/tap/bitcoindex
 ```
 
-Homebrew on Linux only — the release matrix has no macOS target. `zeromq` is
-pulled in as a dependency so `bidx live` works.
+Homebrew on Linux only — the release matrix has no macOS target. `zeromq` and
+`liburing` are pulled in as dependencies so `bidx live` and RocksDB `io_uring`
+I/O work out of the box.
 
 ## Troubleshooting
 

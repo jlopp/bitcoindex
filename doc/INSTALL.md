@@ -60,6 +60,7 @@ ones you need depends on what you are doing:
 | ClickHouse server | `init-db`, `load`, `migrate`, `serve`, `verify` | Compose stack ships one; `doc/deployment-ops.md` covers it. |
 | `clickhouse-client` | `init-db`, `load`, `migrate`, `verify`, `index rebuild` | The loader **shells out** to it. Not packaged — see below. |
 | `libzmq` (≥ 4.3) | `live` only | The prebuilt binaries link the system lib, not a vendored one. |
+| `liburing` | `parse`, `live`, `bench` | Prebuilt binaries enable RocksDB Linux `io_uring` (`liburing2` on deb, `liburing` on rpm/apk/Homebrew/Nix). Falls back to sync POSIX I/O if the kernel/seccomp disables `io_uring_setup`. |
 
 **`clickhouse-client` is deliberately not a package dependency.** It lives in
 the ClickHouse apt/rpm repositories, not the distro ones, so declaring it would
@@ -98,9 +99,9 @@ The script:
    release `SHA256SUMS`, refusing to install on a mismatch.
 4. Installs the binary — `/usr/local/bin` when writable, via `sudo` for the
    default prefix, falling back to `~/.local/bin`.
-5. Installs `libzmq5` (or `zeromq`) and `clickhouse-client` on a best-effort
-   basis. A failure warns and prints the manual command; it never rolls back
-   the binary.
+5. Installs `libzmq5` (or `zeromq`), `liburing2` (or `liburing`), and
+   `clickhouse-client` on a best-effort basis. A failure warns and prints the
+   manual command; it never rolls back the binary.
 
 ### Flags
 
@@ -111,7 +112,7 @@ The script:
 | `--bindir <dir>` | `<prefix>/bin` | Explicit destination. A non-writable explicit `--bindir` is an error, not a silent relocation. |
 | `--libc <gnu\|musl>` | auto-detected | Override the libc detection. |
 | `--no-deps` | off | Install nothing else; just the binary. |
-| `--no-clickhouse` | off | Install `libzmq5` but skip `clickhouse-client`. |
+| `--no-clickhouse` | off | Install `libzmq5` / `liburing2` but skip `clickhouse-client`. |
 | `--from-source` | off | Clone and `cargo build` instead of downloading. |
 | `--dry-run` | off | Print the resolved plan and every command, change nothing. |
 | `--yes`, `-y` | off | Do not prompt before installing system packages. |
@@ -202,7 +203,7 @@ Every release attaches `bitcoindex` packages for amd64/arm64.
 | `/etc/bidx/bidx.toml` | Default serving config, marked as a config file so upgrades never clobber your edits. |
 | `/usr/lib/systemd/system/bidx-serve.service` | Hardened unit for `bidx serve` (not present in the Alpine `.apk`, which has no systemd). |
 
-Runtime dependency: `libzmq5` on deb, `zeromq` on rpm and apk.
+Runtime dependencies: `libzmq5` + `liburing2` on deb, `zeromq` + `liburing` on rpm and apk.
 
 ### Install the .deb directly
 
@@ -271,8 +272,9 @@ This needs the `jlopp/homebrew-tap` repository to exist (Homebrew requires a
 repository literally named `homebrew-tap` under the owner). The release
 pipeline keeps it current automatically — see [below](#how-the-tap-is-updated).
 
-The formula declares `depends_on :linux` (there is no macOS build) and
-`depends_on "zeromq"`, and its `test do` block runs `bidx --version`.
+The formula declares `depends_on :linux` (there is no macOS build),
+`depends_on "zeromq"`, and `depends_on "liburing"`, and its `test do` block
+runs `bidx --version`.
 
 ### How the tap is updated
 
@@ -317,16 +319,18 @@ Two variants, with very different tradeoffs.
 ### From git (works today)
 
 ```bash
-cargo install --git https://github.com/jlopp/bitcoindex --locked --bin bidx
+cargo install --git https://github.com/jlopp/bitcoindex --locked --bin bidx --features io-uring
 ```
 
-This compiles from source, so it needs the full native toolchain and takes
-several minutes. Prefer it when you want a specific commit.
+This compiles from source, so it needs the full native toolchain (including
+`liburing-dev` for `--features io-uring`; omit `--features io-uring` if
+`liburing` is not installed) and takes several minutes. Prefer it when you want
+a specific commit.
 
 ### From crates.io
 
 ```bash
-cargo install bidx-cli     # once published
+cargo install bidx-cli --features io-uring   # once published
 ```
 
 The workspace is configured for this — every crate carries `version`,
@@ -361,9 +365,11 @@ nix develop github:jlopp/bitcoindex
 
 The package is built with `buildRustPackage` and reuses `Cargo.lock` for
 reproducible dependency versions. It supplies `zeromq` so `zmq-sys` does not
-build it from source, sets `LIBCLANG_PATH` for bindgen, and applies the same
-`CXXFLAGS=-include cstdint` workaround as the Dockerfile. It also installs
-`/etc/bidx/bidx.toml` and the systemd unit, matching the `.deb`/`.rpm` layout.
+build it from source, supplies `liburing` and builds `bidx-cli` with
+`--features bidx-cli/io-uring` so RocksDB enables Linux `io_uring`, sets
+`LIBCLANG_PATH` for bindgen, and applies the same `CXXFLAGS=-include cstdint`
+workaround as the Dockerfile. It also installs `/etc/bidx/bidx.toml` and the
+systemd unit, matching the `.deb`/`.rpm` layout.
 
 `doCheck = false`: the test suite needs a live ClickHouse and bitcoind, which
 the Nix sandbox does not provide. Run `cargo test --release --workspace` in
@@ -374,14 +380,18 @@ the Nix sandbox does not provide. Run `cargo test --release --workspace` in
 ## 7. Build from source
 
 Needs a C/C++ toolchain, `libclang` for RocksDB's bindgen step, `cmake`,
-`pkg-config`, and `libzmq` for live mode:
+`pkg-config`, `libzmq` for live mode, and (recommended on Linux) `liburing-dev`
+for RocksDB `io_uring` async/batched I/O:
 
 ```bash
-sudo apt-get install -y build-essential clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev
+sudo apt-get install -y build-essential clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev liburing-dev
 
 source scripts/dev-env.sh   # sets the workarounds and finds libclang for you
-cargo build --release
+cargo build --release -p bidx-cli --features io-uring
 ```
+
+Omit `--features io-uring` (or run plain `cargo build --release`) if building
+without `liburing-dev`; RocksDB will use synchronous POSIX I/O automatically.
 
 Or by hand:
 
@@ -390,7 +400,7 @@ Or by hand:
 export LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu  # wherever libclang lives
 export BINDGEN_EXTRA_CLANG_ARGS="-I$PWD/.build-shim/include"
 export CXXFLAGS="-include cstdint"               # rocksdb 8.x transitive <cstdint>
-cargo build --release
+cargo build --release -p bidx-cli --features io-uring
 ```
 
 `target/release/bidx` is the binary. The two exports are the workarounds the
@@ -491,6 +501,7 @@ directories yourself when you want the space back.
 | Symptom | Cause and fix |
 |---------|---------------|
 | `error while loading shared libraries: libzmq.so.5` | The binary links the system libzmq. Install `libzmq5` (deb) / `zeromq` (rpm, apk). Only `live` needs it. |
+| `error while loading shared libraries: liburing.so.2` | Prebuilt binaries link `liburing` for RocksDB `io_uring`. Install `liburing2` (deb) / `liburing` (rpm, apk, Homebrew). |
 | `command not found: clickhouse-client` | Install it from the ClickHouse repo (see [above](#what-you-need-before-you-start)). Needed by `init-db`/`load`/`migrate`/`verify`/`index rebuild`. |
 | `checksum mismatch for bidx-…` | The download was corrupted or tampered with. Re-run; if it persists, verify manually against `SHA256SUMS`. |
 | `download failed … release assets have not finished publishing` | The release exists but its `Release` workflow has not attached the tarballs yet (or it has no build for your target). Wait for the workflow to finish, or re-run with `--version`/`--from-source`. |

@@ -34,6 +34,7 @@ jobs:
             archive: bidx-x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             use_cross: false
+            io_uring: true
           # aarch64 builds natively on the free arm64 hosted runner, mirroring
           # the image workflow. It must not go through `cross`: the `cross`
           # aarch64 image is Ubuntu 16.04 and ships libclang 3.8, which is too
@@ -45,15 +46,20 @@ jobs:
             archive: bidx-aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             use_cross: false
+            io_uring: true
           # The musl target still goes through `cross`, which runs the build
           # inside a per-target container and installs the C/C++ toolchain +
           # libclang + libzmq the native deps need (see Cross.toml). A plain
           # musl-tools install cannot build RocksDB or libzmq, and the musl
           # cross image is Ubuntu 20.04 with a new enough libclang.
+          # Note: Ubuntu 20.04's liburing-dev is built against glibc, so linking
+          # it into a static musl binary fails; keep io-uring on the glibc
+          # targets (which also back the .deb/.rpm/.apk/Homebrew/Docker installs).
           - target: x86_64-unknown-linux-musl
             archive: bidx-x86_64-unknown-linux-musl
             runner: ubuntu-latest
             use_cross: true
+            io_uring: false
     steps:
       - uses: actions/checkout@v7
 
@@ -64,7 +70,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev
+            clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev liburing-dev
 
       - name: Install Rust toolchain + target
         uses: dtolnay/rust-toolchain@stable
@@ -106,10 +112,14 @@ jobs:
           CARGO_ENCODED_RUSTFLAGS: ""
           RUSTFLAGS: ""
         run: |
+          FEATURE_ARGS=""
+          if [ "${{ matrix.io_uring }}" = "true" ]; then
+            FEATURE_ARGS="--features io-uring"
+          fi
           if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --locked -p bidx-cli --target ${{ matrix.target }}
+            cross build --release --locked -p bidx-cli $FEATURE_ARGS --target ${{ matrix.target }}
           else
-            cargo build --release --locked -p bidx-cli --target ${{ matrix.target }}
+            cargo build --release --locked -p bidx-cli $FEATURE_ARGS --target ${{ matrix.target }}
           fi
           mkdir -p dist
           cp target/${{ matrix.target }}/release/bidx dist/

@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::info;
 
 use crate::interval_stats::{CheckpointReport, IntervalStatsTracker, DEFAULT_STATS_INTERVAL};
 use crate::pipeline::ThreadFileCache;
@@ -343,10 +344,7 @@ impl Drop for CleanupGuard {
 
 pub fn run_bench(cfg: BenchConfig) -> Result<()> {
     if cfg.skip_preflight {
-        tracing::info!(
-            "--skip-preflight: bypassing all startup pre-flight checks \
-             (nofile, disk space)"
-        );
+        info!("--skip-preflight: bypassing all startup pre-flight checks (nofile, disk space)");
     } else {
         crate::preflight::check_and_raise_nofile()?;
     }

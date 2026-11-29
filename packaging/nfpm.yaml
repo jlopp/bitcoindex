@@ -11,10 +11,12 @@
 # staged at `dist/bidx`.
 #
 # Runtime dependencies are per-family: libzmq is `libzmq5` on Debian/Ubuntu and
-# `zeromq` on Fedora/Alpine. `clickhouse-client` is deliberately NOT a package
-# dependency — it lives in the ClickHouse apt/rpm repos, not the distro ones, so
-# declaring it would make the package uninstallable on a clean system. The
-# README and `bidx init-db` explain how to get it.
+# `zeromq` on Fedora/Alpine; liburing is `liburing2` on Debian/Ubuntu and
+# `liburing` on Fedora/Alpine (linked when `bidx-cli` is built with `--features
+# io-uring`). `clickhouse-client` is deliberately NOT a package dependency — it
+# lives in the ClickHouse apt/rpm repos, not the distro ones, so declaring it
+# would make the package uninstallable on a clean system. The README and `bidx
+# init-db` explain how to get it.
 
 name: bitcoindex
 arch: ${NFPM_ARCH}
@@ -57,12 +59,15 @@ overrides:
   deb:
     depends:
       - libzmq5
+      - liburing2
   rpm:
     depends:
       - zeromq
+      - liburing
   apk:
     depends:
       - zeromq
+      - liburing
     # Alpine has no systemd; drop the unit rather than ship a file that
     # nothing will read.
     contents:

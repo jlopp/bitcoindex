@@ -33,7 +33,8 @@ curl -fsSL https://raw.githubusercontent.com/jlopp/bitcoindex/master/scripts/ins
 
 It downloads the matching prebuilt tarball, verifies it against the release
 `SHA256SUMS`, and installs the runtime dependencies — `libzmq5` (needed by
-`bidx live`) and `clickhouse-client` (needed by `init-db`, `load`, `migrate`,
+`bidx live`), `liburing2` (RocksDB `io_uring` support), and `clickhouse-client`
+(needed by `init-db`, `load`, `migrate`,
 `verify`, and `index rebuild`). Use `--no-deps` to skip that step, `--version`
 to pin a release, `--bindir` to choose the destination, `--dry-run` to preview
 without changing anything, and `--from-source` to build with cargo instead. It
@@ -52,15 +53,16 @@ Homebrew, `cargo install`, and Nix.
 
 ## Building the binary
 
-`bidx` links RocksDB (via `librocksdb-sys`, which runs bindgen) and, for live
-mode, the system `libzmq`. Building from source needs a C/C++ toolchain,
-`libclang`, `cmake`, `pkg-config`, and `libzmq3-dev`:
+`bidx` links RocksDB (via `librocksdb-sys`, which runs bindgen), `liburing`
+when built with `--features io-uring` on Linux, and, for live mode, the system
+`libzmq`. Building from source needs a C/C++ toolchain, `libclang`, `cmake`,
+`pkg-config`, `libzmq3-dev`, and (recommended on Linux) `liburing-dev`:
 
 ```bash
-sudo apt-get install -y clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev
+sudo apt-get install -y clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev liburing-dev
 
 source scripts/dev-env.sh                       # sets the workarounds + libclang path
-cargo build --release
+cargo build --release -p bidx-cli --features io-uring
 ```
 
 The `Dockerfile` bakes in both workarounds — it runs `scripts/build-shim.sh`

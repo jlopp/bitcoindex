@@ -30,12 +30,12 @@ jobs:
           fetch-depth: 0
 
       # Same system build deps as the test workflow: bindgen needs libclang,
-      # RocksDB needs cmake, zmq links the system libzmq.
+      # RocksDB needs cmake (+ liburing-dev for io-uring), zmq links the system libzmq.
       - name: Install system build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev
+            clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev liburing-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -51,10 +51,12 @@ jobs:
       # Debug profile: RocksDB + Arrow/Parquet in release with lto=fat is far
       # too slow for a per-PR gate, and the policy is about lines covered, not
       # profile. `--engine llvm` and the rest come from `.tarpaulin.toml`.
+      # Enable `bidx-store/io-uring` so the Linux io_uring code paths are also
+      # compiled and measured under coverage.
       - name: Measure coverage
         run: |
           mkdir -p target/coverage
-          cargo tarpaulin --workspace --out Json --output-dir target/coverage
+          cargo tarpaulin --workspace --features bidx-store/io-uring --out Json --output-dir target/coverage
 
       - name: Enforce 100% on changed files
         env:

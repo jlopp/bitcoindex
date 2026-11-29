@@ -116,9 +116,10 @@ curl -fsSL https://raw.githubusercontent.com/jlopp/bitcoindex/master/scripts/ins
 ```
 
 The installer picks the right prebuilt release for your machine, verifies it
-against the release `SHA256SUMS`, and installs the two runtime dependencies the
-CLI needs — `libzmq5` (for `bidx live`) and `clickhouse-client` (for
-`init-db` / `load` / `migrate` / `verify` / `index rebuild`). Dependency
+against the release `SHA256SUMS`, and installs the runtime dependencies the
+CLI needs — `libzmq5` (for `bidx live`), `liburing2` (for RocksDB `io_uring`),
+and `clickhouse-client` (for `init-db` / `load` / `migrate` / `verify` /
+`index rebuild`). Dependency
 installation is best-effort: if it fails the binary is still installed and the
 manual command is printed. It installs to `/usr/local/bin` when writable
 (using `sudo` if available) and falls back to `~/.local/bin` otherwise.
@@ -142,7 +143,7 @@ Other channels, in brief (full details in [doc/INSTALL.md](doc/INSTALL.md)):
 ```bash
 docker run --rm ghcr.io/jlopp/bitcoindex:latest --help   # container
 brew install jlopp/tap/bitcoindex                        # Homebrew
-cargo install --git https://github.com/jlopp/bitcoindex --locked --bin bidx
+cargo install --git https://github.com/jlopp/bitcoindex --locked --bin bidx --features io-uring
 nix profile install github:jlopp/bitcoindex              # Nix
 ```
 
@@ -153,14 +154,18 @@ to each `v*` release.
 
 ## Build
 
-Requires a C toolchain and clang headers for RocksDB's bindgen step. Source the
-dev environment helper, which sets the required workarounds and locates
-libclang for you:
+Requires a C toolchain and clang headers for RocksDB's bindgen step (plus
+`liburing-dev` on Linux to enable RocksDB `io_uring` via `--features io-uring`).
+Source the dev environment helper, which sets the required workarounds and
+locates libclang for you:
 
 ```bash
 source scripts/dev-env.sh
-cargo build --release
+cargo build --release -p bidx-cli --features io-uring
 ```
+
+Omit `--features io-uring` (or run plain `cargo build --release`) if
+`liburing-dev` is not installed.
 
 By hand, that is (`.build-shim/include` holds gcc's copies of the C standard
 headers):
@@ -170,7 +175,7 @@ headers):
 export LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu       # wherever libclang lives
 export BINDGEN_EXTRA_CLANG_ARGS="-I$PWD/.build-shim/include"
 export CXXFLAGS="-include cstdint"
-cargo build --release
+cargo build --release -p bidx-cli --features io-uring
 ```
 
 `.build-shim/` is machine-specific and gitignored — the `Dockerfile` and the

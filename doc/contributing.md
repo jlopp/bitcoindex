@@ -17,10 +17,11 @@ the pull-request flow for `bitcoindex`.
 ## Dev setup
 
 The build needs a C/C++ toolchain and `libclang` for RocksDB's bindgen step,
-plus the system `libzmq` for live mode:
+plus the system `libzmq` for live mode and `liburing-dev` for RocksDB Linux
+`io_uring` support:
 
 ```bash
-sudo apt-get install -y clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev
+sudo apt-get install -y clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev liburing-dev
 ```
 
 Then source the dev environment helper, which sets the three workarounds the
@@ -28,8 +29,10 @@ build needs and detects where libclang actually lives on your machine:
 
 ```bash
 source scripts/dev-env.sh
-cargo build --release
+cargo build --release -p bidx-cli --features io-uring
 ```
+
+(Omit `--features io-uring` to build without `liburing-dev`.)
 
 That is equivalent to doing it by hand:
 
@@ -38,7 +41,7 @@ That is equivalent to doing it by hand:
 export LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu  # wherever libclang lives
 export BINDGEN_EXTRA_CLANG_ARGS="-I$PWD/.build-shim/include"
 export CXXFLAGS="-include cstdint"               # rocksdb 8.x transitive <cstdint>
-cargo build --release
+cargo build --release -p bidx-cli --features io-uring
 ```
 
 `scripts/dev-env.sh` is idempotent and keeps any values you set yourself. Note

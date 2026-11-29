@@ -28,6 +28,8 @@ jobs:
       #     that bindgen needs to parse RocksDB's public C headers.
       #   libzmq3-dev — the `zmq` crate links the system libzmq via pkg-config
       #     (we don't enable its `vendored` feature).
+      #   liburing-dev — enables RocksDB's Linux `io-uring` feature (tested in
+      #     addition to the default build).
       #   cmake — rocksdb-sys build.
       - name: Install system build dependencies
         run: |
@@ -38,7 +40,8 @@ jobs:
             llvm-dev \
             cmake \
             pkg-config \
-            libzmq3-dev
+            libzmq3-dev \
+            liburing-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -50,7 +53,12 @@ jobs:
       # heavy to compile in release mode (the workspace sets lto = "fat");
       # debug catches the same correctness issues at a fraction of the
       # compile time. The rust-cache above makes rebuilds incremental.
-      - name: Run test suite
+      - name: Run test suite (default features)
         env:
           RUST_BACKTRACE: 1
         run: cargo test --locked --workspace
+
+      - name: Run bidx-store tests (io-uring feature)
+        env:
+          RUST_BACKTRACE: 1
+        run: cargo test --locked -p bidx-store --features io-uring

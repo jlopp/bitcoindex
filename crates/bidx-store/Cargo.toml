@@ -8,6 +8,13 @@ keywords.workspace = true
 categories.workspace = true
 description = "RocksDB UTXO store and Parquet intermediate writers"
 
+[features]
+default = []
+# Enable RocksDB Linux io_uring support (batched MultiRead + ReadAsync).
+# Requires `liburing-dev` (or distro equivalent) at build time on Linux;
+# no-op on non-Linux targets.
+io-uring = ["rocksdb/io-uring"]
+
 [dependencies]
 bidx-core.workspace = true
 thiserror.workspace = true

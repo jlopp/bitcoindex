@@ -24,8 +24,10 @@ class Bitcoindex < Formula
 
   on_linux do
     # The prebuilt binary links the system libzmq (zmq-sys probes for it
-    # rather than vendoring), so `bidx live` needs it at runtime.
+    # rather than vendoring) and liburing (RocksDB io_uring support), so both
+    # are required at runtime.
     depends_on "zeromq"
+    depends_on "liburing"
   end
 
   on_intel do

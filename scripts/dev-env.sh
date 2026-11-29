@@ -78,7 +78,7 @@ if ! libclang_ok "${LIBCLANG_PATH:-}"; then
         export LIBCLANG_PATH="$_libclang_dir"
     else
         echo "dev-env: could not find libclang; install it, e.g.:" >&2
-        echo "  sudo apt-get install -y clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev" >&2
+        echo "  sudo apt-get install -y clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev liburing-dev" >&2
         echo "  then: export LIBCLANG_PATH=/path/to/dir/containing/libclang.so" >&2
         return 1
     fi
@@ -94,3 +94,8 @@ esac
 echo "dev-env: LIBCLANG_PATH=$LIBCLANG_PATH" >&2
 echo "dev-env: BINDGEN_EXTRA_CLANG_ARGS=$BINDGEN_EXTRA_CLANG_ARGS" >&2
 echo "dev-env: CXXFLAGS=$CXXFLAGS" >&2
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists liburing 2>/dev/null; then
+    echo "dev-env: liburing detected — pass '--features io-uring' (on bidx-cli/bidx-store) for RocksDB io_uring" >&2
+else
+    echo "dev-env: liburing not detected (optional: install liburing-dev and build with --features io-uring)" >&2
+fi

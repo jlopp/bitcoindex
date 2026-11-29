@@ -33,6 +33,9 @@
 
         # `zeromq`: zmq-sys probes for a system libzmq before vendoring, so
         #   supplying it avoids building libzmq (and its libsodium) from source.
+        # `liburing`: librocksdb-sys probes for liburing via pkg-config when
+        #   built with the `io-uring` feature, enabling RocksDB Linux io_uring
+        #   for batched MultiRead and async_io ReadAsync.
         # `zstd`: parquet's `zstd` feature pulls in zstd-sys, and nixpkgs'
         #   rustPlatform cargo setup hook exports ZSTD_SYS_USE_PKG_CONFIG=1.
         #   That forces zstd-sys to probe pkg-config for a system libzstd
@@ -44,6 +47,7 @@
         buildInputs = with pkgs; [
           zeromq
           zstd
+          liburing
         ];
 
         bidx = pkgs.rustPlatform.buildRustPackage {
@@ -63,11 +67,15 @@
           RUSTFLAGS = "";
 
           # Only the two end-user binaries; the other crates are libraries.
+          # Enable `bidx-cli/io-uring` on Linux so RocksDB compiles with
+          # `ROCKSDB_IOURING_PRESENT` against nixpkgs' `liburing`.
           cargoBuildFlags = [
             "-p"
             "bidx-cli"
             "-p"
             "bidx-udf"
+            "--features"
+            "bidx-cli/io-uring"
           ];
 
           # The suite needs a live ClickHouse and bitcoind for the loader and

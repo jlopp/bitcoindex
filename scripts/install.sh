@@ -5,10 +5,11 @@
 #   curl -fsSL https://raw.githubusercontent.com/jlopp/bitcoindex/master/scripts/install.sh | sh
 #
 # Downloads the prebuilt `bidx` binary for this machine from the GitHub
-# release, verifies it against the release SHA256SUMS, and installs the two
-# runtime dependencies the CLI needs:
+# release, verifies it against the release SHA256SUMS, and installs the runtime
+# dependencies the CLI needs:
 #
 #   * libzmq5            - `bidx live` (ZMQ hashblock notifications)
+#   * liburing2          - RocksDB Linux io_uring async/batched I/O
 #   * clickhouse-client  - `bidx init-db` / `load` / `migrate` / `verify` /
 #                          `index rebuild` (the loader shells out to it)
 #
@@ -24,8 +25,8 @@
 #   --prefix <dir>     Install prefix (default: /usr/local)
 #   --bindir <dir>     Where the binary goes (default: <prefix>/bin)
 #   --libc <gnu|musl>  Which Linux build to fetch (default: auto-detected)
-#   --no-deps          Do not install libzmq5 / clickhouse-client
-#   --no-clickhouse    Install libzmq5 but skip clickhouse-client
+#   --no-deps          Do not install libzmq5 / liburing2 / clickhouse-client
+#   --no-clickhouse    Install libzmq5 / liburing2 but skip clickhouse-client
 #   --from-source      Build with cargo instead of downloading a release
 #   --dry-run          Print the plan; change nothing
 #   --yes              Never prompt (assume yes)
@@ -83,6 +84,7 @@ verifies it against the release SHA256SUMS, and installs the runtime
 dependencies the CLI needs:
 
   * libzmq5            - `bidx live` (ZMQ hashblock notifications)
+  * liburing2          - RocksDB Linux io_uring async/batched I/O
   * clickhouse-client  - `bidx init-db` / `load` / `migrate` / `verify` /
                          `index rebuild` (the loader shells out to it)
 
@@ -95,8 +97,8 @@ Flags:
   --prefix <dir>     Install prefix (default: /usr/local)
   --bindir <dir>     Where the binary goes (default: <prefix>/bin)
   --libc <gnu|musl>  Which Linux build to fetch (default: auto-detected)
-  --no-deps          Do not install libzmq5 / clickhouse-client
-  --no-clickhouse    Install libzmq5 but skip clickhouse-client
+  --no-deps          Do not install libzmq5 / liburing2 / clickhouse-client
+  --no-clickhouse    Install libzmq5 / liburing2 but skip clickhouse-client
   --from-source      Build with cargo instead of downloading a release
   --dry-run          Print the plan; change nothing
   -h, --help         Show this help
@@ -199,7 +201,7 @@ confirm_deps() {
     if [ "$ASSUME_YES" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || [ ! -t 0 ]; then
         return 0
     fi
-    printf 'install: install system dependencies (libzmq5, clickhouse-client) with sudo? [Y/n] '
+    printf 'install: install system dependencies (libzmq5, liburing2, clickhouse-client) with sudo? [Y/n] '
     read -r reply || return 0
     case "$reply" in
         [nN]*) return 1 ;;
@@ -225,6 +227,36 @@ install_libzmq() {
 distro's libzmq (>= 4.3) manually - required by 'bidx live'"; return 1 ;;
     esac
     info "installing libzmq ($pkg) - required by 'bidx live'"
+    if case "$pm" in
+           apt) run as_root apt-get update \
+                    && run as_root apt-get install -y --no-install-recommends "$pkg" ;;
+           dnf) run as_root dnf install -y "$pkg" ;;
+           pacman) run as_root pacman -S --noconfirm --needed "$pkg" ;;
+       esac; then
+        return 0
+    fi
+    warn "could not install $pkg; run: sudo $pm install $pkg"
+    return 1
+}
+
+have_liburing() {
+    command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'liburing\.so'
+}
+
+install_liburing() {
+    if have_liburing; then
+        info "liburing already present"
+        return 0
+    fi
+    pm="$(pkg_manager)"
+    case "$pm" in
+        apt) pkg="liburing2" ;;
+        dnf) pkg="liburing" ;;
+        pacman) pkg="liburing" ;;
+        *) warn "cannot auto-install liburing on this distro; install your \
+distro's liburing package manually - required by prebuilt RocksDB io_uring support"; return 1 ;;
+    esac
+    info "installing liburing ($pkg) - required by RocksDB io_uring support"
     if case "$pm" in
            apt) run as_root apt-get update \
                     && run as_root apt-get install -y --no-install-recommends "$pkg" ;;
@@ -297,12 +329,51 @@ install_binary() {
 }
 
 # --- source build fallback -------------------------------------------------
+install_liburing_dev() {
+    if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists liburing 2>/dev/null; then
+        return 0
+    fi
+    pm="$(pkg_manager)"
+    case "$pm" in
+        apt) pkg="liburing-dev" ;;
+        dnf) pkg="liburing-devel" ;;
+        pacman) pkg="liburing" ;;
+        *) return 1 ;;
+    esac
+    info "installing $pkg so RocksDB builds with Linux io_uring enabled"
+    if case "$pm" in
+           apt) run as_root apt-get update \
+                    && run as_root apt-get install -y --no-install-recommends "$pkg" ;;
+           dnf) run as_root dnf install -y "$pkg" ;;
+           pacman) run as_root pacman -S --noconfirm --needed "$pkg" ;;
+       esac; then
+        return 0
+    fi
+    warn "could not install $pkg; building without RocksDB io_uring"
+    return 1
+}
+
 build_from_source() {
+    cargo_features=""
+    if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists liburing 2>/dev/null; then
+        cargo_features="--features io-uring"
+    elif [ "$INSTALL_DEPS" -eq 1 ] && confirm_deps; then
+        if install_liburing_dev; then
+            if [ "$DRY_RUN" -eq 1 ] \
+                || { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists liburing 2>/dev/null; }; then
+                cargo_features="--features io-uring"
+            fi
+        fi
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         info "would clone https://github.com/$REPO.git and build with cargo:"
         printf '  would run: git clone --depth 1 https://github.com/%s.git <tmp>/src\n' "$REPO"
         printf '  would run: ./scripts/build-shim.sh\n'
-        printf '  would run: cargo build --release --locked -p bidx-cli\n'
+        if [ -n "$cargo_features" ]; then
+            printf '  would run: cargo build --release --locked -p bidx-cli %s\n' "$cargo_features"
+        else
+            printf '  would run: cargo build --release --locked -p bidx-cli (install liburing-dev to enable io-uring)\n'
+        fi
         printf '  would run: install -m 0755 <tmp>/src/target/release/bidx %s/bidx\n' "$BINDIR"
         return 0
     fi
@@ -310,8 +381,13 @@ build_from_source() {
 (https://rustup.rs) plus a C/C++ toolchain and libclang"
     command -v git >/dev/null 2>&1 || die "--from-source needs git"
     command -v clang >/dev/null 2>&1 || die "--from-source needs clang/libclang-dev \
-(apt-get install -y clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev)"
-    info "building $REPO from source (this takes several minutes)"
+(apt-get install -y clang libclang-dev llvm-dev cmake pkg-config libzmq3-dev liburing-dev)"
+    if [ -n "$cargo_features" ]; then
+        info "building $REPO from source with RocksDB io_uring enabled (this takes several minutes)"
+    else
+        warn "liburing-dev not found via pkg-config; building without RocksDB io_uring (install liburing-dev for faster NVMe reads)"
+        info "building $REPO from source (this takes several minutes)"
+    fi
     src="$(mktemp -d)"
     trap 'rm -rf "$src"' EXIT
     git clone --depth 1 "https://github.com/$REPO.git" "$src/src" \
@@ -320,7 +396,11 @@ build_from_source() {
         && ./scripts/build-shim.sh \
         && export BINDGEN_EXTRA_CLANG_ARGS="-I$PWD/.build-shim/include" \
         && export CXXFLAGS="-include cstdint" \
-        && cargo build --release --locked -p bidx-cli ) || die "cargo build failed"
+        && if [ -n "$cargo_features" ]; then
+               cargo build --release --locked -p bidx-cli --features io-uring
+           else
+               cargo build --release --locked -p bidx-cli
+           fi ) || die "cargo build failed"
     info "installing to $BINDIR/bidx"
     install_binary "$src/src/target/release/bidx"
 }
@@ -410,6 +490,7 @@ fi
 if [ "$INSTALL_DEPS" -eq 1 ]; then
     if confirm_deps; then
         install_libzmq || true
+        install_liburing || true
         if [ "$INSTALL_CLICKHOUSE" -eq 1 ]; then
             install_clickhouse_client || true
         fi

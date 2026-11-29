@@ -1126,7 +1126,7 @@ fn read_varint(b: &mut &[u8]) -> Option<u64> {
 ///
 /// Resolving up to 32 ready blocks as one unit cancels cross-block spends
 /// directly in `pending` before they ever touch [`RecentUtxoCache`] or
-/// RocksDB, and coalesces RocksDB `batched_multi_get_cf` (with async I/O) and
+/// RocksDB, and coalesces RocksDB `batched_multi_get_cf` and
 /// `WriteBatch` commits into ~16-32x larger key-sorted batches.
 pub const DEFAULT_UTXO_WINDOW_BLOCKS: usize = 32;
 
@@ -1415,6 +1415,103 @@ fn apply_write_tuning(opts: &mut Options, bulk: bool, memtable_budget_bytes: usi
         // NVMe queue the point lookups and blk reads share.
         opts.set_ratelimiter(COMPACTION_RATE_LIMIT_BYTES, 100_000, 10);
     }
+}
+
+/// Probe whether the running Linux kernel allows `io_uring_setup` (required
+/// before RocksDB can initialize thread-local `io_uring` rings).
+///
+/// Even when `bidx-store` is compiled with `--features io-uring`, a container
+/// seccomp profile (e.g. Docker's default seccomp on older runtimes) or a
+/// kernel with `kernel.io_uring_disabled = 2` can reject `io_uring_setup`
+/// with `EPERM`/`ENOSYS`. Probing once per process lets `RocksDbIOUringEnable`
+/// and [`rocksdb_io_uring_active`] fall back cleanly to synchronous POSIX I/O
+/// instead of failing mid-run with `NotSupported: ReadAsync`.
+#[cfg(all(feature = "io-uring", target_os = "linux"))]
+fn kernel_supports_io_uring() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        // `struct io_uring_params` is 120 bytes of zero-initialized fields.
+        // Using `SYS_io_uring_setup` directly avoids an extra Rust crate dep
+        // and exercises the exact syscall `liburing`'s `io_uring_queue_init`
+        // issues.
+        let mut params = [0u8; 120];
+        // SAFETY: `SYS_io_uring_setup` takes `(u32 entries, *mut io_uring_params)`.
+        // Passing a 120-byte zeroed buffer matches the kernel ABI across all
+        // supported Linux architectures; if it succeeds we immediately close
+        // the returned ring fd.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_setup,
+                2u32 as libc::c_uint,
+                params.as_mut_ptr(),
+            )
+        };
+        if fd >= 0 {
+            // coverage-exempt: on runners where seccomp blocks io_uring_setup this branch is skipped
+            unsafe {
+                // SAFETY: `fd` is a valid file descriptor returned by the kernel.
+                libc::close(fd as libc::c_int);
+            }
+            // coverage-exempt: paired with the close above when seccomp blocks io_uring_setup
+            true
+        } else {
+            // coverage-exempt: only reached on kernels/seccomp sandboxes that reject io_uring_setup
+            false
+        }
+    })
+}
+
+/// Weak-symbol opt-in hook consulted by RocksDB's `PosixFileSystem::IsIOUringEnabled()`
+/// (`env/fs_posix.cc`) when built with `ROCKSDB_IOURING_PRESENT` (`--features io-uring`).
+///
+/// Without exporting this symbol, `RocksDbIOUringEnable` resolves to `nullptr`
+/// and RocksDB silently leaves `io_uring` disabled even when compiled against
+/// `liburing`. Exporting it here enables RocksDB's `io_uring`-backed
+/// `PosixRandomAccessFile::MultiRead` and `ReadAsync` whenever the running
+/// kernel permits `io_uring_setup`.
+#[cfg(all(feature = "io-uring", target_os = "linux"))]
+#[no_mangle]
+pub extern "C" fn RocksDbIOUringEnable() -> bool {
+    kernel_supports_io_uring()
+}
+
+/// Returns `true` if this binary was compiled with RocksDB `io_uring` support
+/// (`--features io-uring` on Linux) **and** the running kernel permits
+/// `io_uring_setup`.
+pub fn rocksdb_io_uring_active() -> bool {
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    {
+        kernel_supports_io_uring()
+    }
+    #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Build [`rocksdb::ReadOptions`] for UTXO point/batch lookups and sequential
+/// scans, enabling `async_io` (via `io_uring` `ReadAsync`) only when
+/// `async_io_enabled` is `true` (i.e. [`rocksdb_io_uring_active()`] is `true`).
+///
+/// When RocksDB is built without `io-uring` (or the kernel blocks
+/// `io_uring_setup`), `PosixRandomAccessFile::ReadAsync` unconditionally
+/// returns `NotSupported("ReadAsync")`. Under `TwoLevelIndexSearch` +
+/// `O_DIRECT`, a sorted `MultiGet` hitting 3+ sequential index partitions
+/// triggers implicit readahead -> `ReadAsync` and aborts the run if `async_io`
+/// is left on.
+#[inline]
+pub(crate) fn build_utxo_read_options(
+    verify_checksums: bool,
+    async_io_enabled: bool,
+) -> rocksdb::ReadOptions {
+    let mut ro = rocksdb::ReadOptions::default();
+    if !verify_checksums {
+        ro.set_verify_checksums(false);
+    }
+    if async_io_enabled {
+        ro.set_async_io(true);
+    }
+    ro
 }
 
 /// Probe whether `dir` resides on a filesystem that supports `O_DIRECT`
@@ -1918,18 +2015,24 @@ impl UtxoStore {
 
     /// Execute `batched_multi_get_cf_opt` over a sorted slice of window misses,
     /// splitting large batches across [`PARALLEL_MULTIGET_SHARDS`] Rayon tasks
-    /// so LZ4 block decompression, SST probes, and NVMe async I/O scale across
+    /// so LZ4 block decompression, SST probes, and NVMe I/O scale across
     /// CPU cores against the lock-free `HyperClockCache`.
+    ///
+    /// When compiled with `--features io-uring` on a Linux kernel that permits
+    /// `io_uring_setup` ([`rocksdb_io_uring_active()`]), `async_io` is enabled
+    /// on `ReadOptions` and RocksDB's `PosixRandomAccessFile::MultiRead` /
+    /// `ReadAsync` submit batched SQEs via `io_uring`. Otherwise `async_io` is
+    /// left off to avoid `NotSupported: ReadAsync` on cold partitioned-index
+    /// auto-readahead under `O_DIRECT`.
     fn multi_get_window_misses(
         &self,
         window_misses: &[([u8; 36], u16, u32)],
         sorted_unique: bool,
     ) -> Result<Vec<Option<UtxoValue>>, UtxoError> {
+        let async_io = rocksdb_io_uring_active();
         if window_misses.len() < PARALLEL_MULTIGET_THRESHOLD {
             let cf = self.cf_utxo();
-            let mut ro = rocksdb::ReadOptions::default();
-            ro.set_async_io(true);
-            ro.set_verify_checksums(false);
+            let ro = build_utxo_read_options(false, async_io);
             let raw = self.db.batched_multi_get_cf_opt(
                 &cf,
                 window_misses.iter().map(|(k, _, _)| k),
@@ -1948,9 +2051,7 @@ impl UtxoStore {
             .par_chunks(chunk_len)
             .map(|chunk| {
                 let cf = self.cf_utxo();
-                let mut ro = rocksdb::ReadOptions::default();
-                ro.set_async_io(true);
-                ro.set_verify_checksums(false);
+                let ro = build_utxo_read_options(false, async_io);
                 let raw = self.db.batched_multi_get_cf_opt(
                     &cf,
                     chunk.iter().map(|(k, _, _)| k),
@@ -2091,11 +2192,7 @@ impl UtxoStore {
             misses.sort_unstable_by_key(|a| a.1);
             let sorted_unique = misses.windows(2).all(|w| w[0].1 < w[1].1);
             let cf = self.cf_utxo();
-            let mut ro = rocksdb::ReadOptions::default();
-            ro.set_async_io(true);
-            if !self.undo_enabled {
-                ro.set_verify_checksums(false);
-            }
+            let ro = build_utxo_read_options(self.undo_enabled, rocksdb_io_uring_active());
             let t0 = std::time::Instant::now();
             let results = self.db.batched_multi_get_cf_opt(
                 &cf,
@@ -2312,8 +2409,8 @@ impl UtxoStore {
 
         let mut batch = WriteBatch::default();
 
-        // Pass 2: coalesced key-sorted `batched_multi_get_cf_opt` with async
-        // I/O (fanned out across Rayon shards for large miss waves).
+        // Pass 2: coalesced key-sorted `batched_multi_get_cf_opt`
+        // (fanned out across Rayon shards for large miss waves).
         if !window_misses.is_empty() {
             stats.db_lookups = window_misses.len() as u64;
             window_misses.sort_unstable();
@@ -2386,7 +2483,7 @@ impl UtxoStore {
         F: FnMut(&[u8; 32], u32, &UtxoValue) -> Result<(), E>,
     {
         self.evict_recent_to(0)?;
-        let mut ro = rocksdb::ReadOptions::default();
+        let mut ro = build_utxo_read_options(true, rocksdb_io_uring_active());
         ro.fill_cache(false);
         ro.set_readahead_size(4 << 20);
         let iter = self
@@ -5664,5 +5761,243 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
             "/proc/self/nonexistent/bidx"
         )));
         let _ = std::fs::remove_dir_all(&probe_dir);
+    }
+
+    #[test]
+    fn multiget_cold_two_level_index_partitions_does_not_fail_with_read_async() {
+        // Regression test for `Not implemented: ReadAsync`:
+        // Under `TwoLevelIndexSearch` + `O_DIRECT`, if `ReadOptions::set_async_io(true)`
+        // is set on a RocksDB build without `io-uring`, a sorted `MultiGet` that
+        // misses the block cache on 3+ consecutive partitioned index blocks triggers
+        // `PartitionedIndexIterator` implicit auto readahead ->
+        // `FilePrefetchBuffer::TryReadFromCacheAsync` -> `PosixRandomAccessFile::ReadAsync`
+        // -> `NotSupported("ReadAsync")`.
+        //
+        // Write enough keys into an SST so its partitioned index has many 4 KiB
+        // partitions, reopen with a tiny block cache (forcing cold index partition
+        // reads on disk), and exercise both `apply_block_in_place` and
+        // `apply_window_in_place` (both below and above `PARALLEL_MULTIGET_THRESHOLD`).
+        let dir = tmp_path("multiget_read_async_repro");
+        const N_KEYS: u32 = 120_000;
+        {
+            let store = UtxoStore::open_with(
+                &dir,
+                false,
+                false,
+                false,
+                4 << 20, // 4 MiB block cache during load
+                0,
+                DEFAULT_MEMTABLE_BUDGET_BYTES,
+                false,
+            )
+            .unwrap();
+            let mut batch = WriteBatch::default();
+            for i in 0..N_KEYS {
+                let mut txid = [0u8; 32];
+                // Spread keys evenly across the keyspace in sorted order.
+                txid[0..4].copy_from_slice(&(i * 30_000).to_be_bytes());
+                txid[4..8].copy_from_slice(&i.to_le_bytes());
+                let val = UtxoValue {
+                    value_sat: 1_000 + u64::from(i),
+                    script_type: 1,
+                    address_hash: [0x11; 32],
+                    height: 1,
+                };
+                batch.put(make_key(&txid, 0), val.encode());
+            }
+            store.db.write(batch).unwrap();
+            store.db.flush().unwrap();
+            store.db.compact_range(None::<&[u8]>, None::<&[u8]>);
+        }
+
+        // Reopen with a tiny 64 KiB block cache so partitioned index blocks are
+        // cold and sequential index partition reads hit disk via `O_DIRECT`.
+        let store = UtxoStore::open_with(
+            &dir,
+            false,
+            false,
+            false,
+            64 << 10,
+            0,
+            DEFAULT_MEMTABLE_BUDGET_BYTES,
+            false,
+        )
+        .unwrap();
+
+        // 1. Exercise `apply_block_in_place` across keys spanning many consecutive
+        //    index partitions.
+        let mut blk1 = bidx_core::BlockRow {
+            height: 2,
+            ..Default::default()
+        };
+        let mut txs1 = vec![tx_row(2, 0, [0xaa; 32])];
+        let mut inputs1 = Vec::with_capacity(200);
+        for k in 0..200u32 {
+            let i = k * 300; // 0..60_000 in ascending order across SST index partitions
+            let mut prev_txid = [0u8; 32];
+            prev_txid[0..4].copy_from_slice(&(i * 30_000).to_be_bytes());
+            prev_txid[4..8].copy_from_slice(&i.to_le_bytes());
+            inputs1.push(inp_row(2, 0, k, [0xaa; 32], prev_txid, 0, false));
+        }
+        let s1 = store
+            .apply_block_in_place(2, &mut blk1, &mut txs1, &mut inputs1, &[])
+            .expect("apply_block_in_place must not fail with ReadAsync");
+        assert_eq!(s1.missing, 0);
+        assert_eq!(s1.db_lookups, 200);
+        assert_eq!(inputs1[0].spent_value_sat, 1_000);
+        assert_eq!(inputs1[199].spent_value_sat, 1_000 + 199 * 300);
+
+        // 2. Exercise `apply_window_in_place` above `PARALLEL_MULTIGET_THRESHOLD`
+        //    (2 blocks x 300 inputs = 600 DB misses spanning the rest of the SST).
+        let mut blk2 = bidx_core::BlockRow {
+            height: 3,
+            ..Default::default()
+        };
+        let mut txs2 = vec![tx_row(3, 0, [0xbb; 32])];
+        let mut inputs2 = Vec::with_capacity(300);
+        for k in 0..300u32 {
+            let i = 60_000 + k * 150;
+            let mut prev_txid = [0u8; 32];
+            prev_txid[0..4].copy_from_slice(&(i * 30_000).to_be_bytes());
+            prev_txid[4..8].copy_from_slice(&i.to_le_bytes());
+            inputs2.push(inp_row(3, 0, k, [0xbb; 32], prev_txid, 0, false));
+        }
+        let mut blk3 = bidx_core::BlockRow {
+            height: 4,
+            ..Default::default()
+        };
+        let mut txs3 = vec![tx_row(4, 0, [0xcc; 32])];
+        let mut inputs3 = Vec::with_capacity(300);
+        for k in 0..300u32 {
+            let i = 60_001 + k * 150;
+            let mut prev_txid = [0u8; 32];
+            prev_txid[0..4].copy_from_slice(&(i * 30_000).to_be_bytes());
+            prev_txid[4..8].copy_from_slice(&i.to_le_bytes());
+            inputs3.push(inp_row(4, 0, k, [0xcc; 32], prev_txid, 0, false));
+        }
+        let mut window = [
+            WindowBlock {
+                height: 3,
+                block_row: &mut blk2,
+                txs: &mut txs2,
+                inputs: &mut inputs2,
+                outputs: &[],
+            },
+            WindowBlock {
+                height: 4,
+                block_row: &mut blk3,
+                txs: &mut txs3,
+                inputs: &mut inputs3,
+                outputs: &[],
+            },
+        ];
+        let s2 = store
+            .apply_window_in_place(&mut window)
+            .expect("apply_window_in_place must not fail with ReadAsync");
+        assert_eq!(s2.missing, 0);
+        assert_eq!(s2.db_lookups, 600);
+        assert_eq!(inputs2[0].spent_value_sat, 61_000);
+        assert_eq!(inputs3[299].spent_value_sat, 1_000 + 60_001 + 299 * 150);
+
+        // 3. Prove `build_utxo_read_options` toggles `async_io` accurately on
+        //    this exact cold partitioned-index SST + O_DIRECT store:
+        //    - When `rocksdb_io_uring_active()` is false (non-`io-uring` build
+        //      or kernel without `io_uring_setup`), forcing `async_io = true`
+        //      reproduces `Not implemented: ReadAsync`.
+        //    - When `rocksdb_io_uring_active()` is true (`--features io-uring`
+        //      on a kernel permitting `io_uring_setup`), `async_io = true`
+        //      succeeds cleanly via `io_uring` `ReadAsync`.
+        drop(store);
+        let cold_store = UtxoStore::open_with(
+            &dir,
+            false,
+            false,
+            false,
+            64 << 10,
+            0,
+            DEFAULT_MEMTABLE_BUDGET_BYTES,
+            false,
+        )
+        .unwrap();
+        let async_ro = build_utxo_read_options(false, true);
+        let probe_keys: Vec<[u8; 36]> = (0..1000u32)
+            .map(|k| {
+                let i = k * 119;
+                let mut txid = [0u8; 32];
+                txid[0..4].copy_from_slice(&(i * 30_000).to_be_bytes());
+                txid[4..8].copy_from_slice(&i.to_le_bytes());
+                make_key(&txid, 0)
+            })
+            .collect();
+        let saw_read_async_err = {
+            let async_results = cold_store.db.batched_multi_get_cf_opt(
+                &cold_store.cf_utxo(),
+                probe_keys.iter(),
+                true,
+                &async_ro,
+            );
+            async_results
+                .iter()
+                .any(|r| matches!(r, Err(e) if e.to_string().contains("ReadAsync")))
+        };
+        if dir_supports_direct_io(&dir) {
+            if rocksdb_io_uring_active() {
+                assert!(
+                    !saw_read_async_err,
+                    "expected cold partitioned-index MultiGet with async_io=true to succeed when io_uring is active"
+                );
+            } else {
+                assert!(
+                    saw_read_async_err,
+                    "expected cold partitioned-index MultiGet with async_io=true on O_DIRECT to reproduce Not implemented: ReadAsync"
+                );
+            }
+        }
+
+        drop(cold_store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rocksdb_io_uring_active_and_read_options_builder() {
+        // Without the `io-uring` feature (or on non-Linux), `rocksdb_io_uring_active()`
+        // must always be false. With `io-uring` on Linux, it matches the weak
+        // RocksDB hook `RocksDbIOUringEnable()`.
+        #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+        assert!(!rocksdb_io_uring_active());
+
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        assert_eq!(rocksdb_io_uring_active(), RocksDbIOUringEnable());
+
+        // Exercise all four combinations of `(verify_checksums, async_io_enabled)`
+        // through real reads so every branch in `build_utxo_read_options` is
+        // covered and verified against a populated store.
+        let dir = tmp_path("read_opts_builder");
+        let store = UtxoStore::open(&dir).unwrap();
+        let key = make_key(&[0x42; 32], 0);
+        let expected = UtxoValue {
+            value_sat: 12_345,
+            script_type: 2,
+            address_hash: [0x99; 32],
+            height: 7,
+        };
+        let mut batch = WriteBatch::default();
+        batch.put(key, expected.encode());
+        store.db.write(batch).unwrap();
+
+        for verify in [false, true] {
+            for async_io in [false, true] {
+                let ro = build_utxo_read_options(verify, async_io);
+                let got = store
+                    .db
+                    .get_cf_opt(&store.cf_utxo(), key, &ro)
+                    .unwrap()
+                    .and_then(|b| UtxoValue::decode(&b));
+                assert_eq!(got, Some(expected));
+            }
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
