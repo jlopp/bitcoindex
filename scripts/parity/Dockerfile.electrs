@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1.7
+# Pinned Blockstream/electrs image (canonical Esplora REST + Electrum RPC reference).
+
+FROM rust:1-bookworm AS builder
+
+ARG ELECTRS_REV=6cad780be93835b962af735171fae872f9526503
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang \
+        libclang-dev \
+        llvm-dev \
+        cmake \
+        pkg-config \
+        libzmq3-dev \
+        git \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src/electrs
+RUN git init \
+    && git remote add origin https://github.com/Blockstream/electrs.git \
+    && git fetch --depth 1 origin "${ELECTRS_REV}" \
+    && git checkout FETCH_HEAD
+
+# Build without LTO so first-time container builds complete rapidly in CI/dev.
+ENV CARGO_PROFILE_RELEASE_LTO="false" \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16"
+
+RUN cargo build --release --locked --bin electrs \
+    && install -m 0755 target/release/electrs /usr/local/bin/electrs
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libzmq5 \
+        libstdc++6 \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/bin/electrs /usr/local/bin/electrs
+
+RUN mkdir -p /data/electrs
+WORKDIR /data/electrs
+
+EXPOSE 3002 50001
+
+ENTRYPOINT ["/usr/local/bin/electrs"]

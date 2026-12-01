@@ -473,11 +473,17 @@ impl Service {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(100)
             .min(1000);
+        let txs_limit = req
+            .query_param("limit")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(esplora::CHAIN_TXS_PER_PAGE)
+            .min(esplora::CHAIN_TXS_PER_PAGE);
         let (r, f) = match segs.as_slice() {
+            ["blocks"] => (e.blocks(None), Freshness::Tip),
             ["blocks", "tip", "height"] => (e.tip_height(), Freshness::Tip),
             ["blocks", "tip", "hash"] => (e.tip_hash(), Freshness::Tip),
             ["blocks", h] => match h.parse::<u32>() {
-                Ok(n) => (e.block(Some(n), None), Freshness::AtHeight(n)),
+                Ok(n) => (e.blocks(Some(n)), Freshness::AtHeight(n)),
                 Err(_) => (
                     esplora::Response::bad_request("invalid height"),
                     Freshness::NoCache,
@@ -488,6 +494,9 @@ impl Service {
                 let f = height_freshness(r.body.get("height"));
                 (r, f)
             }
+            ["block", hash, "header"] => (e.block_header(hash), Freshness::Tip),
+            ["block", hash, "status"] => (e.block_status(hash), Freshness::Tip),
+            ["block", hash, "txids"] => (e.block_txids(hash), Freshness::Tip),
             ["block-height", h] => match h.parse::<u32>() {
                 Ok(n) => (e.block_hash_at_height(n), Freshness::AtHeight(n)),
                 Err(_) => (
@@ -497,12 +506,28 @@ impl Service {
             },
             ["address", seg] => (e.address(seg), Freshness::Address),
             ["address", seg, "utxo"] => (e.address_utxo(seg, limit), Freshness::Address),
-            ["address", seg, "txs"] => (e.address_txs(seg, limit), Freshness::Address),
+            ["address", seg, "txs"] | ["address", seg, "txs", "chain"] => {
+                (e.address_txs(seg, None, txs_limit), Freshness::Address)
+            }
+            ["address", seg, "txs", "chain", last_seen] => (
+                e.address_txs(seg, Some(last_seen), txs_limit),
+                Freshness::Address,
+            ),
+            ["scripthash", seg] => (e.scripthash(seg), Freshness::Address),
+            ["scripthash", seg, "utxo"] => (e.scripthash_utxo(seg, limit), Freshness::Address),
+            ["scripthash", seg, "txs"] | ["scripthash", seg, "txs", "chain"] => {
+                (e.scripthash_txs(seg, None, txs_limit), Freshness::Address)
+            }
+            ["scripthash", seg, "txs", "chain", last_seen] => (
+                e.scripthash_txs(seg, Some(last_seen), txs_limit),
+                Freshness::Address,
+            ),
             ["tx", txid] => {
                 let r = e.tx(txid);
                 let f = height_freshness(r.body.get("status").and_then(|s| s.get("block_height")));
                 (r, f)
             }
+            ["tx", txid, "status"] => (e.tx_status(txid), Freshness::Tip),
             // Outspends change when a previously unspent output is spent.
             ["tx", txid, "outspends"] => (e.tx_outspends(txid), Freshness::Address),
             ["address-prefix", prefix] => (e.address_prefix(prefix), Freshness::Address),
@@ -549,6 +574,9 @@ impl Service {
 }
 
 fn render_esplora(r: esplora::Response) -> HttpResponse {
+    if let Some(text) = r.text {
+        return HttpResponse::text(r.status, text);
+    }
     let body = serde_json::to_string(&r.body).unwrap_or_else(|_| "{}".to_string());
     HttpResponse::json(r.status, body)
 }
@@ -576,20 +604,17 @@ fn status_class(status: u16) -> &'static str {
 }
 
 fn json_rpc_result(id: serde_json::Value, result: serde_json::Value) -> String {
-    // Serializing a `serde_json::Value` is infallible (the type system admits
-    // no non-serializable variant), so the fallback is defensive only.
-    serde_json::to_string(&serde_json::json!({
+    serde_json::json!({
         "jsonrpc": "2.0", "id": id, "result": result
-    }))
-    .unwrap_or_else(|_| "{}".to_string())
+    })
+    .to_string()
 }
 
 fn json_rpc_error(id: serde_json::Value, code: i32, message: &str) -> String {
-    // See json_rpc_result: Value serialization cannot fail.
-    serde_json::to_string(&serde_json::json!({
+    serde_json::json!({
         "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message }
-    }))
-    .unwrap_or_else(|_| "{}".to_string())
+    })
+    .to_string()
 }
 
 /// Best-effort node tip height via `getblockcount`. Returns `None` on any
@@ -674,31 +699,50 @@ mod tests {
     fn esplora_routes_dispatch() {
         let disp = hex64(0xaa);
         let block = format!(
-            r#"{{"data":[{{"height":5,"hash":"{}","prev_hash":"{}","merkle_root":"{}","time":1,"version":1,"bits":1,"nonce":1,"tx_count":0,"size":1,"weight":1}}],"rows":1}}"#,
+            r#"{{"data":[{{"height":5,"hash":"{}","prev_hash":"{}","merkle_root":"{}","time":1,"version":1,"bits":486604799,"nonce":1,"tx_count":0,"size":1,"weight":1}}],"rows":1}}"#,
             wire(&disp),
             wire(&hex64(0)),
             wire(&hex64(0))
         );
         let svc = service_with(&[
             ("max(height)", r#"{"data":[{"height":5}],"rows":1}"#),
+            ("SELECT time FROM", r#"{"data":[{"time":1}],"rows":1}"#),
             ("FROM bitcoin.blocks", &block),
         ]);
 
-        assert_eq!(
-            svc.handle(&Request::new("GET", "/blocks/tip/height", ""))
-                .body,
-            "5"
-        );
-        assert_eq!(
-            svc.handle(&Request::new("GET", "/blocks/tip/hash", ""))
-                .body,
-            format!("\"{disp}\"")
-        );
+        let tip_h = svc.handle(&Request::new("GET", "/blocks/tip/height", ""));
+        assert_eq!(tip_h.body, "5");
+        assert!(tip_h.content_type.starts_with("text/plain"));
+
+        let tip_hash = svc.handle(&Request::new("GET", "/blocks/tip/hash", ""));
+        assert_eq!(tip_hash.body, disp);
+        assert!(tip_hash.content_type.starts_with("text/plain"));
+
+        let b_list = svc.handle(&Request::new("GET", "/blocks", ""));
+        assert_eq!(b_list.status, 200);
+        assert!(b_list.body.starts_with('['));
+
         let b = svc.handle(&Request::new("GET", "/blocks/5", ""));
         assert_eq!(b.status, 200);
         assert!(b.body.contains("\"height\":5"));
+
         let bh = svc.handle(&Request::new("GET", "/block-height/5", ""));
-        assert_eq!(bh.body, format!("\"{disp}\""));
+        assert_eq!(bh.body, disp);
+        assert!(bh.content_type.starts_with("text/plain"));
+
+        let hdr = svc.handle(&Request::new("GET", &format!("/block/{disp}/header"), ""));
+        assert_eq!(hdr.status, 200);
+        assert_eq!(hdr.body.len(), 160);
+        assert!(hdr.content_type.starts_with("text/plain"));
+
+        let st = svc.handle(&Request::new("GET", &format!("/block/{disp}/status"), ""));
+        assert_eq!(st.status, 200);
+        assert!(st.body.contains("\"in_best_chain\":true"));
+
+        let txs = svc.handle(&Request::new("GET", &format!("/block/{disp}/txids"), ""));
+        assert_eq!(txs.status, 200);
+        assert_eq!(txs.body, "[]");
+
         // Bad height.
         assert_eq!(
             svc.handle(&Request::new("GET", "/blocks/notanumber", ""))
@@ -710,18 +754,22 @@ mod tests {
     }
 
     #[test]
-    fn esplora_address_and_tx_routes_with_limit() {
+    fn esplora_address_scripthash_and_tx_routes_with_limit() {
         let stats = r#"{"data":[{"funded_count":1,"funded_sum":9,"spent_count":0,"spent_sum":0,"history_count":1}],"rows":1}"#;
-        let svc = service_with(&[("FROM bitcoin.address_stats", stats)]);
+        let tx_count = r#"{"data":[{"cnt":1}],"rows":1}"#;
+        let svc = service_with(&[
+            ("FROM bitcoin.address_stats", stats),
+            ("uniqExact", tx_count),
+        ]);
         let r = svc.handle(&Request::new(
             "GET",
             "/address/1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
             "",
         ));
         assert_eq!(r.status, 200);
-        assert!(r.body.contains("\"balance\":9"));
+        assert!(r.body.contains("\"funded_txo_sum\":9"));
 
-        // utxo + txs routes (empty mocks → empty arrays).
+        // utxo + txs + txs/chain + txs/chain/:last_seen routes.
         let r = svc.handle(&Request::new(
             "GET",
             "/address/1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa/utxo?limit=5",
@@ -734,6 +782,57 @@ mod tests {
             "",
         ));
         assert_eq!(r.body, "[]");
+        let r = svc.handle(&Request::new(
+            "GET",
+            "/address/1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa/txs/chain",
+            "",
+        ));
+        assert_eq!(r.body, "[]");
+        let r = svc.handle(&Request::new(
+            "GET",
+            &format!(
+                "/address/1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa/txs/chain/{}",
+                hex64(0x11)
+            ),
+            "",
+        ));
+        assert_eq!(r.body, "[]");
+
+        // /scripthash/* routes.
+        let sh = hex64(0x99);
+        assert_eq!(
+            svc.handle(&Request::new("GET", &format!("/scripthash/{sh}"), ""))
+                .status,
+            200
+        );
+        assert_eq!(
+            svc.handle(&Request::new("GET", &format!("/scripthash/{sh}/utxo"), ""))
+                .body,
+            "[]"
+        );
+        assert_eq!(
+            svc.handle(&Request::new("GET", &format!("/scripthash/{sh}/txs"), ""))
+                .body,
+            "[]"
+        );
+        assert_eq!(
+            svc.handle(&Request::new(
+                "GET",
+                &format!("/scripthash/{sh}/txs/chain"),
+                ""
+            ))
+            .body,
+            "[]"
+        );
+        assert_eq!(
+            svc.handle(&Request::new(
+                "GET",
+                &format!("/scripthash/{sh}/txs/chain/{}", hex64(0x11)),
+                ""
+            ))
+            .body,
+            "[]"
+        );
 
         // address-prefix.
         let svc2 = service_with(&[(
@@ -743,13 +842,20 @@ mod tests {
         let r = svc2.handle(&Request::new("GET", "/address-prefix/bc1q", ""));
         assert_eq!(r.body, "[\"bc1q\"]");
 
-        // tx not found.
+        // tx not found & tx/status unconfirmed.
         let r = svc.handle(&Request::new(
             "GET",
             &format!("/tx/{disp}", disp = hex64(0xbb)),
             "",
         ));
         assert_eq!(r.status, 404);
+        let r_st = svc.handle(&Request::new(
+            "GET",
+            &format!("/tx/{disp}/status", disp = hex64(0xbb)),
+            "",
+        ));
+        assert_eq!(r_st.status, 200);
+        assert_eq!(r_st.body, "{\"confirmed\":false}");
     }
 
     #[test]
@@ -983,7 +1089,7 @@ mod tests {
     #[test]
     fn block_not_found_returns_404() {
         let svc = service_with(&[]);
-        let r = svc.handle(&Request::new("GET", "/blocks/999", ""));
+        let r = svc.handle(&Request::new("GET", "/block-height/999", ""));
         assert_eq!(r.status, 404);
     }
 
@@ -1207,10 +1313,10 @@ mod tests {
     #[test]
     fn errors_and_not_found_are_never_cached() {
         let (svc, mock) = svc_cfg(&[], Config::default());
-        let r = svc.handle(&Request::new("GET", "/blocks/999", ""));
+        let r = svc.handle(&Request::new("GET", "/block-height/999", ""));
         assert_eq!((r.status, r.cache_control), (404, CacheControl::NoStore));
         let n = mock.calls().len();
-        svc.handle(&Request::new("GET", "/blocks/999", ""));
+        svc.handle(&Request::new("GET", "/block-height/999", ""));
         assert!(mock.calls().len() > n, "404 re-queried");
         let r = svc.handle(&Request::new("GET", "/blocks/abc", ""));
         assert_eq!((r.status, r.cache_control), (400, CacheControl::NoStore));
@@ -1219,7 +1325,13 @@ mod tests {
     #[test]
     fn deep_blocks_are_immutable_and_shallow_ones_use_the_tip_ttl() {
         let block = block_row(95);
-        let (svc, _) = svc_cfg(&[("FROM bitcoin.blocks", &block)], Config::default());
+        let (svc, _) = svc_cfg(
+            &[
+                ("SELECT time FROM", r#"{"data":[{"time":1}],"rows":1}"#),
+                ("FROM bitcoin.blocks", &block),
+            ],
+            Config::default(),
+        );
         svc.health.set_indexed_height(Some(100));
         // depth = 100 - 95 + 1 = 6 = confirmations → immutable.
         let r = svc.handle(&Request::new("GET", "/blocks/95", ""));

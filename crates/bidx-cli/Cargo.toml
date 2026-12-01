@@ -42,3 +42,5 @@ libc = "0.2"
 [dev-dependencies]
 arrow.workspace = true
 parquet.workspace = true
+sha2.workspace = true
+hex.workspace = true

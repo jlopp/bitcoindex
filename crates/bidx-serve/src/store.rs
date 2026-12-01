@@ -290,6 +290,12 @@ pub struct UtxoRow {
     pub value_sat: u64,
     #[serde(deserialize_with = "de_u32_str")]
     pub height: u32,
+    #[serde(default, rename = "tx_index", deserialize_with = "de_u32_str")]
+    pub tx_index: u32,
+    #[serde(default)]
+    pub block_hash: String,
+    #[serde(default, rename = "block_time", deserialize_with = "de_u32_str")]
+    pub block_time: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -297,6 +303,8 @@ pub struct HistoryRow {
     pub txid: String,
     #[serde(deserialize_with = "de_u32_str")]
     pub height: u32,
+    #[serde(default, rename = "tx_index", deserialize_with = "de_u32_str")]
+    pub tx_index: u32,
     #[serde(rename = "value_sat", deserialize_with = "de_i64_str")]
     pub value_sat: i64,
     #[serde(deserialize_with = "de_u8_str")]
@@ -308,8 +316,18 @@ pub struct OutspendRow {
     #[serde(rename = "spent_vout", deserialize_with = "de_u32_str")]
     pub spent_vout: u32,
     pub spending_txid: String,
+    #[serde(
+        default,
+        rename = "spending_input_index",
+        deserialize_with = "de_u32_str"
+    )]
+    pub spending_input_index: u32,
     #[serde(deserialize_with = "de_u32_str")]
     pub height: u32,
+    #[serde(default)]
+    pub block_hash: String,
+    #[serde(default, rename = "block_time", deserialize_with = "de_u32_str")]
+    pub block_time: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -319,6 +337,14 @@ pub struct TxRow {
     pub height: u32,
     #[serde(rename = "tx_index", deserialize_with = "de_u32_str")]
     pub tx_index: u32,
+    #[serde(deserialize_with = "de_i32_str")]
+    pub version: i32,
+    #[serde(deserialize_with = "de_u32_str")]
+    pub locktime: u32,
+    #[serde(deserialize_with = "de_u32_str")]
+    pub size: u32,
+    #[serde(deserialize_with = "de_u32_str")]
+    pub weight: u32,
     #[serde(deserialize_with = "de_u64_str")]
     pub fee: u64,
     #[serde(rename = "output_count", deserialize_with = "de_u32_str")]
@@ -364,6 +390,54 @@ impl BlockRow {
         hdr.extend_from_slice(&self.nonce.to_le_bytes());
         Ok(to_hex(&hdr))
     }
+
+    /// Compute difficulty from `bits` (`CompactTarget`), matching `rust-bitcoin` /
+    /// `Blockstream/electrs` `BlockHeader::difficulty_float()`.
+    pub fn difficulty(&self) -> f64 {
+        compact_bits_to_difficulty(self.bits)
+    }
+}
+
+/// Convert compact `nBits` into floating-point PoW difficulty (`max_target / target`),
+/// matching `bitcoin::pow::CompactTarget` / `BlockHeader::difficulty_float()`.
+pub fn compact_bits_to_difficulty(bits: u32) -> f64 {
+    let size = (bits >> 24) as usize;
+    let word = bits & 0x007f_ffff;
+    if word == 0 {
+        return 0.0;
+    }
+    // Expand 256-bit target into big-endian bytes, then convert to f64 the same
+    // way `rust-bitcoin` `Target::to_f64` does (`u128` chunks * 2^128 + low).
+    let mut bytes = [0u8; 32];
+    if size <= 3 {
+        let shifted = word >> (8 * (3 - size));
+        bytes[29] = ((shifted >> 16) & 0xff) as u8;
+        bytes[30] = ((shifted >> 8) & 0xff) as u8;
+        bytes[31] = (shifted & 0xff) as u8;
+    } else if size <= 32 {
+        let start = 32 - size;
+        bytes[start] = ((word >> 16) & 0xff) as u8;
+        if start + 1 < 32 {
+            bytes[start + 1] = ((word >> 8) & 0xff) as u8;
+        }
+        if start + 2 < 32 {
+            bytes[start + 2] = (word & 0xff) as u8;
+        }
+    } else {
+        // Exponent > 32 overflows 256-bit target (saturated max target -> min difficulty).
+        return 0.0;
+    }
+    let hi = u128::from_be_bytes(bytes[0..16].try_into().unwrap_or([0u8; 16]));
+    let lo = u128::from_be_bytes(bytes[16..32].try_into().unwrap_or([0u8; 16]));
+    // 2^128 as f64
+    const TWO_128: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
+    // Mainnet max target (0x1d00ffff) as f64: 0x00ffff * 2^(8 * (0x1d - 3))
+    const TARGET_MAX_F64: f64 = 2.695953529101131e67;
+    let target_f64 = (hi as f64) * TWO_128 + (lo as f64);
+    if target_f64 == 0.0 {
+        return 0.0;
+    }
+    TARGET_MAX_F64 / target_f64
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -384,6 +458,36 @@ pub struct InputDetailRow {
     pub prev_txid: String,
     #[serde(rename = "prev_vout", deserialize_with = "de_u32_str")]
     pub prev_vout: u32,
+    #[serde(deserialize_with = "de_u32_str")]
+    pub sequence: u32,
+    #[serde(rename = "is_coinbase", deserialize_with = "de_u8_str")]
+    pub is_coinbase: u8,
+    #[serde(rename = "spent_value_sat", deserialize_with = "de_u64_str")]
+    pub spent_value_sat: u64,
+    #[serde(rename = "spent_script_type", deserialize_with = "de_u8_str")]
+    pub spent_script_type: u8,
+    pub spent_address_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TimeRow {
+    #[serde(deserialize_with = "de_u32_str")]
+    pub time: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct CountRow {
+    #[serde(rename = "cnt", deserialize_with = "de_u64_str")]
+    pub cnt: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AddressTxPosRow {
+    pub txid: String,
+    #[serde(deserialize_with = "de_u32_str")]
+    pub height: u32,
+    #[serde(rename = "tx_index", deserialize_with = "de_u32_str")]
+    pub tx_index: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -505,7 +609,13 @@ impl Store {
 
     /// Highest indexed block height, or `None` when the index is empty.
     pub fn tip_height(&self) -> Result<Option<u32>, StoreError> {
-        let sql = format!("SELECT max(height) AS height FROM {}.blocks", self.db);
+        // `max(height)` on an empty ClickHouse table returns 0 rather than no rows;
+        // `SELECT height ... ORDER BY height DESC LIMIT 1` returns 0 rows when empty
+        // and the exact tip height (including 0 at genesis) when non-empty.
+        let sql = format!(
+            "SELECT max(height) AS height FROM {}.blocks HAVING count() > 0",
+            self.db
+        );
         let rows: Vec<TipRow> = self.query(&sql)?;
         Ok(rows.into_iter().next().map(|r| r.height))
     }
@@ -519,27 +629,65 @@ impl Store {
             "SELECT sum(funded_count) AS funded_count, sum(funded_sum) AS funded_sum, \
              sum(spent_count) AS spent_count, sum(spent_sum) AS spent_sum, \
              sum(history_count) AS history_count \
-             FROM {}.address_stats WHERE address_hash = {}",
+             FROM {}.address_stats WHERE address_hash = {} HAVING count() > 0",
             self.db,
             Sql::hash(address_hash)
         );
         Ok(self.query::<AddressStatsRow>(&sql)?.into_iter().next())
     }
 
-    /// Unspent outputs for an address, newest first.
+    /// Distinct transaction count touching `address_hash` (matches `Blockstream/electrs`
+    /// `chain_stats.tx_count`, avoiding double-counting self-spends or multi-output txs).
+    pub fn address_tx_count(&self, address_hash: &[u8; 32]) -> Result<u64, StoreError> {
+        let sql = format!(
+            "SELECT uniqExact(txid) AS cnt FROM {}.address_history WHERE address_hash = {}",
+            self.db,
+            Sql::hash(address_hash)
+        );
+        Ok(self
+            .query::<CountRow>(&sql)?
+            .into_iter()
+            .next()
+            .map_or(0, |r| r.cnt))
+    }
+
+    /// Unspent outputs for an address in ascending confirmation order
+    /// `(height ASC, tx_index ASC, output_index ASC)`, enriched with block hash & time.
+    /// Joins `transactions_by_txid` for canonical `tx_index` so UTXOs exported
+    /// via `stream_utxos_by_address` (`tx_index = 0` in `UtxoValue`) still sort
+    /// in exact intra-block transaction order.
     pub fn address_utxos(
         &self,
         address_hash: &[u8; 32],
         limit: u32,
     ) -> Result<Vec<UtxoRow>, StoreError> {
+        // Group `(txid, output_index)` with `HAVING sum(sign) > 0` instead of
+        // `FINAL WHERE sign = 1`. In `CollapsingMergeTree(sign)`, if the `+1`
+        // fund row and `-1` spend row are inserted out-of-order across separate
+        // parts (e.g. `UNION ALL` bulk backfill or concurrent inserts where `-1`
+        // lands before `+1`), `FINAL` retains the trailing `+1` row! Summing
+        // `sign` per `(txid, output_index)` uses the primary index range scan on
+        // `address_hash` and cancels `+1`/`-1` pairs regardless of insert order.
         let sql = format!(
-            "SELECT hex(txid) AS txid, output_index, value_sat, height \
-             FROM {}.utxos_by_address FINAL \
-             WHERE address_hash = {} AND sign = 1 \
-             ORDER BY height DESC LIMIT {}",
-            self.db,
-            Sql::hash(address_hash),
-            limit
+            "SELECT hex(u.txid) AS txid, u.output_index AS output_index, \
+             u.value_sat AS value_sat, u.height AS height, \
+             if(t.tx_index > 0, t.tx_index, u.tx_index) AS tx_index, \
+             hex(b.hash) AS block_hash, b.time AS block_time \
+             FROM ( \
+                 SELECT txid, output_index, \
+                        anyIf(value_sat, sign = 1) AS value_sat, \
+                        anyIf(height, sign = 1) AS height, \
+                        anyIf(tx_index, sign = 1) AS tx_index \
+                 FROM {db}.utxos_by_address \
+                 WHERE address_hash = {addr} \
+                 GROUP BY txid, output_index \
+                 HAVING sum(sign) > 0 \
+             ) AS u \
+             LEFT JOIN {db}.transactions_by_txid AS t ON u.txid = t.txid \
+             LEFT JOIN {db}.blocks AS b ON u.height = b.height \
+             ORDER BY u.height ASC, tx_index ASC, u.output_index ASC LIMIT {limit}",
+            db = self.db,
+            addr = Sql::hash(address_hash),
         );
         self.query(&sql)
     }
@@ -551,7 +699,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<HistoryRow>, StoreError> {
         let sql = format!(
-            "SELECT hex(txid) AS txid, height, value_sat, kind \
+            "SELECT hex(txid) AS txid, height, tx_index, value_sat, kind \
              FROM {}.address_history \
              WHERE address_hash = {} \
              ORDER BY height ASC, tx_index ASC LIMIT {}",
@@ -562,28 +710,70 @@ impl Store {
         self.query(&sql)
     }
 
-    /// Outspends for every output of a transaction.
-    pub fn tx_outspends(&self, txid: &[u8; 32]) -> Result<Vec<OutspendRow>, StoreError> {
+    /// Distinct transactions touching `address_hash`, ordered newest confirmation
+    /// first (`height DESC, tx_index DESC`), optionally paginated after `(cursor_height, cursor_tx_index)`.
+    pub fn address_tx_positions(
+        &self,
+        address_hash: &[u8; 32],
+        after: Option<(u32, u32)>,
+        limit: u32,
+    ) -> Result<Vec<AddressTxPosRow>, StoreError> {
+        let cursor_clause = match after {
+            Some((ch, ci)) => {
+                format!(" AND (height < {ch} OR (height = {ch} AND tx_index < {ci}))")
+            }
+            None => String::new(),
+        };
         let sql = format!(
-            "SELECT spent_vout, hex(spending_txid) AS spending_txid, height \
-             FROM {}.spends_by_spent_outpoint \
-             WHERE spent_txid = {} ORDER BY spent_vout ASC",
-            self.db,
-            Sql::hash(txid)
+            "SELECT hex(any(txid)) AS txid, height, tx_index \
+             FROM {db}.address_history \
+             WHERE address_hash = {addr}{cursor_clause} \
+             GROUP BY height, tx_index \
+             ORDER BY height DESC, tx_index DESC LIMIT {limit}",
+            db = self.db,
+            addr = Sql::hash(address_hash),
         );
         self.query(&sql)
     }
 
-    /// A transaction's confirmation position and fee.
+    /// Outspends for every output of a transaction, enriched with spending input index
+    /// and spending block hash/time.
+    pub fn tx_outspends(&self, txid: &[u8; 32]) -> Result<Vec<OutspendRow>, StoreError> {
+        let sql = format!(
+            "SELECT s.spent_vout AS spent_vout, hex(s.spending_txid) AS spending_txid, \
+             s.spending_input_index AS spending_input_index, s.height AS height, \
+             hex(b.hash) AS block_hash, b.time AS block_time \
+             FROM {db}.spends_by_spent_outpoint AS s \
+             LEFT JOIN {db}.blocks AS b ON s.height = b.height \
+             WHERE s.spent_txid = {txid} ORDER BY s.spent_vout ASC",
+            db = self.db,
+            txid = Sql::hash(txid),
+        );
+        self.query(&sql)
+    }
+
+    /// A transaction's confirmation position, metadata, and fee.
     pub fn tx(&self, txid: &[u8; 32]) -> Result<Option<TxRow>, StoreError> {
         let sql = format!(
-            "SELECT hex(txid) AS txid, height, tx_index, fee, output_count \
-             FROM {}.transactions_by_txid t INNER JOIN {}.transactions x \
+            "SELECT hex(t.txid) AS txid, t.height AS height, t.tx_index AS tx_index, \
+             x.version AS version, x.locktime AS locktime, x.size AS size, \
+             x.weight AS weight, x.fee AS fee, x.output_count AS output_count \
+             FROM {db}.transactions_by_txid t INNER JOIN {db}.transactions x \
              ON t.txid = x.txid AND t.height = x.height AND t.tx_index = x.tx_index \
-             WHERE t.txid = {} LIMIT 1",
-            self.db,
-            self.db,
-            Sql::hash(txid)
+             WHERE t.txid = {txid} LIMIT 1",
+            db = self.db,
+            txid = Sql::hash(txid),
+        );
+        Ok(self.query::<TxRow>(&sql)?.into_iter().next())
+    }
+
+    /// Fetch a transaction directly at a known `(height, tx_index)` position.
+    pub fn tx_at(&self, height: u32, tx_index: u32) -> Result<Option<TxRow>, StoreError> {
+        let sql = format!(
+            "SELECT hex(txid) AS txid, height, tx_index, version, locktime, \
+             size, weight, fee, output_count \
+             FROM {db}.transactions WHERE height = {height} AND tx_index = {tx_index} LIMIT 1",
+            db = self.db,
         );
         Ok(self.query::<TxRow>(&sql)?.into_iter().next())
     }
@@ -597,6 +787,43 @@ impl Store {
             self.db, height
         );
         Ok(self.query::<BlockRow>(&sql)?.into_iter().next())
+    }
+
+    /// Up to `limit` blocks starting at `start_height` descending (`GET /blocks[/:start_height]`).
+    pub fn blocks_from_height(
+        &self,
+        start_height: u32,
+        limit: u32,
+    ) -> Result<Vec<BlockRow>, StoreError> {
+        let sql = format!(
+            "SELECT height, hex(hash) AS hash, hex(prev_hash) AS prev_hash, \
+             hex(merkle_root) AS merkle_root, time, version, bits, nonce, \
+             tx_count, size, weight \
+             FROM {db}.blocks WHERE height <= {start_height} \
+             ORDER BY height DESC LIMIT {limit}",
+            db = self.db,
+        );
+        self.query(&sql)
+    }
+
+    /// Compute Median Time Past (MTP) for a block at `height` over the 11-header
+    /// window `[max(0, height - 10)..=height]`, matching `bitcoind` and `Blockstream/electrs`
+    /// (`height == 0` uses the genesis block timestamp).
+    pub fn block_mediantime(&self, height: u32, block_time: u32) -> Result<u32, StoreError> {
+        if height == 0 {
+            return Ok(block_time);
+        }
+        let low = height.saturating_sub(10);
+        let sql = format!(
+            "SELECT time FROM {db}.blocks WHERE height >= {low} AND height <= {height} ORDER BY height ASC",
+            db = self.db,
+        );
+        let mut times: Vec<u32> = self.query::<TimeRow>(&sql)?.into_iter().map(|r| r.time).collect();
+        if times.is_empty() {
+            return Ok(block_time);
+        }
+        times.sort_unstable();
+        Ok(times[times.len() / 2])
     }
 
     pub fn block_by_hash(&self, hash: &[u8; 32]) -> Result<Option<BlockRow>, StoreError> {
@@ -638,11 +865,11 @@ impl Store {
     /// Address prefix search (Esplora `/address-prefix`).
     pub fn address_prefix(&self, prefix: &str, limit: u32) -> Result<Vec<PrefixRow>, StoreError> {
         let sql = format!(
-            "SELECT address, script_type FROM {}.address_prefix \
-             WHERE startsWith(address, {}) ORDER BY address LIMIT {}",
-            self.db,
-            Sql::like_prefix(prefix),
-            limit
+            "SELECT address, any(script_type) AS script_type FROM {db}.address_prefix \
+             WHERE startsWith(address, {pfx}) \
+             GROUP BY address ORDER BY address LIMIT {limit}",
+            db = self.db,
+            pfx = Sql::like_prefix(prefix),
         );
         self.query(&sql)
     }
@@ -692,7 +919,9 @@ impl Store {
         tx_index: u32,
     ) -> Result<Vec<InputDetailRow>, StoreError> {
         let sql = format!(
-            "SELECT input_index, hex(prev_txid) AS prev_txid, prev_vout \
+            "SELECT input_index, hex(prev_txid) AS prev_txid, prev_vout, \
+             sequence, is_coinbase, spent_value_sat, spent_script_type, \
+             hex(spent_address_hash) AS spent_address_hash \
              FROM {db}.inputs \
              WHERE height = {height} AND tx_index = {tx_index} \
              ORDER BY input_index ASC",
@@ -709,7 +938,9 @@ impl Store {
     pub fn tx_inputs(&self, txid: &[u8; 32]) -> Result<Vec<InputDetailRow>, StoreError> {
         let h = Sql::hash(txid);
         let sql = format!(
-            "SELECT input_index, hex(prev_txid) AS prev_txid, prev_vout \
+            "SELECT input_index, hex(prev_txid) AS prev_txid, prev_vout, \
+             sequence, is_coinbase, spent_value_sat, spent_script_type, \
+             hex(spent_address_hash) AS spent_address_hash \
              FROM {db}.inputs \
              WHERE (height, tx_index) IN \
                (SELECT height, tx_index FROM {db}.transactions_by_txid WHERE txid = {h}) \
@@ -862,47 +1093,86 @@ mod tests {
 
     #[test]
     fn address_utxos_and_history_parse() {
-        let utxo = r#"{"data":[{"txid":"abab","output_index":1,"value_sat":"4200","height":100}],"rows":1}"#;
+        let utxo = r#"{"data":[{"txid":"abab","output_index":1,"value_sat":"4200","height":100,"tx_index":2,"block_hash":"ccdd","block_time":1700000000}],"rows":1}"#;
         let (s, t) = store_with(utxo);
         let rows = s.address_utxos(&[0u8; 32], 50).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].output_index, 1);
         assert_eq!(rows[0].value_sat, 4200);
-        assert!(t.sql().contains("utxos_by_address FINAL"));
-        assert!(t.sql().contains("sign = 1"));
+        assert_eq!(rows[0].tx_index, 2);
+        assert_eq!(rows[0].block_hash, "ccdd");
+        assert_eq!(rows[0].block_time, 1700000000);
+        assert!(t.sql().contains("FROM bitcoin.utxos_by_address"));
+        assert!(t.sql().contains("HAVING sum(sign) > 0"));
+        assert!(t
+            .sql()
+            .contains("ORDER BY u.height ASC, tx_index ASC, u.output_index ASC"));
 
-        let hist = r#"{"data":[{"txid":"cd","height":5,"value_sat":-100,"kind":1}],"rows":1}"#;
+        let hist = r#"{"data":[{"txid":"cd","height":5,"tx_index":1,"value_sat":-100,"kind":1}],"rows":1}"#;
         let (s, t) = store_with(hist);
         let rows = s.address_history(&[0u8; 32], 50).unwrap();
         assert_eq!(rows[0].value_sat, -100);
         assert_eq!(rows[0].kind, 1);
-        assert!(t.sql().contains("ORDER BY height ASC"));
+        assert_eq!(rows[0].tx_index, 1);
+        assert!(t.sql().contains("ORDER BY height ASC, tx_index ASC"));
     }
 
     #[test]
     fn outspends_tx_and_blocks_parse() {
         let (s, _) =
-            store_with(r#"{"data":[{"spent_vout":0,"spending_txid":"ff","height":9}],"rows":1}"#);
+            store_with(r#"{"data":[{"spent_vout":0,"spending_txid":"ff","spending_input_index":1,"height":9,"block_hash":"aa","block_time":100}],"rows":1}"#);
         let r = s.tx_outspends(&[0u8; 32]).unwrap();
         assert_eq!(r[0].spent_vout, 0);
         assert_eq!(r[0].spending_txid, "ff");
+        assert_eq!(r[0].spending_input_index, 1);
 
         let (s, _) = store_with(
-            r#"{"data":[{"txid":"aa","height":1,"tx_index":2,"fee":"150","output_count":2}],"rows":1}"#,
+            r#"{"data":[{"txid":"aa","height":1,"tx_index":2,"version":2,"locktime":0,"size":200,"weight":800,"fee":"150","output_count":2}],"rows":1}"#,
         );
         let tx = s.tx(&[0u8; 32]).unwrap().unwrap();
         assert_eq!(tx.tx_index, 2);
+        assert_eq!(tx.version, 2);
         assert_eq!(tx.fee, 150);
         assert_eq!(tx.output_count, 2);
+        let tx_at = s.tx_at(1, 2).unwrap().unwrap();
+        assert_eq!(tx_at.tx_index, 2);
         // Empty result → None.
         let (s, _) = store_with(r#"{"data":[],"rows":0}"#);
         assert!(s.tx(&[0u8; 32]).unwrap().is_none());
+        assert!(s.tx_at(1, 2).unwrap().is_none());
+        assert_eq!(s.address_tx_count(&[0u8; 32]).unwrap(), 0);
+        assert_eq!(s.block_mediantime(5, 123).unwrap(), 123);
+
+        let (s_cnt, _) = store_with(r#"{"data":[{"cnt":"7"}],"rows":1}"#);
+        assert_eq!(s_cnt.address_tx_count(&[0u8; 32]).unwrap(), 7);
+
+        let (s_pos, t_pos) = store_with(r#"{"data":[{"txid":"aa","height":10,"tx_index":1}],"rows":1}"#);
+        assert_eq!(s_pos.address_tx_positions(&[0u8; 32], None, 25).unwrap().len(), 1);
+        assert!(!t_pos.sql().contains("height <"));
+        assert_eq!(s_pos.address_tx_positions(&[0u8; 32], Some((12, 3)), 25).unwrap().len(), 1);
+        assert!(t_pos.sql().contains("height < 12"));
+
+        let (s_mtp, _) = store_with(r#"{"data":[{"time":30},{"time":10},{"time":20}],"rows":3}"#);
+        assert_eq!(s_mtp.block_mediantime(0, 99).unwrap(), 99);
+        assert_eq!(s_mtp.block_mediantime(2, 99).unwrap(), 20);
 
         let blk = r#"{"data":[{"height":1,"hash":"aa","prev_hash":"bb","merkle_root":"cc","time":123,"version":1,"bits":486604799,"nonce":7,"tx_count":2,"size":500,"weight":1800}],"rows":1}"#;
         let (s, _) = store_with(blk);
         let b = s.block_by_height(1).unwrap().unwrap();
         assert_eq!(b.tx_count, 2);
         assert_eq!(b.weight, 1800);
+        assert!((b.difficulty() - 1.0).abs() < 1e-9);
+        assert_eq!(compact_bits_to_difficulty(0), 0.0);
+        assert_eq!(compact_bits_to_difficulty(0x0180_0000), 0.0);
+        assert_eq!(compact_bits_to_difficulty(0x0100_0001), 0.0);
+        assert!(compact_bits_to_difficulty(0x1b04_04cb) > 0.0);
+        assert!(compact_bits_to_difficulty(0x1d00_ffff) > 0.0);
+        assert!(compact_bits_to_difficulty(0x207f_ffff) > 0.0);
+        assert!(compact_bits_to_difficulty(0x0312_3456) > 0.0);
+        assert!(compact_bits_to_difficulty(0x1f00_0001) > 0.0);
+        assert!(compact_bits_to_difficulty(0x2000_0100) > 0.0);
+        assert_eq!(compact_bits_to_difficulty(0x2101_0000), 0.0);
+        assert_eq!(s.blocks_from_height(5, 10).unwrap().len(), 1);
         let b2 = s.block_by_hash(&[0u8; 32]).unwrap().unwrap();
         assert_eq!(b2.height, 1);
     }
@@ -1011,8 +1281,9 @@ mod tests {
         assert!(!t.sql().contains("AND txid ="));
 
         let ins = format!(
-            r#"{{"data":[{{"input_index":0,"prev_txid":"{}","prev_vout":3}}],"rows":1}}"#,
-            "ef".repeat(32)
+            r#"{{"data":[{{"input_index":0,"prev_txid":"{}","prev_vout":3,"sequence":4294967295,"is_coinbase":0,"spent_value_sat":"100","spent_script_type":2,"spent_address_hash":"{}"}}],"rows":1}}"#,
+            "ef".repeat(32),
+            "ab".repeat(32)
         );
         let (s, t) = store_with(&ins);
         let rows = s.tx_inputs(&[0u8; 32]).unwrap();

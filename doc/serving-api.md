@@ -3,8 +3,9 @@
 `bidx serve` turns the ClickHouse index into a queryable service with three
 surfaces:
 
-- **Esplora-compatible REST** — the API mempool.space and its clients speak.
-- **Electrum JSON-RPC** — the subset Fulcrum/electrs clients use for
+- **Esplora-compatible REST** — aligned with `Blockstream/electrs` (the API
+  Blockstream Explorer, mempool.space, and Esplora wallets speak).
+- **Electrum JSON-RPC** — aligned with `spesmilo/electrumx` and `electrs` for
   confirmed-chain queries.
 - **Ops** — Prometheus `/metrics` and `/healthz` / `/readyz`.
 
@@ -213,28 +214,43 @@ in-process cache but keeps the headers.
 
 ## Esplora REST API
 
-All routes are `GET`. List endpoints accept an optional `?limit=N` query
-parameter (default 100, capped at 1000). Errors are JSON
-(`{"error": "..."}`) with a matching HTTP status.
+All routes are `GET` and follow the `Blockstream/electrs` HTTP specification.
+Scalar routes (`/blocks/tip/height`, `/blocks/tip/hash`, `/block-height/:height`,
+`/block/:hash/header`) return raw `text/plain` without JSON quotes; structured
+routes return `application/json`. Errors are JSON (`{"error": "..."}`) with a
+matching HTTP status.
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/blocks/tip/height` | Tip height as a bare number. |
-| GET | `/blocks/tip/hash` | Tip block hash (display order). |
-| GET | `/blocks/:height` | Block detail by height. |
-| GET | `/block/:hash` | Block detail by hash. |
-| GET | `/block-height/:height` | Block hash at a height. |
-| GET | `/address/:addr` | Confirmed stats + balance. |
-| GET | `/address/:addr/utxo` | Confirmed UTXOs. |
-| GET | `/address/:addr/txs` | Per-transaction net value summaries. |
-| GET | `/tx/:txid` | Transaction detail with vin/vout and status. |
-| GET | `/tx/:txid/outspends` | One entry per output, spent or not. |
-| GET | `/address-prefix/:prefix` | Addresses matching a prefix. |
+| Method | Path | Content-Type | Description |
+|--------|------|--------------|-------------|
+| GET | `/blocks/tip/height` | `text/plain` | Tip height as a plain integer. |
+| GET | `/blocks/tip/hash` | `text/plain` | Tip block hash (64-char lowercase hex, display order). |
+| GET | `/block-height/:height` | `text/plain` | Canonical block hash at `:height`. |
+| GET | `/blocks` | `application/json` | Up to 10 block metadata objects descending from tip. |
+| GET | `/blocks/:start_height` | `application/json` | Up to 10 block metadata objects descending from `:start_height`. |
+| GET | `/block/:hash` | `application/json` | Block metadata object (`id`, `height`, `version`, `timestamp`, `tx_count`, `size`, `weight`, `merkle_root`, `previousblockhash`, `mediantime`, `bits`, `nonce`). |
+| GET | `/block/:hash/header` | `text/plain` | Raw 80-byte block header (160-char hex). |
+| GET | `/block/:hash/status` | `application/json` | `{ "in_best_chain": bool, "height": N, "next_best": "<hash>" \| null }`. |
+| GET | `/block/:hash/txids` | `application/json` | Array of transaction IDs in block order. |
+| GET | `/tx/:txid` | `application/json` | Full transaction detail (`version`, `locktime`, `size`, `weight`, `fee`, `vin`, `vout`, `status`). |
+| GET | `/tx/:txid/status` | `application/json` | `{ "confirmed": bool, "block_height", "block_hash", "block_time" }`. |
+| GET | `/tx/:txid/outspends` | `application/json` | One spend status entry per output in `vout` order. |
+| GET | `/address/:addr` | `application/json` | Confirmed `chain_stats` (distinct `tx_count`) + `mempool_stats`. |
+| GET | `/address/:addr/utxo` | `application/json` | Confirmed UTXOs ordered by `(height ASC, tx_index ASC, vout ASC)`. |
+| GET | `/address/:addr/txs` | `application/json` | Up to 25 full transaction objects ordered newest block first. |
+| GET | `/address/:addr/txs/chain` | `application/json` | First page (up to 25) of confirmed transactions, newest first. |
+| GET | `/address/:addr/txs/chain/:last_seen_txid` | `application/json` | Next page (up to 25) of confirmed transactions older than `:last_seen_txid`. |
+| GET | `/scripthash/:hash` | `application/json` | Confirmed `chain_stats` + `mempool_stats` for raw `SHA256(scriptPubKey)` hex. |
+| GET | `/scripthash/:hash/utxo` | `application/json` | Confirmed UTXOs for raw `SHA256(scriptPubKey)` hex. |
+| GET | `/scripthash/:hash/txs` | `application/json` | Up to 25 full transaction objects for raw `SHA256(scriptPubKey)` hex. |
+| GET | `/scripthash/:hash/txs/chain[/:last_seen_txid]` | `application/json` | Cursor-paginated confirmed transactions for raw `SHA256(scriptPubKey)` hex. |
+| GET | `/address-prefix/:prefix` | `application/json` | Up to 10 addresses matching `:prefix` (lexicographically ordered). |
 
-`:addr` accepts either an address string **or** a 64-char Electrum scripthash
-(display order); both resolve to the stored `(script_type, address_hash)`.
+`/scripthash/:hash/*` expects the forward `SHA256(scriptPubKey)` hex digest
+(matching `Blockstream/electrs` REST), whereas Electrum JSON-RPC methods accept
+the byte-reversed display scripthash. `:addr` in `/address/:addr/*` also accepts
+a 64-char display-order scripthash for convenience.
 
-### Block detail
+### Block detail (`GET /block/:hash`)
 
 ```json
 {
@@ -247,13 +263,16 @@ parameter (default 100, capped at 1000). Errors are JSON
   "weight": 3990,
   "merkle_root": "…",
   "previousblockhash": "…",
+  "mediantime": 1599997000,
   "bits": 386089497,
-  "nonce": 42,
-  "txs": ["…", "…"]
+  "nonce": 42
 }
 ```
 
-### Address stats
+At genesis (`height == 0`), `"previousblockhash"` is `null`. Fetch the block's
+transaction IDs via `GET /block/:hash/txids`.
+
+### Address & scripthash stats (`GET /address/:addr`, `GET /scripthash/:hash`)
 
 ```json
 {
@@ -261,69 +280,126 @@ parameter (default 100, capped at 1000). Errors are JSON
   "chain_stats": {
     "funded_txo_count": 2, "funded_txo_sum": 10000,
     "spent_txo_count": 1,  "spent_txo_sum": 4000,
-    "tx_count": 3
+    "tx_count": 2
   },
   "mempool_stats": { "funded_txo_count": 0, "funded_txo_sum": 0,
-                     "spent_txo_count": 0, "spent_txo_sum": 0, "tx_count": 0 },
-  "balance": 6000
+                     "spent_txo_count": 0, "spent_txo_sum": 0, "tx_count": 0 }
 }
 ```
 
-An unknown address returns 200 with zeroed stats (not 404) — this matches
-Esplora's behaviour and lets clients poll a fresh address. An *invalid* address
-string returns 400.
+`chain_stats.tx_count` counts **distinct transactions** touching the address or
+scripthash (matching `Blockstream/electrs`). An unused valid address returns
+`200` with zeroed stats (not `404`); an invalid address string returns `400`.
 
-### UTXOs
+### UTXOs (`GET /address/:addr/utxo`, `GET /scripthash/:hash/utxo`)
 
 ```json
 [
-  { "txid": "…", "vout": 1, "value": 6000,
-    "status": { "confirmed": true, "block_height": 50 } }
+  {
+    "txid": "…",
+    "vout": 1,
+    "value": 6000,
+    "status": {
+      "confirmed": true,
+      "block_height": 50,
+      "block_hash": "…",
+      "block_time": 1600000000
+    }
+  }
 ]
 ```
 
-### Transaction detail
+### Transaction detail (`GET /tx/:txid`)
 
 ```json
 {
-  "txid": "…", "version": 1, "fee": 1500,
-  "status": { "confirmed": true, "block_height": 100, "block_hash": "…" },
-  "vin":  [ { "txid": "…", "vout": 0, "prevout": null, "is_coinbase": false } ],
-  "vout": [ { "scriptpubkey_address": "…", "value": 5000 } ]
+  "txid": "…",
+  "version": 2,
+  "locktime": 0,
+  "size": 225,
+  "weight": 573,
+  "fee": 1500,
+  "status": {
+    "confirmed": true,
+    "block_height": 100,
+    "block_hash": "…",
+    "block_time": 1600000000
+  },
+  "vin": [
+    {
+      "txid": "…",
+      "vout": 0,
+      "prevout": {
+        "scriptpubkey": "0014…",
+        "scriptpubkey_asm": "OP_0 OP_PUSHBYTES_20 …",
+        "scriptpubkey_type": "v0_p2wpkh",
+        "scriptpubkey_address": "bc1q…",
+        "value": 6500
+      },
+      "scriptsig": "",
+      "scriptsig_asm": "",
+      "is_coinbase": false,
+      "sequence": 4294967293
+    }
+  ],
+  "vout": [
+    {
+      "scriptpubkey": "0014…",
+      "scriptpubkey_asm": "OP_0 OP_PUSHBYTES_20 …",
+      "scriptpubkey_type": "v0_p2wpkh",
+      "scriptpubkey_address": "bc1q…",
+      "value": 5000
+    }
+  ]
 }
 ```
 
-`vout[].scriptpubkey_address` is rendered from the stored `(script_type,
-address_hash)` and is `null` for `OP_RETURN` and unknown scripts.
+Standard output scripts (`p2pkh`, `p2sh`, `v0_p2wpkh`, `v0_p2wsh`, `v1_p2tr`)
+are deterministically reconstructed from `(script_type, address_hash)` on both
+`vout` and `vin[].prevout`. By design, `bitcoindex` omits raw `scriptSig` and
+non-reconstructable `OP_RETURN`/custom script bytes from ClickHouse (see
+[data-model-rationale.md](data-model-rationale.md)).
 
-### Outspends
+### Outspends (`GET /tx/:txid/outspends`)
 
-One entry per output of the transaction, in vout order:
-
-```json
-[ { "spent": true, "txid": "…", "status": { "confirmed": true, "block_height": 101 } },
-  { "spent": false, "txid": null } ]
-```
-
-### Address transactions
-
-History rows are grouped by txid into per-transaction **net value** (positive
-if the address received more than it spent in that transaction):
+One entry per output of the transaction, in `vout` order:
 
 ```json
-[ { "txid": "…", "status": { "confirmed": true, "block_height": 50 }, "value": 6000 } ]
+[
+  {
+    "spent": true,
+    "txid": "…",
+    "vin": 0,
+    "status": {
+      "confirmed": true,
+      "block_height": 101,
+      "block_hash": "…",
+      "block_time": 1600000600
+    }
+  },
+  {
+    "spent": false
+  }
+]
 ```
 
-### Address prefix
+### Address & scripthash transactions (`GET /address/:addr/txs`, `/txs/chain[/:last_seen_txid]`)
+
+Returns up to 25 full transaction objects (same schema as `GET /tx/:txid`)
+ordered **newest block first** (`height DESC`, with intra-block ties ordered by
+`txid` matching `Blockstream/electrs`). Pass the `txid` of the 25th item to
+`/txs/chain/:last_seen_txid` to fetch subsequent pages.
+
+### Address prefix (`GET /address-prefix/:prefix`)
 
 ```json
-["bc1qxyz", "bc1qabc"]
+["bc1qabc", "bc1qxyz"]
 ```
 
-Prefix must be non-empty and at most 64 characters (else 400). Backed by the
-`address_prefix` table, which is populated by `bidx index rebuild address_prefix`
-(the only backfill that needs a Rust renderer; pass `--network` to match the
-chain).
+Prefix must be non-empty and at most 64 characters (else 400). Returns up to 10
+lexicographically ordered addresses from `address_prefix` (populated during
+`bidx load --network <net>`, `bidx index rebuild address_prefix`, and live mode
+`bidx live --ch-live`).
 
 ## Electrum JSON-RPC
 
@@ -361,11 +437,29 @@ Notes:
 
 - `blockchain.block.headers` stops at the first missing height and caps
   `count` at 2016 (the Electrum protocol limit).
-- `blockchain.scripthash.get_history` and `listunspent` cap at 1000 rows.
-- **Status hash** (`subscribe`): computed the Electrum way as
-  `sha256(concat("tx_hash:height:" for each history entry, in block order))`,
+- Unused valid 64-hex scripthashes return `{ "confirmed": 0, "unconfirmed": 0 }`
+  for `get_balance`, `[]` for `get_history` / `listunspent` / `get_mempool`, and
+  `null` for `subscribe` (matching `spesmilo/electrumx` and `electrs`).
+- `blockchain.scripthash.get_history` is deduplicated by transaction and ordered
+  by `(height ASC, tx_index ASC)`. `listunspent` is ordered by
+  `(height ASC, tx_index ASC, tx_pos ASC)`.
+- **Status hash** (`subscribe`): computed per the Electrum specification as
+  `sha256(concat("tx_hash:height:" for each deduplicated history entry in ascending confirmation order))`,
   or `null` for empty history. Without a mempool this is a pure function of
   confirmed history.
+
+## Regtest parity suite
+
+`scripts/parity/run.sh` runs an isolated, deterministic Docker Compose regtest
+stack (`bitcoind`, `ClickHouse`, `Blockstream/electrs`, and `spesmilo/electrumx`)
+alongside `bidx parse`, `bidx load`, `bidx live --ch-live`, and `bidx serve`,
+exercising bulk ingestion, live ZMQ/RPC tip sync, and a 3-block chain
+reorganization while asserting wire-level parity across all Esplora REST and
+Electrum JSON-RPC endpoints:
+
+```bash
+./scripts/parity/run.sh
+```
 
 ## Ops endpoints
 

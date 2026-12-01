@@ -1,0 +1,64 @@
+name: Parity
+
+# Run the deterministic regtest parity suite (`bidx` vs Blockstream/electrs and
+# spesmilo/electrumx) on workflow_dispatch and on PRs touching serving, loader,
+# parser, or live-tracking crates.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/bidx-serve/**"
+      - "crates/bidx-loader/**"
+      - "crates/bidx-live/**"
+      - "crates/bidx-parser/**"
+      - "crates/bidx-cli/**"
+      - "scripts/parity/**"
+      - ".github/workflows/parity.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  regtest-parity:
+    name: regtest parity (electrs + electrumx)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system build dependencies and clickhouse-client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gnupg \
+            clang \
+            libclang-dev \
+            llvm-dev \
+            cmake \
+            pkg-config \
+            libzmq3-dev \
+            liburing-dev
+          curl -fsSL 'https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key' \
+            | sudo gpg --dearmor -o /usr/share/keyrings/clickhouse-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/clickhouse.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clickhouse-client
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run deterministic regtest parity suite
+        env:
+          RUST_BACKTRACE: 1
+        run: ./scripts/parity/run.sh

@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1.7
+# Pinned spesmilo/electrumx image (canonical Electrum JSON-RPC TCP reference).
+
+FROM debian:bookworm-slim
+
+ARG ELECTRUMX_REV=cfbb36ef882ecbb952cb9effe14ae2531185f80d
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        git \
+        python3 \
+        python3-pip \
+        python3-venv \
+        python3-plyvel \
+        libleveldb1d \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv --system-site-packages /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip "setuptools>=77"
+ENV PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /src/electrumx
+RUN git init \
+    && git remote add origin https://github.com/spesmilo/electrumx.git \
+    && git fetch --depth 1 origin "${ELECTRUMX_REV}" \
+    && git checkout FETCH_HEAD \
+    && pip install --no-cache-dir --no-build-isolation .
+
+RUN useradd -r -m -d /data/electrumx electrumx \
+    && chown -R electrumx:electrumx /data/electrumx
+WORKDIR /data/electrumx
+USER electrumx
+
+ENV DB_DIRECTORY=/data/electrumx \
+    DB_ENGINE=leveldb \
+    COIN=Bitcoin \
+    NET=regtest \
+    SERVICES=tcp://0.0.0.0:50002 \
+    PEER_DISCOVERY=off \
+    PEER_ANNOUNCE=0 \
+    COST_SOFT_LIMIT=0 \
+    COST_HARD_LIMIT=0 \
+    MAX_SESSIONS=1000 \
+    INITIAL_CONCURRENT=20 \
+    DAEMON_POLL_INTERVAL_BLOCKS=200 \
+    DAEMON_POLL_INTERVAL_MEMPOOL=500
+
+EXPOSE 50002
+
+ENTRYPOINT ["/opt/venv/bin/electrumx_server"]

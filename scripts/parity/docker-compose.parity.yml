@@ -1,0 +1,128 @@
+# Deterministic regtest parity testing stack.
+#
+# Brings up isolated regtest bitcoind (RPC + ZMQ), ClickHouse 24.8,
+# Blockstream/electrs (HTTP Esplora + Electrum RPC), and spesmilo/electrumx
+# (Electrum TCP JSON-RPC).
+#
+# Driven by `scripts/parity/run.sh`, which also supports plain `docker run`
+# fallback on hosts without the `docker compose` CLI plugin.
+
+name: bidx-parity
+
+services:
+  bitcoind:
+    build:
+      context: .
+      dockerfile: Dockerfile.bitcoind
+    image: bitcoindex/parity-bitcoind:28.1
+    command:
+      - -regtest=1
+      - -server=1
+      - -txindex=1
+      - -datadir=/data/bitcoin
+      - -rpcuser=parity
+      - -rpcpassword=parity
+      - -rpcallowip=0.0.0.0/0
+      - -rpcbind=0.0.0.0:18443
+      - -zmqpubhashblock=tcp://0.0.0.0:28332
+      - -zmqpubhashtx=tcp://0.0.0.0:28333
+      - -fallbackfee=0.00001
+      - -deprecatedrpc=create_bdb
+      - -printtoconsole=1
+    ports:
+      - "127.0.0.1:${BITCOIND_RPC_PORT:-18443}:18443"
+      - "127.0.0.1:${BITCOIND_ZMQ_BLOCK_PORT:-28332}:28332"
+      - "127.0.0.1:${BITCOIND_ZMQ_TX_PORT:-28333}:28333"
+    volumes:
+      - ${PARITY_BITCOIN_DIR:-./.tmp/bitcoin}:/data/bitcoin
+    healthcheck:
+      test:
+        - CMD
+        - bitcoin-cli
+        - -regtest
+        - -rpcuser=parity
+        - -rpcpassword=parity
+        - getblockchaininfo
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    environment:
+      CLICKHOUSE_DB: bitcoin
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-18123}:8123"
+      - "127.0.0.1:${CLICKHOUSE_TCP_PORT:-19000}:9000"
+    volumes:
+      - ${PARITY_OUT_DIR:-./.tmp/out}:/var/lib/clickhouse/user_files/parquet
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  electrs:
+    build:
+      context: .
+      dockerfile: Dockerfile.electrs
+    image: bitcoindex/parity-electrs:6cad780
+    depends_on:
+      bitcoind:
+        condition: service_healthy
+    command:
+      - -v
+      - --network
+      - regtest
+      - --db-dir
+      - /data/electrs
+      - --daemon-dir
+      - /data/bitcoin
+      - --daemon-rpc-addr
+      - bitcoind:18443
+      - --cookie
+      - parity:parity
+      - --http-addr
+      - 0.0.0.0:3002
+      - --electrum-rpc-addr
+      - 0.0.0.0:50001
+      - --zmq-addr
+      - bitcoind:28332
+      - --jsonrpc-import
+      - --address-search
+      - --index-unspendables
+    ports:
+      - "127.0.0.1:${ELECTRS_HTTP_PORT:-3002}:3002"
+      - "127.0.0.1:${ELECTRS_TCP_PORT:-50001}:50001"
+    volumes:
+      - ${PARITY_BITCOIN_DIR:-./.tmp/bitcoin}:/data/bitcoin:ro
+
+  electrumx:
+    build:
+      context: .
+      dockerfile: Dockerfile.electrumx
+    image: bitcoindex/parity-electrumx:cfbb36e
+    depends_on:
+      bitcoind:
+        condition: service_healthy
+    environment:
+      COIN: Bitcoin
+      NET: regtest
+      DAEMON_URL: http://parity:parity@bitcoind:18443/
+      SERVICES: tcp://0.0.0.0:50002
+      DB_DIRECTORY: /data/electrumx
+      DB_ENGINE: leveldb
+      PEER_DISCOVERY: "off"
+      PEER_ANNOUNCE: "0"
+      COST_SOFT_LIMIT: "0"
+      COST_HARD_LIMIT: "0"
+      DAEMON_POLL_INTERVAL_BLOCKS: "200"
+      DAEMON_POLL_INTERVAL_MEMPOOL: "500"
+    ports:
+      - "127.0.0.1:${ELECTRUMX_TCP_PORT:-50002}:50002"

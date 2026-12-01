@@ -158,16 +158,23 @@ impl LiveTracker {
             );
             disconnects += 1;
 
-            // Step local tip back to the previous block. We need its hash;
-            // read it from the undo... we don't store parent hash in meta.
-            // Recover it from the node by height (post-reorg canonical chain)
-            // — but the node may be on the *new* branch. The parent of our
-            // local (now-disconnected) tip on the *old* branch is what we
-            // want to compare next. We track it via the undo walk using the
-            // node's hash at height-1: after disconnecting down to ancestor,
-            // the ancestor's hash is canonical on both branches.
+            // Step local tip back to its parent ON THE ORPHANED BRANCH (read
+            // from `getblockheader(local.hash).previousblockhash`, falling back
+            // to `getblockhash(prev_height)` only if the node no longer has the
+            // orphaned header). Using `getblockhash(prev_height)` directly would
+            // return the *new* branch's hash at `local.height - 1` and falsely
+            // terminate a multi-block reorg after disconnecting just 1 block!
             let prev_height = local.height - 1;
-            let prev_hash = self.node.get_block_hash(prev_height)?;
+            let prev_hash = match self
+                .node
+                .get_block_header(&local.hash)
+                .ok()
+                .and_then(|hdr| hdr.previous)
+                .and_then(|hex| Hash32::from_hex(&hex).ok())
+            {
+                Some(h) => h,
+                None => self.node.get_block_hash(prev_height)?,
+            };
             local = TipState {
                 height: prev_height,
                 hash: prev_hash,
@@ -640,6 +647,108 @@ mod tests {
             kinds
         );
         assert_eq!(utxo.tip().unwrap().unwrap().hash, h_1b);
+        let _ = std::fs::remove_dir_all(&utxo_dir);
+    }
+
+    /// Multi-block reorg (depth 2 -> 3): when the canonical chain replaces BOTH
+    /// height 1 and height 2 (`h_1a -> h_2a` replaced by `h_1b -> h_2b -> h_3b`),
+    /// walking back via `getblockheader(local.hash).previousblockhash` must
+    /// step through `h_1a` on the orphaned branch so BOTH `h_2a` and `h_1a` are
+    /// disconnected before applying `h_1b..h_3b`.
+    #[test]
+    fn catch_up_handles_multi_block_reorg_via_orphan_headers() {
+        struct MultiForkNode {
+            inner: FakeNode,
+            headers: StdMap<String, (u32, Option<String>)>,
+        }
+        impl RpcTransport for MultiForkNode {
+            fn roundtrip(
+                &self,
+                body: &serde_json::Value,
+            ) -> Result<serde_json::Value, crate::node::RpcError> {
+                if body["method"].as_str() == Some("getblockheader") {
+                    let want = body["params"][0].as_str().unwrap_or_default();
+                    if let Some((height, prev)) = self.headers.get(want) {
+                        return Ok(serde_json::json!({
+                            "result": {
+                                "hash": want,
+                                "height": height,
+                                "confirmations": -1,
+                                "previousblockhash": prev,
+                            },
+                            "error": null,
+                        }));
+                    }
+                }
+                self.inner.roundtrip(body)
+            }
+        }
+
+        let (raw_g, h_g) = synth_block(0, Hash32::ZERO, 50_0000_0000);
+        let (raw_1a, h_1a) = synth_block(1, h_g, 50_0000_0000);
+        let (raw_2a, h_2a) = synth_block(2, h_1a, 50_0000_0000);
+
+        let mut raw_1b = raw_1a.clone();
+        raw_1b[76..80].copy_from_slice(&0x1111_2222_u32.to_le_bytes());
+        let h_1b = bidx_core::dsha256(&raw_1b[..80]);
+        let (raw_2b, h_2b) = synth_block(2, h_1b, 50_0000_0000);
+        let (raw_3b, h_3b) = synth_block(3, h_2b, 50_0000_0000);
+
+        let utxo_dir = tmp_utxo("reorg-multi");
+        let utxo = Arc::new(UtxoStore::open_live(&utxo_dir).unwrap());
+        utxo.set_tip(&TipState {
+            height: 0,
+            hash: h_g,
+        })
+        .unwrap();
+
+        // Sync branch A (heights 1..=2).
+        let node_a = FakeNode::new();
+        node_a.add(0, raw_g.clone(), h_g);
+        node_a.add(1, raw_1a.clone(), h_1a);
+        node_a.add(2, raw_2a.clone(), h_2a);
+        let tracker_a = LiveTracker::new(
+            NodeClient::with_transport(Box::new(node_a)),
+            None,
+            utxo.clone(),
+            TrackerConfig::default(),
+        );
+        tracker_a.catch_up(&mut |_, _| {}).unwrap();
+        assert_eq!(utxo.tip().unwrap().unwrap().hash, h_2a);
+
+        // Switch canonical chain to branch B (heights 1..=3) while keeping
+        // orphaned branch A headers queryable via `getblockheader`.
+        let node_b = FakeNode::new();
+        node_b.add(0, raw_g.clone(), h_g);
+        node_b.add(1, raw_1b.clone(), h_1b);
+        node_b.add(2, raw_2b.clone(), h_2b);
+        node_b.add(3, raw_3b.clone(), h_3b);
+        let mut headers = StdMap::new();
+        headers.insert(h_2a.to_hex(), (2, Some(h_1a.to_hex())));
+        headers.insert(h_1a.to_hex(), (1, Some(h_g.to_hex())));
+
+        let tracker_b = LiveTracker::new(
+            NodeClient::with_transport(Box::new(MultiForkNode {
+                inner: node_b,
+                headers,
+            })),
+            None,
+            utxo.clone(),
+            TrackerConfig::default(),
+        );
+        let mut disconnected_heights = Vec::new();
+        let mut applied_heights = Vec::new();
+        tracker_b
+            .catch_up(&mut |e, _| match e {
+                TrackerEvent::Disconnected { height, .. } => disconnected_heights.push(height),
+                TrackerEvent::Applied { height, .. } => applied_heights.push(height),
+                _ => {}
+            })
+            .unwrap();
+
+        assert_eq!(disconnected_heights, vec![2, 1]);
+        assert_eq!(applied_heights, vec![1, 2, 3]);
+        assert_eq!(utxo.tip().unwrap().unwrap().hash, h_3b);
         let _ = std::fs::remove_dir_all(&utxo_dir);
     }
 

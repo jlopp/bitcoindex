@@ -187,6 +187,8 @@ enum LiveOutput {
     ClickHouse {
         writer: LiveChWriter,
         loader: ChLoader,
+        network: bidx_core::Network,
+        seen_addresses: rustc_hash::FxHashSet<(u8, [u8; 32])>,
     },
 }
 
@@ -194,7 +196,12 @@ impl LiveOutput {
     fn write_block(&mut self, block: &bidx_parser::FullBlock) -> Result<()> {
         match self {
             LiveOutput::Parquet(s) => s.write_block(block),
-            LiveOutput::ClickHouse { writer, .. } => {
+            LiveOutput::ClickHouse {
+                writer,
+                network,
+                seen_addresses,
+                ..
+            } => {
                 writer.write_block(&block.block_row);
                 for tx in &block.txs {
                     writer.write_tx(tx);
@@ -204,6 +211,15 @@ impl LiveOutput {
                 }
                 for o in &block.outputs {
                     writer.write_output(o);
+                    if seen_addresses.insert((o.script_type, o.address_hash)) {
+                        if let Some(addr) = bidx_serve::address::render_address(
+                            *network,
+                            o.script_type,
+                            &o.address_hash,
+                        ) {
+                            writer.write_address_prefix(&addr, o.script_type, &o.address_hash);
+                        }
+                    }
                 }
                 for w in &block.witnesses {
                     writer.write_witness(w);
@@ -219,8 +235,15 @@ impl LiveOutput {
         match self {
             LiveOutput::Parquet(s) => s.retract_from(height),
             // ClickHouse rows are inserted as they are applied, so a
-            // disconnected height must be removed explicitly.
-            LiveOutput::ClickHouse { loader, .. } => {
+            // disconnected height must be removed explicitly. Clear
+            // `seen_addresses` so an address retracted by `retract_from` is
+            // re-inserted if it reappears on the replacement branch.
+            LiveOutput::ClickHouse {
+                loader,
+                seen_addresses,
+                ..
+            } => {
+                seen_addresses.clear();
                 loader.retract_from(height).map_err(Into::into)
             }
         }
@@ -604,9 +627,36 @@ mod tests {
             false,
         )
         .unwrap();
-        let mut out = LiveOutput::ClickHouse { writer, loader };
+        let mut out = LiveOutput::ClickHouse {
+            writer,
+            loader,
+            network: bidx_core::Network::Regtest,
+            seen_addresses: rustc_hash::FxHashSet::default(),
+        };
 
         let mut block = synthetic_block(5);
+        // Add a P2WPKH output (type 4) plus a duplicate output to the same
+        // address so both the `seen_addresses` first-insert (`render_address`
+        // -> `write_address_prefix`) and deduplication (`false`) branches run,
+        // while output[0] (`script_type = 0`) exercises `render_address == None`.
+        block.outputs.push(bidx_core::OutputRow {
+            height: 5,
+            tx_index: 0,
+            output_index: 1,
+            value_sat: 50,
+            script_pubkey_len: 22,
+            script_type: 4,
+            address_hash: [0x42u8; 32],
+        });
+        block.outputs.push(bidx_core::OutputRow {
+            height: 5,
+            tx_index: 0,
+            output_index: 2,
+            value_sat: 25,
+            script_pubkey_len: 22,
+            script_type: 4,
+            address_hash: [0x42u8; 32],
+        });
         // A witness payload exercises the ClickHouse arm's witness loop; the
         // writer was opened without capture, so `write_witness` is a no-op but
         // the iteration itself must still be covered.
@@ -623,19 +673,30 @@ mod tests {
         out.retract_from(5).unwrap();
         out.finish().unwrap();
 
-        // The block row reached the blocks pipe.
+        // The block row reached the blocks pipe, and the P2WPKH address was
+        // emitted once into `address_prefix`.
         let blocks_out = std::fs::read(format!("{}.blocks.out", client.display())).unwrap();
         assert_eq!(blocks_out.len(), 144);
+        let ap_out = std::fs::read(format!("{}.address_prefix.out", client.display())).unwrap();
+        assert!(!ap_out.is_empty());
         // The retraction issued deletes for every base table at the floor.
         let log = std::fs::read_to_string(format!("{}.log", client.display())).unwrap_or_default();
         for table in ["blocks", "transactions", "inputs", "outputs"] {
             assert!(
-                log.contains(&format!("DELETE FROM db.{table} WHERE height >= 5")),
+                log.contains(&format!(
+                    "ALTER TABLE db.{table} DELETE WHERE height >= 5 SETTINGS mutations_sync = 1"
+                )),
                 "missing retraction for {table}: {log}"
             );
         }
 
-        for t in ["blocks", "transactions", "inputs", "outputs"] {
+        for t in [
+            "blocks",
+            "transactions",
+            "inputs",
+            "outputs",
+            "address_prefix",
+        ] {
             let _ = std::fs::remove_file(format!("{}.{t}.out", client.display()));
         }
         let _ = std::fs::remove_file(format!("{}.log", client.display()));
@@ -771,7 +832,12 @@ pub fn run_live(cfg: LiveConfig) -> Result<()> {
     let mut output: Option<LiveOutput> = if let Some(loader) = preflight_ch_loader {
         let writer = LiveChWriter::open(&cfg.ch, loader.client_path(), cfg.capture_witness)
             .context("open ClickHouse live insert pipes")?;
-        Some(LiveOutput::ClickHouse { writer, loader })
+        Some(LiveOutput::ClickHouse {
+            writer,
+            loader,
+            network,
+            seen_addresses: rustc_hash::FxHashSet::default(),
+        })
     } else {
         match &cfg.out {
             Some(d) => {

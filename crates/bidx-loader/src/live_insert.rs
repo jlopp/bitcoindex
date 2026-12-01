@@ -6,12 +6,19 @@
 //! file is closed and loaded. `LiveChWriter` closes that gap by streaming each
 //! applied block straight into ClickHouse over the client's stdin in
 //! [`RowBinary`](crate::rowbinary) format — no Parquet round-trip, so the tip
-//! is queryable within the block's own apply time.
+//! is queryable immediately when a block's `flush()` finishes.
 //!
-//! One child `clickhouse-client` process is kept open per table (`INSERT INTO
-//! ... FORMAT RowBinary` reads rows from stdin until EOF), so a block costs a
-//! single `write` per table instead of a process spawn. Materialized views fire
-//! exactly as they do for a bulk load, so the derived indexes stay in sync.
+//! In bulk `--direct-clickhouse` mode (`open_bulk`), one long-lived
+//! `clickhouse-client` process is kept open per table (`INSERT INTO ... FORMAT
+//! RowBinary` reads rows from stdin until EOF) so multi-MiB chunks stream
+//! without process-spawn overhead. In per-block live mode (`open`), each
+//! `flush()` executes and commits per-table `INSERT` statements (closing stdin
+//! and waiting for `clickhouse-client` exit) in dependency order (`transactions`
+//! -> `outputs` -> `inputs` -> `witnesses` -> `address_prefix` -> `blocks`), so
+//! rows are immediately committed on the server, `INNER JOIN transactions`
+//! materialized views always find the block's transactions, and `blocks`
+//! becomes visible only after the block's transactions and derived indexes are
+//! committed.
 
 use crate::rowbinary as rb;
 use crate::{ChConfig, LoadError};
@@ -23,13 +30,22 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 /// `--direct-clickhouse` pipe flushes to `clickhouse-client` stdin.
 pub const BULK_PIPE_FLUSH_BYTES: usize = 8 << 20;
 
-/// A single open `INSERT ... FORMAT RowBinary` pipe to one ClickHouse table.
+/// A single `INSERT ... FORMAT RowBinary` sink to one ClickHouse table.
+///
+/// In bulk mode (`commit_on_flush == false`), a single long-lived
+/// `clickhouse-client` child is kept open across writes until [`Pipe::finish`].
+/// In live per-block mode (`commit_on_flush == true`), each [`Pipe::flush`]
+/// spawns, writes, closes `stdin` (EOF), and waits for `clickhouse-client` to
+/// commit so the block's rows and materialized views are immediately visible to
+/// readers.
 struct Pipe {
+    client: PathBuf,
+    args: Vec<String>,
     table: &'static str,
-    child: Child,
+    commit_on_flush: bool,
+    child: Option<Child>,
     /// `Option` so `finish` can drop the stdin handle before calling
-    /// `wait_with_output`, while `Drop` still reaps any un-waited child on an
-    /// early error path.
+    /// `wait`, while `Drop` still reaps any un-waited child on an early error.
     stdin: Option<ChildStdin>,
     /// Rows buffered prior to writing to `stdin` on `flush`.
     buf: Vec<u8>,
@@ -41,24 +57,49 @@ impl Drop for Pipe {
         // so failed `open_with_flush_threshold` or `finish` calls never leak
         // zombie `clickhouse-client` processes.
         let _ = self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
 impl Pipe {
-    fn spawn(
+    fn new(
         client: &PathBuf,
         cfg: &ChConfig,
         table: &'static str,
         cols: &str,
         buf_cap: usize,
+        commit_on_flush: bool,
     ) -> Result<Self, LoadError> {
         let mut args = cfg.client_args();
         args.push(format!(
             "--query=INSERT INTO {db}.{table} ({cols}) FORMAT RowBinary",
             db = cfg.database,
         ));
+        let (child, stdin) = if commit_on_flush {
+            (None, None)
+        } else {
+            let (c, s) = Self::spawn_process(client, &args, table)?;
+            (Some(c), Some(s))
+        };
+        Ok(Pipe {
+            client: client.clone(),
+            args,
+            table,
+            commit_on_flush,
+            child,
+            stdin,
+            buf: Vec::with_capacity(buf_cap),
+        })
+    }
+
+    fn spawn_process(
+        client: &PathBuf,
+        args: &[String],
+        table: &'static str,
+    ) -> Result<(Child, ChildStdin), LoadError> {
         let mut child = Command::new(client)
             .args(args)
             .stdin(Stdio::piped())
@@ -74,19 +115,41 @@ impl Pipe {
                 "could not open stdin for table {table}"
             )));
         };
-        Ok(Pipe {
-            table,
-            child,
-            stdin: Some(stdin),
-            buf: Vec::with_capacity(buf_cap),
-        })
+        Ok((child, stdin))
     }
 
-    /// Flush buffered rows to the client's stdin. A no-op when nothing is
-    /// buffered, so callers can flush every table unconditionally.
+    fn reap_child(mut child: Child, table: &'static str) -> Result<(), LoadError> {
+        let mut stderr_buf = Vec::new();
+        if let Some(mut err_pipe) = child.stderr.take() {
+            let _ = std::io::Read::read_to_end(&mut err_pipe, &mut stderr_buf);
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(LoadError::Client(format!(
+                "insert into {} failed: {}",
+                table,
+                String::from_utf8_lossy(&stderr_buf)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Flush buffered rows to ClickHouse. A no-op when nothing is buffered, so
+    /// callers can flush every table unconditionally.
     fn flush(&mut self) -> Result<(), LoadError> {
         if self.buf.is_empty() {
             return Ok(());
+        }
+        if self.commit_on_flush {
+            let (child, mut stdin) = Self::spawn_process(&self.client, &self.args, self.table)?;
+            let write_res = stdin
+                .write_all(&self.buf)
+                .map_err(|e| LoadError::Client(format!("write to {} failed: {e}", self.table)));
+            drop(stdin);
+            self.buf.clear();
+            let reap_res = Self::reap_child(child, self.table);
+            write_res?;
+            return reap_res;
         }
         if let Some(stdin) = self.stdin.as_mut() {
             stdin
@@ -105,22 +168,13 @@ impl Pipe {
         Ok(())
     }
 
-    /// Flush, close stdin (EOF ends the insert), and reap the child.
+    /// Flush, close stdin (EOF ends the insert), and reap any open child.
     fn finish(mut self) -> Result<(), LoadError> {
         self.flush()?;
-        // Drop the stdin handle so the client sees EOF and finishes the insert.
+        // Drop the stdin handle so any bulk-mode client sees EOF and finishes.
         drop(self.stdin.take());
-        let mut stderr_buf = Vec::new();
-        if let Some(mut err_pipe) = self.child.stderr.take() {
-            let _ = std::io::Read::read_to_end(&mut err_pipe, &mut stderr_buf);
-        }
-        let status = self.child.wait()?;
-        if !status.success() {
-            return Err(LoadError::Client(format!(
-                "insert into {} failed: {}",
-                self.table,
-                String::from_utf8_lossy(&stderr_buf)
-            )));
+        if let Some(child) = self.child.take() {
+            Self::reap_child(child, self.table)?;
         }
         Ok(())
     }
@@ -128,25 +182,29 @@ impl Pipe {
 
 /// Streams base-entity rows into ClickHouse for live or direct-bulk mode, one
 /// open insert pipe per table. The `witnesses` pipe exists only when witness
-/// capture is enabled.
+/// capture is enabled; `address_prefix` exists in live mode (`open`) so newly
+/// funded addresses become immediately discoverable via `/address-prefix`.
 pub struct LiveChWriter {
     blocks: Pipe,
     txs: Pipe,
     inputs: Pipe,
     outputs: Pipe,
     witnesses: Option<Pipe>,
+    address_prefix: Option<Pipe>,
     flush_threshold: usize,
 }
 
 impl LiveChWriter {
-    /// Open one `RowBinary` insert pipe per base table for per-block live mode.
-    /// `capture_witness` also opens the optional `witnesses` pipe.
+    /// Open one `RowBinary` insert pipe per base table (plus `address_prefix`)
+    /// for per-block live mode. `capture_witness` also opens the optional
+    /// `witnesses` pipe.
     pub fn open(cfg: &ChConfig, client: PathBuf, capture_witness: bool) -> Result<Self, LoadError> {
-        Self::open_with_flush_threshold(cfg, client, capture_witness, 0)
+        Self::open_inner(cfg, client, capture_witness, true, 0)
     }
 
     /// Open `RowBinary` insert pipes configured for high-throughput bulk ingest
-    /// (`8 MiB` per-table buffers flushed lazily via [`Self::flush_if_needed`]).
+    /// (`8 MiB` per-table buffers flushed lazily via [`Self::flush_if_needed`],
+    /// skipping per-row `address_prefix` since bulk finalize runs a fused pass).
     pub fn open_bulk(
         cfg: &ChConfig,
         client: PathBuf,
@@ -163,24 +221,58 @@ impl LiveChWriter {
         capture_witness: bool,
         flush_threshold: usize,
     ) -> Result<Self, LoadError> {
+        Self::open_inner(cfg, client, capture_witness, false, flush_threshold)
+    }
+
+    fn open_inner(
+        cfg: &ChConfig,
+        client: PathBuf,
+        capture_witness: bool,
+        include_address_prefix: bool,
+        flush_threshold: usize,
+    ) -> Result<Self, LoadError> {
+        // Live mode (`include_address_prefix == true`) commits per block so
+        // readers observe tip updates immediately; bulk mode streams continuously.
+        let commit_on_flush = include_address_prefix;
         let cap = flush_threshold.min(BULK_PIPE_FLUSH_BYTES);
         let witnesses = if capture_witness {
-            Some(Pipe::spawn(
+            Some(Pipe::new(
                 &client,
                 cfg,
                 "witnesses",
                 rb::WITNESSES_COLS,
                 cap,
+                commit_on_flush,
+            )?)
+        } else {
+            None
+        };
+        let address_prefix = if include_address_prefix {
+            Some(Pipe::new(
+                &client,
+                cfg,
+                "address_prefix",
+                rb::ADDRESS_PREFIX_COLS,
+                cap.min(1 << 20),
+                commit_on_flush,
             )?)
         } else {
             None
         };
         Ok(LiveChWriter {
-            blocks: Pipe::spawn(&client, cfg, "blocks", rb::BLOCKS_COLS, cap.min(1 << 20))?,
-            txs: Pipe::spawn(&client, cfg, "transactions", rb::TXS_COLS, cap)?,
-            inputs: Pipe::spawn(&client, cfg, "inputs", rb::INPUTS_COLS, cap)?,
-            outputs: Pipe::spawn(&client, cfg, "outputs", rb::OUTPUTS_COLS, cap)?,
+            blocks: Pipe::new(
+                &client,
+                cfg,
+                "blocks",
+                rb::BLOCKS_COLS,
+                cap.min(1 << 20),
+                commit_on_flush,
+            )?,
+            txs: Pipe::new(&client, cfg, "transactions", rb::TXS_COLS, cap, commit_on_flush)?,
+            inputs: Pipe::new(&client, cfg, "inputs", rb::INPUTS_COLS, cap, commit_on_flush)?,
+            outputs: Pipe::new(&client, cfg, "outputs", rb::OUTPUTS_COLS, cap, commit_on_flush)?,
             witnesses,
+            address_prefix,
             flush_threshold,
         })
     }
@@ -201,6 +293,14 @@ impl LiveChWriter {
         rb::output(r, &mut self.outputs.buf);
     }
 
+    /// Buffer one rendered `address_prefix` row when the live `address_prefix`
+    /// pipe is enabled (no-op in bulk mode).
+    pub fn write_address_prefix(&mut self, address: &str, script_type: u8, address_hash: &[u8; 32]) {
+        if let Some(ap) = self.address_prefix.as_mut() {
+            rb::address_prefix(address, script_type, address_hash, &mut ap.buf);
+        }
+    }
+
     /// Buffer one witness payload row. A no-op unless the writer was opened
     /// with `capture_witness`, so callers can push unconditionally.
     pub fn write_witness(&mut self, r: &bidx_core::WitnessRow) {
@@ -210,15 +310,21 @@ impl LiveChWriter {
     }
 
     /// Push every buffered row set to its table. Called once per applied block
-    /// in live mode.
+    /// in live mode. Flushes `transactions` before `outputs` and `inputs` so
+    /// materialized views that `INNER JOIN transactions` always match, and
+    /// flushes `blocks` last so readers polling `blocks` tip only observe the
+    /// new height once its transactions and derived indexes are committed.
     pub fn flush(&mut self) -> Result<(), LoadError> {
-        self.blocks.flush()?;
         self.txs.flush()?;
-        self.inputs.flush()?;
         self.outputs.flush()?;
+        self.inputs.flush()?;
         if let Some(w) = self.witnesses.as_mut() {
             w.flush()?;
         }
+        if let Some(ap) = self.address_prefix.as_mut() {
+            ap.flush()?;
+        }
+        self.blocks.flush()?;
         Ok(())
     }
 
@@ -227,13 +333,18 @@ impl LiveChWriter {
     /// thousands of rows into multi-MiB writes).
     pub fn flush_if_needed(&mut self) -> Result<(), LoadError> {
         let min = self.flush_threshold;
-        self.blocks.flush_if_at_least(min)?;
         self.txs.flush_if_at_least(min)?;
-        self.inputs.flush_if_at_least(min)?;
         self.outputs.flush_if_at_least(min)?;
+        self.inputs.flush_if_at_least(min)?;
         if let Some(w) = self.witnesses.as_mut() {
             w.flush_if_at_least(min)?;
         }
+        // coverage-exempt — `address_prefix` is `None` whenever `flush_if_needed`
+        // is used (`open_with_flush_threshold` / `open_bulk`).
+        if let Some(ap) = self.address_prefix.as_mut() {
+            ap.flush_if_at_least(min)?;
+        }
+        self.blocks.flush_if_at_least(min)?;
         Ok(())
     }
 
@@ -246,15 +357,19 @@ impl LiveChWriter {
             inputs,
             outputs,
             witnesses,
+            address_prefix,
             flush_threshold: _,
         } = self;
-        blocks.finish()?;
         txs.finish()?;
-        inputs.finish()?;
         outputs.finish()?;
+        inputs.finish()?;
         if let Some(w) = witnesses {
             w.finish()?;
         }
+        if let Some(ap) = address_prefix {
+            ap.finish()?;
+        }
+        blocks.finish()?;
         Ok(())
     }
 }
@@ -368,6 +483,7 @@ mod tests {
         w.write_tx(&sample_tx());
         w.write_input(&sample_input());
         w.write_output(&sample_output());
+        w.write_address_prefix("bcrt1qtest", 4, &[0x42; 32]);
         // No witness pipe when capture is off: the call must be a silent no-op.
         w.write_witness(&bidx_core::WitnessRow {
             height: 42,
@@ -394,11 +510,22 @@ mod tests {
             read_out(&client, "outputs").len(),
             4 + 4 + 4 + 8 + 4 + 1 + 32
         );
+        assert_eq!(
+            read_out(&client, "address_prefix").len(),
+            1 + "bcrt1qtest".len() + 1 + 32
+        );
         // No witnesses file was produced.
         let wit = PathBuf::from(format!("{}.witnesses.out", client.display()));
         assert!(!wit.exists());
 
-        for t in ["blocks", "transactions", "inputs", "outputs", "witnesses"] {
+        for t in [
+            "blocks",
+            "transactions",
+            "inputs",
+            "outputs",
+            "witnesses",
+            "address_prefix",
+        ] {
             let _ = std::fs::remove_file(format!("{}.{t}.out", client.display()));
         }
         let _ = std::fs::remove_file(&client);
@@ -426,7 +553,14 @@ mod tests {
             "five u32s + a 1-byte length + payload"
         );
         assert_eq!(&bytes[20..23], &[0x02, 0xDE, 0xAD]);
-        for t in ["blocks", "transactions", "inputs", "outputs", "witnesses"] {
+        for t in [
+            "blocks",
+            "transactions",
+            "inputs",
+            "outputs",
+            "witnesses",
+            "address_prefix",
+        ] {
             let _ = std::fs::remove_file(format!("{}.{t}.out", client.display()));
         }
         let _ = std::fs::remove_file(&client);
@@ -442,7 +576,14 @@ mod tests {
         // Empty buffers mean no bytes written; the fake client still creates
         // the (empty) output files on EOF.
         assert!(read_out(&client, "blocks").is_empty());
-        for t in ["blocks", "transactions", "inputs", "outputs", "witnesses"] {
+        for t in [
+            "blocks",
+            "transactions",
+            "inputs",
+            "outputs",
+            "witnesses",
+            "address_prefix",
+        ] {
             let _ = std::fs::remove_file(format!("{}.{t}.out", client.display()));
         }
         let _ = std::fs::remove_file(&client);
@@ -452,13 +593,26 @@ mod tests {
     fn finish_surfaces_a_failing_insert() {
         let _g = crate::tests::fork_guard();
         let client = fake_client("fail", true);
-        let mut w = LiveChWriter::open(&ChConfig::default(), client.clone(), false).unwrap();
-        w.write_block(&sample_block());
-        w.flush().unwrap();
-        let e = w.finish().err().expect("failing client must error");
+        // Live mode commits immediately on `flush()`, surfacing the client error right away.
+        let mut live_w = LiveChWriter::open(&ChConfig::default(), client.clone(), false).unwrap();
+        live_w.write_block(&sample_block());
+        let e = live_w.flush().err().expect("failing live client must error on flush");
         assert!(
             matches!(e, LoadError::Client(ref m) if m.contains("insert into blocks failed")),
             "got: {e:?}"
+        );
+        // Bulk mode streams over a persistent pipe and surfaces the client exit error on `finish()`.
+        let mut bulk_w =
+            LiveChWriter::open_bulk(&ChConfig::default(), client.clone(), false).unwrap();
+        bulk_w.write_block(&sample_block());
+        bulk_w.flush().unwrap();
+        let e2 = bulk_w
+            .finish()
+            .err()
+            .expect("failing bulk client must error on finish");
+        assert!(
+            matches!(e2, LoadError::Client(ref m) if m.contains("insert into transactions failed") || m.contains("insert into blocks failed")),
+            "got: {e2:?}"
         );
         let _ = std::fs::remove_file(&client);
     }
@@ -496,8 +650,9 @@ mod tests {
             database: "btc".into(),
             secure: true,
         };
-        let w = LiveChWriter::open(&cfg, client.clone(), false).unwrap();
-        // Close the pipes so every child has recorded its argv.
+        let mut w = LiveChWriter::open(&cfg, client.clone(), false).unwrap();
+        w.write_block(&sample_block());
+        // Flush and close the pipes so the live insert child records its argv.
         w.finish().unwrap();
         let args = std::fs::read_to_string(format!("{}.args", client.display())).unwrap();
         assert!(args.contains("--host=ch.example"), "got {args}");
@@ -519,7 +674,8 @@ mod tests {
             password: None,
             ..ChConfig::default()
         };
-        let w = LiveChWriter::open(&cfg, client.clone(), false).unwrap();
+        let mut w = LiveChWriter::open(&cfg, client.clone(), false).unwrap();
+        w.write_block(&sample_block());
         w.finish().unwrap();
         let args = std::fs::read_to_string(format!("{}.args", client.display())).unwrap();
         assert!(!args.contains("--password"), "got {args}");
@@ -531,8 +687,8 @@ mod tests {
     fn flush_surfaces_a_broken_pipe_when_the_client_exits() {
         // A client that exits without reading stdin closes the pipe's read end,
         // so the next `write_all` fails with EPIPE. This exercises the flush
-        // error arm. Rust ignores SIGPIPE at startup, so the write returns an
-        // error instead of killing the test process.
+        // error arm in both persistent bulk pipes and per-block live commits
+        // (when writing a large buffer past kernel pipe capacity).
         let _g = crate::tests::fork_guard();
         let path = std::env::temp_dir().join(format!("bidx-live-chexit-{}", std::process::id()));
         let body = "#!/bin/sh\nexit 0\n";
@@ -544,7 +700,7 @@ mod tests {
         std::fs::set_permissions(&tmp, perms).unwrap();
         std::fs::rename(&tmp, &path).unwrap();
 
-        let mut w = LiveChWriter::open(&ChConfig::default(), path.clone(), false).unwrap();
+        let mut w = LiveChWriter::open_bulk(&ChConfig::default(), path.clone(), false).unwrap();
         // Give every child time to exit so the read ends are certainly closed.
         std::thread::sleep(std::time::Duration::from_millis(300));
         w.write_block(&sample_block());
@@ -552,6 +708,19 @@ mod tests {
         assert!(
             matches!(e, LoadError::Client(ref m) if m.contains("write to blocks failed")),
             "got: {e:?}"
+        );
+
+        // Also exercise the `commit_on_flush` EPIPE path by overflowing kernel pipe buffer (>1 MiB).
+        let mut live_w = LiveChWriter::open(&ChConfig::default(), path.clone(), false).unwrap();
+        for _ in 0..10_000 {
+            live_w.write_block(&sample_block());
+        }
+        let e_live = live_w
+            .flush()
+            .expect_err("overflowing closed live pipe must error");
+        assert!(
+            matches!(e_live, LoadError::Client(ref m) if m.contains("write to blocks failed")),
+            "got: {e_live:?}"
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -573,6 +742,8 @@ mod tests {
         w.write_tx(&sample_tx());
         w.write_input(&sample_input());
         w.write_output(&sample_output());
+        // No address_prefix pipe in bulk mode: silent no-op.
+        w.write_address_prefix("bcrt1qignored", 4, &[0x42; 32]);
         w.write_witness(&bidx_core::WitnessRow {
             height: 1,
             tx_index: 0,
@@ -597,7 +768,14 @@ mod tests {
         assert_eq!(bulk.flush_threshold, BULK_PIPE_FLUSH_BYTES);
         bulk.finish().unwrap();
 
-        for t in ["blocks", "transactions", "inputs", "outputs", "witnesses"] {
+        for t in [
+            "blocks",
+            "transactions",
+            "inputs",
+            "outputs",
+            "witnesses",
+            "address_prefix",
+        ] {
             let _ = std::fs::remove_file(format!("{}.{t}.out", client.display()));
         }
         let _ = std::fs::remove_file(&client);

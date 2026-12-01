@@ -58,6 +58,20 @@ pub const ENTITIES: [&str; 4] = ["blocks", "transactions", "inputs", "outputs"];
 /// absence.
 pub const WITNESS_ENTITY: &str = "witnesses";
 
+/// Derived index tables that store a `height` column and are populated by
+/// materialized views on base-table inserts, so `ChLoader::retract_from` must
+/// delete rows `WHERE height >= floor` from them during a live reorg.
+pub const HEIGHT_DERIVED_TABLES: [&str; 8] = [
+    "transactions_by_txid",
+    "inputs_by_prev_output",
+    "outputs_by_address",
+    "spends_by_spent_outpoint",
+    "spends_by_address",
+    "address_history",
+    "utxos_by_address",
+    "blocks_by_miner",
+];
+
 /// Script type code for `OP_RETURN` (unspendable data carrier). Excluded from
 /// every address-keyed index because its `address_hash` is all zeros and it
 /// carries no spendable value.
@@ -1035,8 +1049,9 @@ pub fn backfill_derived_index_waves(
         ),
     ]);
 
-    // 7. utxos_by_address (fund + spend) — skipped when exported directly from
-    // `UtxoStore::for_each_live_utxo`.
+    // 7. utxos_by_address (fund BEFORE spend: CollapsingMergeTree requires +1
+    // state rows to precede -1 cancel rows in part/insert order; a single
+    // `UNION ALL` executes both branches concurrently and can emit `-1` before `+1`).
     if !skip_utxos_by_address {
         wave1.push(vec![
             format!("TRUNCATE TABLE {db}.utxos_by_address"),
@@ -1046,12 +1061,14 @@ pub fn backfill_derived_index_waves(
                  FROM {db}.outputs AS o \
                  INNER JOIN {db}.transactions AS t ON o.height = t.height AND o.tx_index = t.tx_index \
                  WHERE o.script_type != {SCRIPT_TYPE_OP_RETURN} \
-                 UNION ALL \
+                 SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'"
+            ),
+            format!(
+                "INSERT INTO {db}.utxos_by_address (address_hash, script_type, height, tx_index, output_index, txid, value_sat, sign) \
                  SELECT spent_address_hash AS address_hash, spent_script_type AS script_type, height, \
                         tx_index, prev_vout AS output_index, prev_txid AS txid, \
                         spent_value_sat AS value_sat, toInt8(-1) AS sign \
-                 FROM {db}.inputs WHERE is_coinbase = 0 AND spent_script_type != {SCRIPT_TYPE_OP_RETURN} \
-                 SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'"
+                 FROM {db}.inputs WHERE is_coinbase = 0 AND spent_script_type != {SCRIPT_TYPE_OP_RETURN}"
             ),
         ]);
     }
@@ -1125,6 +1142,72 @@ pub fn backfill_derived_indexes(db: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Backfill queries (not DDL, but the SQL `bidx index rebuild` runs)
 // ---------------------------------------------------------------------------
+
+/// Reconcile `address_stats` (`SummingMergeTree`, unkeyed by `height`) for all
+/// addresses touched at or above `height` BEFORE `address_history` and base
+/// tables are retracted at `height`.
+///
+/// Must run while `address_history` still holds both the `< height` canonical
+/// rows and the `>= height` rows about to be retracted:
+/// 1. Deletes every `address_hash` touched at `height` or above from
+///    `address_stats`.
+/// 2. Re-inserts pre-summed stats computed from `address_history WHERE height <
+///    height` for those same affected addresses (addresses that first appeared
+///    at `>= height` simply stay deleted).
+pub fn retract_address_stats_from(db: &str, height: u32) -> Vec<String> {
+    vec![
+        format!(
+            "ALTER TABLE {db}.address_stats DELETE \
+             WHERE address_hash IN ( \
+                 SELECT DISTINCT address_hash FROM {db}.address_history WHERE height >= {height} \
+             ) SETTINGS mutations_sync = 1"
+        ),
+        format!(
+            "INSERT INTO {db}.address_stats \
+             (address_hash, funded_count, funded_sum, spent_count, spent_sum, history_count) \
+             SELECT address_hash, \
+                    toUInt64(countIf(kind = 0)) AS funded_count, \
+                    toUInt64(sumIf(value_sat, kind = 0)) AS funded_sum, \
+                    toUInt64(countIf(kind = 1)) AS spent_count, \
+                    toUInt64(sumIf(-value_sat, kind = 1)) AS spent_sum, \
+                    toUInt64(count()) AS history_count \
+             FROM {db}.address_history \
+             WHERE height < {height} \
+               AND address_hash IN ( \
+                   SELECT DISTINCT address_hash FROM {db}.address_history WHERE height >= {height} \
+               ) \
+             GROUP BY address_hash"
+        ),
+    ]
+}
+
+/// Delete `address_prefix` entries whose `address_hash` no longer exists in
+/// `address_history` after a reorg retraction. Scoped to addresses touched in
+/// `outputs` at `height` or above when called before `outputs` is retracted, or
+/// safe to run unconditionally against `address_prefix`.
+pub fn retract_orphaned_address_prefix(db: &str, height: u32) -> String {
+    format!(
+        "ALTER TABLE {db}.address_prefix DELETE \
+         WHERE address_hash IN ( \
+             SELECT DISTINCT address_hash FROM {db}.outputs WHERE height >= {height} \
+         ) AND address_hash NOT IN ( \
+             SELECT DISTINCT address_hash FROM {db}.outputs WHERE height < {height} \
+         ) SETTINGS mutations_sync = 1"
+    )
+}
+
+/// Delete `scripthash_map` entries whose `address_hash` only existed at or
+/// above `height` before `outputs` is retracted.
+pub fn retract_orphaned_scripthash_map(db: &str, height: u32) -> String {
+    format!(
+        "ALTER TABLE {db}.scripthash_map DELETE \
+         WHERE address_hash IN ( \
+             SELECT DISTINCT address_hash FROM {db}.outputs WHERE height >= {height} \
+         ) AND address_hash NOT IN ( \
+             SELECT DISTINCT address_hash FROM {db}.outputs WHERE height < {height} \
+         ) SETTINGS mutations_sync = 1"
+    )
+}
 
 /// Backfill `coinstats_by_height`: cumulative UTXO count and value at each
 /// 10k-block checkpoint, computed from the funding/spend history. Idempotent
@@ -1755,22 +1838,26 @@ mod tests {
                 "{table} must have a backfill insert"
             );
         }
-        // The two base-backed two-source tables each get a *single* `INSERT`
-        // whose `UNION ALL` carries both halves; `address_stats` is aggregated
-        // in primary-key order from `address_history` in Wave 2.
-        for table in ["address_history", "utxos_by_address"] {
-            assert_eq!(
-                body.matches(&format!("INSERT INTO db.{table} ")).count(),
-                1,
-                "{table} must be written in a single UNION ALL insert"
-            );
-            assert!(
-                body.contains(&format!("INSERT INTO db.{table} "))
-                    && body[body.find(&format!("INSERT INTO db.{table} ")).unwrap()..]
-                        .contains("UNION ALL"),
-                "{table} must union its fund and spend halves"
-            );
-        }
+        // `address_history` uses a single `UNION ALL` insert; `utxos_by_address`
+        // runs fund (+1) BEFORE spend (-1) sequentially so `CollapsingMergeTree`
+        // never receives a `-1` cancel row prior to its `+1` state row;
+        // `address_stats` is aggregated in primary-key order from `address_history` in Wave 2.
+        assert_eq!(
+            body.matches("INSERT INTO db.address_history ").count(),
+            1,
+            "address_history must be written in a single UNION ALL insert"
+        );
+        assert!(
+            body.contains("INSERT INTO db.address_history ")
+                && body[body.find("INSERT INTO db.address_history ").unwrap()..]
+                    .contains("UNION ALL"),
+            "address_history must union its fund and spend halves"
+        );
+        assert_eq!(
+            body.matches("INSERT INTO db.utxos_by_address ").count(),
+            2,
+            "utxos_by_address must insert +1 state rows before -1 cancel rows"
+        );
         assert!(body.contains("FROM db.address_history GROUP BY address_hash"));
         assert!(body.contains("SETTINGS optimize_aggregation_in_order = 1"));
         // scripthash_map uses DISTINCT (unlike the per-row MV) and the same
@@ -1877,5 +1964,25 @@ mod tests {
         for col in ["address", "script_type", "address_hash"] {
             assert!(sql.contains(col), "missing column {col}");
         }
+    }
+
+    #[test]
+    fn reorg_retraction_helpers_target_affected_addresses_and_heights() {
+        let stats = retract_address_stats_from("db", 120);
+        assert_eq!(stats.len(), 2);
+        assert!(stats[0].contains("ALTER TABLE db.address_stats DELETE"));
+        assert!(stats[0].contains("WHERE height >= 120"));
+        assert!(stats[1].contains("INSERT INTO db.address_stats"));
+        assert!(stats[1].contains("WHERE height < 120"));
+
+        let ap = retract_orphaned_address_prefix("db", 120);
+        assert!(ap.contains("ALTER TABLE db.address_prefix DELETE"));
+        assert!(ap.contains("WHERE height >= 120"));
+        assert!(ap.contains("WHERE height < 120"));
+
+        let sh = retract_orphaned_scripthash_map("db", 120);
+        assert!(sh.contains("ALTER TABLE db.scripthash_map DELETE"));
+        assert!(sh.contains("WHERE height >= 120"));
+        assert!(sh.contains("WHERE height < 120"));
     }
 }

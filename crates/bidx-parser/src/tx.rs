@@ -121,6 +121,10 @@ pub fn parse_block_full_into(
     c.skip(80)?;
 
     let tx_count = c.read_count()?;
+    // BIP141 base (non-witness) block bytes include both the 80-byte header
+    // AND the CompactSize `tx_count` prefix (`c.pos()` right after reading
+    // `tx_count`). Each base byte carries a weight factor of 4.
+    let base_prefix_weight = (c.pos() as u64) * 4;
     let est_txs = (tx_count as usize).min(100_000);
     // Pre-size block-level row vectors once and append directly inside
     // `parse_tx`, avoiding ~2.2B per-transaction Vec allocations, copies, and
@@ -168,7 +172,7 @@ pub fn parse_block_full_into(
         });
     }
 
-    let block_weight = (tx_weight_sum + 80 * 4).min(u32::MAX as u64) as u32;
+    let block_weight = (tx_weight_sum + base_prefix_weight).min(u32::MAX as u64) as u32;
 
     out.block_row = BlockRow {
         height,
@@ -590,8 +594,8 @@ mod tests {
         assert_eq!(block.txs[1].tx_index, 1);
         assert_ne!(block.txs[0].txid, block.txs[1].txid);
         assert_eq!(block.block_row.tx_count, 2);
-        // Block weight = sum(tx weights) + 80*4 (header); enforced by parse_block_full.
-        let expect_w = (tx0.len() * 4 + tx1.len() * 4 + 80 * 4) as u32;
+        // BIP141 block weight = sum(tx weights) + (80-byte header + 1-byte varint tx_count) * 4.
+        let expect_w = (tx0.len() * 4 + tx1.len() * 4 + (80 + 1) * 4) as u32;
         assert_eq!(block.block_row.weight, expect_w);
     }
 
@@ -874,5 +878,19 @@ mod tests {
         assert_eq!(reused.block_row.height, 7);
         assert_eq!(reused.txs.len(), 1);
         assert_eq!(reused.outputs[0].value_sat, 500);
+    }
+
+    #[test]
+    fn block_weight_includes_compact_size_tx_count_prefix() {
+        let tx = synth_tx_body(1_000);
+        // 3-byte `0xfd` CompactSize encoding for `tx_count = 1`:
+        // base prefix is 80-byte header + 3-byte varint = 83 bytes -> 332 WU.
+        let mut payload = vec![0u8; 80];
+        payload.push(0xfd);
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload.extend_from_slice(&tx);
+        let hash = dsha256(&payload[..80]);
+        let block = parse_block_full(&payload, 1, hash, &header_for(1)).unwrap();
+        assert_eq!(block.block_row.weight, (tx.len() * 4 + (80 + 3) * 4) as u32);
     }
 }

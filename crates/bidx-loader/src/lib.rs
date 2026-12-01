@@ -195,20 +195,62 @@ impl ChLoader {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    /// Retract every base-table row at `height` and above, so a live reorg can
-    /// be repaired by reloading the canonical range. Live mode appends each
-    /// applied block straight to ClickHouse, so a disconnected height leaves
-    /// rows behind; this is the inverse operation.
+    /// Retract every base-table and derived-index row at `height` and above, so
+    /// a live reorg leaves ClickHouse in exact parity with the canonical chain.
+    /// Live mode appends each applied block straight to ClickHouse (firing MVs
+    /// into derived tables), so a disconnected height must clean up both the
+    /// base tables and the derived serving tables.
     ///
-    /// The base tables are partitioned by `intDiv(height, 10000)`, so the
-    /// affected partition is dropped when `height` sits exactly on a 10,000
-    /// boundary and row-deleted otherwise. A `DELETE` is used rather than
-    /// `ALTER ... DROP PARTITION` for a mid-partition height because dropping
-    /// would discard canonical rows below `height` too. `DELETE` is a mutation,
-    /// so it is heavier than a partition drop — acceptable at the tip, where a
-    /// reorg touches only the newest blocks.
+    /// Order matters:
+    /// 1. Reconcile `address_stats`, `address_prefix`, and `scripthash_map`
+    ///    first while `address_history` and `outputs` still hold the `>= height`
+    ///    rows so affected addresses can be identified precisely.
+    /// 2. Retract all `height`-bearing derived index tables (`WHERE height >= height`).
+    /// 3. Retract the base `ENTITIES` (using `DROP PARTITION` when aligned on a
+    ///    10,000-block boundary, `DELETE` otherwise) plus optional `witnesses`.
     pub fn retract_from(&self, height: u32) -> Result<(), LoadError> {
         let db = &self.cfg.database;
+
+        // 1. Reconcile unkeyed-by-height serving indexes (`address_stats`,
+        //    `address_prefix`, `scripthash_map`) when present.
+        if self
+            .query_scalar(&schema::table_exists(db, "address_stats"))?
+            .trim()
+            == "1"
+        {
+            self.run_multiquery(&schema::retract_address_stats_from(db, height))?;
+        }
+        if self
+            .query_scalar(&schema::table_exists(db, "address_prefix"))?
+            .trim()
+            == "1"
+        {
+            self.run_query(&schema::retract_orphaned_address_prefix(db, height))?;
+        }
+        if self
+            .query_scalar(&schema::table_exists(db, "scripthash_map"))?
+            .trim()
+            == "1"
+        {
+            self.run_query(&schema::retract_orphaned_scripthash_map(db, height))?;
+        }
+
+        // 2. Retract height-keyed derived index tables when present.
+        for table in schema::HEIGHT_DERIVED_TABLES {
+            if self
+                .query_scalar(&schema::table_exists(db, table))?
+                .trim()
+                == "1"
+            {
+                self.run_query(&format!(
+                    "ALTER TABLE {db}.{table} DELETE WHERE height >= {height} SETTINGS mutations_sync = 1"
+                ))?;
+            }
+        }
+
+        // 3. Retract base tables (`ALTER TABLE ... DELETE` supports tables with
+        //    projections such as `blocks`, `outputs`, and `inputs`, unlike
+        //    lightweight `DELETE FROM`).
         for table in schema::ENTITIES {
             if height % 10_000 == 0 {
                 // Partition-aligned: drop the whole (>= height) partition range
@@ -217,7 +259,7 @@ impl ChLoader {
                 self.run_query(&format!("ALTER TABLE {db}.{table} DROP PARTITION {part}"))?;
             } else {
                 self.run_query(&format!(
-                    "DELETE FROM {db}.{table} WHERE height >= {height}"
+                    "ALTER TABLE {db}.{table} DELETE WHERE height >= {height} SETTINGS mutations_sync = 1"
                 ))?;
             }
         }
@@ -228,7 +270,7 @@ impl ChLoader {
             == "1"
         {
             self.run_query(&format!(
-                "DELETE FROM {db}.{} WHERE height >= {height}",
+                "ALTER TABLE {db}.{} DELETE WHERE height >= {height} SETTINGS mutations_sync = 1",
                 schema::WITNESS_ENTITY
             ))?;
         }
@@ -1691,7 +1733,9 @@ mod tests {
         let log = read_log(&client);
         for table in schema::ENTITIES {
             assert!(
-                log.contains(&format!("DELETE FROM db.{table} WHERE height >= 12345")),
+                log.contains(&format!(
+                    "ALTER TABLE db.{table} DELETE WHERE height >= 12345 SETTINGS mutations_sync = 1"
+                )),
                 "missing delete for {table}: {log}"
             );
         }
@@ -1717,9 +1761,31 @@ mod tests {
                 "missing partition drop for {table}: {log}"
             );
         }
-        // The witness table exists (probe returned 1) and is deleted by height.
+        // Derived serving tables and optional witness table exist (probe
+        // returned 1) and are retracted/reconciled.
+        for derived in schema::HEIGHT_DERIVED_TABLES {
+            assert!(
+                log.contains(&format!(
+                    "ALTER TABLE db.{derived} DELETE WHERE height >= 30000 SETTINGS mutations_sync = 1"
+                )),
+                "missing derived retraction for {derived}: {log}"
+            );
+        }
         assert!(
-            log.contains("DELETE FROM db.witnesses WHERE height >= 30000"),
+            log.contains("ALTER TABLE db.address_stats DELETE")
+                && log.contains("INSERT INTO db.address_stats"),
+            "address_stats reconciliation missing: {log}"
+        );
+        assert!(
+            log.contains("ALTER TABLE db.address_prefix DELETE"),
+            "address_prefix retraction missing: {log}"
+        );
+        assert!(
+            log.contains("ALTER TABLE db.scripthash_map DELETE"),
+            "scripthash_map retraction missing: {log}"
+        );
+        assert!(
+            log.contains("ALTER TABLE db.witnesses DELETE WHERE height >= 30000 SETTINGS mutations_sync = 1"),
             "witness retraction missing: {log}"
         );
         let _ = std::fs::remove_file(&client);

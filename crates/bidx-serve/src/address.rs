@@ -161,6 +161,50 @@ pub fn scripthash_of(script_type: u8, address_hash: &[u8; 32]) -> Option<[u8; 32
     script_pubkey(script_type, address_hash).map(|spk| scripthash(&spk))
 }
 
+/// Canonical Esplora `scriptpubkey_type` label (`Blockstream/electrs` wire format).
+pub fn esplora_script_type(script_type: u8) -> &'static str {
+    match script_type {
+        T_P2PK => "p2pk",
+        T_P2PKH => "p2pkh",
+        T_P2SH => "p2sh",
+        T_P2WPKH => "v0_p2wpkh",
+        T_P2WSH => "v0_p2wsh",
+        T_P2TR => "v1_p2tr",
+        x if x == ScriptType::OpReturn as u8 => "op_return",
+        _ => "unknown",
+    }
+}
+
+/// Format a reconstructed standard `scriptPubKey` into `Blockstream/electrs`
+/// (`rust-bitcoin`) ASM notation. Returns empty string for non-reconstructable scripts.
+pub fn script_pubkey_asm(script_type: u8, address_hash: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    fn push_hex(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(2 * bytes.len());
+        for b in bytes {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+    match script_type {
+        T_P2PKH => format!(
+            "OP_DUP OP_HASH160 OP_PUSHBYTES_20 {} OP_EQUALVERIFY OP_CHECKSIG",
+            push_hex(&address_hash[..20])
+        ),
+        T_P2SH => format!(
+            "OP_HASH160 OP_PUSHBYTES_20 {} OP_EQUAL",
+            push_hex(&address_hash[..20])
+        ),
+        T_P2WPKH => format!("OP_0 OP_PUSHBYTES_20 {}", push_hex(&address_hash[..20])),
+        T_P2WSH => format!("OP_0 OP_PUSHBYTES_32 {}", push_hex(&address_hash[..32])),
+        T_P2TR => format!(
+            "OP_PUSHNUM_1 OP_PUSHBYTES_32 {}",
+            push_hex(&address_hash[..32])
+        ),
+        _ => String::new(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // base58check
 // ---------------------------------------------------------------------------
@@ -665,5 +709,33 @@ mod tests {
         // Non-zero padding bits are rejected when pad=false: 0x01 in 5-bit
         // groups leaves 3 leftover bits (001) that are not zero.
         assert!(convert_bits(&[0x01], 5, 8, false).is_none());
+    }
+
+    #[test]
+    fn esplora_script_type_and_asm_match_electrs_conventions() {
+        let mut h = [0u8; 32];
+        for (i, b) in h.iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        assert_eq!(esplora_script_type(T_P2PK), "p2pk");
+        assert_eq!(esplora_script_type(T_P2PKH), "p2pkh");
+        assert_eq!(esplora_script_type(T_P2SH), "p2sh");
+        assert_eq!(esplora_script_type(T_P2WPKH), "v0_p2wpkh");
+        assert_eq!(esplora_script_type(T_P2WSH), "v0_p2wsh");
+        assert_eq!(esplora_script_type(T_P2TR), "v1_p2tr");
+        assert_eq!(esplora_script_type(ScriptType::OpReturn as u8), "op_return");
+        assert_eq!(esplora_script_type(T_BARE_MULTISIG), "unknown");
+        assert_eq!(esplora_script_type(ScriptType::Unknown as u8), "unknown");
+
+        assert!(script_pubkey_asm(T_P2PKH, &h)
+            .starts_with("OP_DUP OP_HASH160 OP_PUSHBYTES_20 01020304"));
+        assert!(script_pubkey_asm(T_P2PKH, &h).ends_with("OP_EQUALVERIFY OP_CHECKSIG"));
+        assert!(script_pubkey_asm(T_P2SH, &h).starts_with("OP_HASH160 OP_PUSHBYTES_20 01020304"));
+        assert!(script_pubkey_asm(T_P2SH, &h).ends_with("OP_EQUAL"));
+        assert!(script_pubkey_asm(T_P2WPKH, &h).starts_with("OP_0 OP_PUSHBYTES_20 01020304"));
+        assert!(script_pubkey_asm(T_P2WSH, &h).starts_with("OP_0 OP_PUSHBYTES_32 01020304"));
+        assert!(script_pubkey_asm(T_P2TR, &h).starts_with("OP_PUSHNUM_1 OP_PUSHBYTES_32 01020304"));
+        assert_eq!(script_pubkey_asm(T_P2PK, &h), "");
+        assert_eq!(script_pubkey_asm(ScriptType::OpReturn as u8, &h), "");
     }
 }

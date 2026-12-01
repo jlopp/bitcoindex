@@ -373,6 +373,7 @@ dependencies = [
  "bidx-store",
  "clap",
  "crossbeam-channel",
+ "hex",
  "indicatif",
  "libc",
  "parking_lot",
@@ -382,6 +383,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+ "sha2",
  "tracing",
  "tracing-subscriber",
 ]
