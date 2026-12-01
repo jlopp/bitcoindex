@@ -396,6 +396,24 @@ impl ChLoader {
         Ok(())
     }
 
+    /// Fail-fast reachability probe for startup: verify ClickHouse answers a
+    /// trivial `SELECT 1` and, when it does not, surface an actionable error
+    /// naming the resolved endpoint and how to configure it. Unlike
+    /// [`preflight_check`](Self::preflight_check) this does **not** require the
+    /// schema to exist, so it is safe to run before `init_schema`.
+    pub fn check_connectivity(&self) -> Result<(), LoadError> {
+        let scheme = if self.cfg.secure { "https" } else { "http" };
+        let port = driver::resolve_http_port(self.cfg.port, self.cfg.secure, self.cfg.http_port);
+        self.run_query("SELECT 1").map_err(|e| {
+            LoadError::Client(format!(
+                "cannot reach ClickHouse at {scheme}://{}:{port} (database '{}'): {e}. \
+                 Start ClickHouse (for example `docker compose up -d clickhouse`) or point bidx \
+                 at it with `--host`/`--http-port` or `BIDX_CLICKHOUSE__HOST`/`BIDX_CLICKHOUSE__HTTP_PORT`",
+                self.cfg.host, self.cfg.database
+            ))
+        })
+    }
+
     /// Apply any migrations newer than the recorded schema version, in order,
     /// then record the new version. Idempotent: re-running with the version
     /// already current applies nothing.
@@ -2741,6 +2759,44 @@ mod tests {
             "#!/bin/sh\necho 'conn refused' >&2\nexit 1\n",
         );
         assert!(loader_with(down.clone()).preflight_check().is_err());
+        let _ = std::fs::remove_file(&down);
+    }
+
+    #[test]
+    fn check_connectivity_probes_select_and_reports_actionable_error() {
+        let _g = fork_guard();
+        fn write_script(tag: &str, body: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path =
+                std::env::temp_dir().join(format!("bidx-ch-conn-{tag}-{}", std::process::id()));
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, body).unwrap();
+            let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tmp, perms).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+            path
+        }
+
+        // Success only when the probe actually issued `SELECT 1` to the endpoint.
+        let ok = write_script(
+            "ok",
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *\"SELECT 1\"*) exit 0;; esac; done\necho 'expected SELECT 1' >&2\nexit 1\n",
+        );
+        assert!(loader_with(ok.clone()).check_connectivity().is_ok());
+        let _ = std::fs::remove_file(&ok);
+
+        // Unreachable -> actionable message naming the resolved endpoint and the
+        // `--host`/`--http-port` (or env) override so the failure is self-diagnosing.
+        let down = write_script("down", "#!/bin/sh\necho 'connection refused' >&2\nexit 1\n");
+        let err = loader_with(down.clone()).check_connectivity().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cannot reach ClickHouse at http://localhost:8123"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("BIDX_CLICKHOUSE__HTTP_PORT"), "got: {msg}");
+        assert!(msg.contains("database 'db'"), "got: {msg}");
         let _ = std::fs::remove_file(&down);
     }
 

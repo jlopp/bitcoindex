@@ -256,6 +256,9 @@ where
     }
 
     let loader = ChLoader::new(cfg.ch.clone()).context("init ClickHouse loader")?;
+    if !cfg.skip_preflight {
+        crate::preflight::check_clickhouse_connectivity(&loader)?;
+    }
     info!(db = %cfg.ch.database, "ensuring ClickHouse schema & _bidx_sync_state");
     loader
         .init_schema()
@@ -1452,6 +1455,104 @@ mod tests {
         let store = UtxoStore::open_live(&utxo_dir).unwrap();
         assert_eq!(store.tip().unwrap().unwrap().height, 1);
         assert_eq!(ch.watermark.lock().as_ref().unwrap().0, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_daemon_probes_clickhouse_connectivity_before_schema_init() {
+        let ch = MiniChServer::start();
+        let dir = temp_dir("preflight");
+        let utxo_dir = dir.join("utxo");
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend_from_slice(&[0x66u8; 20]);
+        let (b0_raw, b0_hash) = build_raw_block(Hash32::ZERO, 0, &p2wpkh);
+        {
+            let store = UtxoStore::open_live(&utxo_dir).unwrap();
+            let hdr = bidx_core::BlockHeader::parse(b0_raw[..80].try_into().unwrap());
+            let mut fb = bidx_parser::parse_block_full(&b0_raw, 0, b0_hash, &hdr).unwrap();
+            store
+                .apply_block_in_place(0, &mut fb.block_row, &mut fb.txs, &mut fb.inputs, &fb.outputs)
+                .unwrap();
+            store
+                .set_tip(&TipState {
+                    height: 0,
+                    hash: b0_hash,
+                })
+                .unwrap();
+        }
+
+        #[derive(Clone)]
+        struct TipNode {
+            b0_hash: Hash32,
+        }
+        impl RpcTransport for TipNode {
+            fn roundtrip(&self, body: &Value) -> Result<Value, bidx_live::RpcError> {
+                let res = match body["method"].as_str().unwrap_or("") {
+                    "getblockcount" => json!(0u32),
+                    "getblockhash" => json!(self.b0_hash.to_hex()),
+                    "getrawmempool" => json!([]),
+                    _ => json!(null),
+                };
+                Ok(json!({ "result": res, "error": null }))
+            }
+        }
+        let node = TipNode { b0_hash };
+
+        let mut serve_cfg = ServeConfig {
+            api_addr: "127.0.0.1:0".into(),
+            metrics_addr: "localhost:0".into(),
+            ..ServeConfig::default()
+        };
+        serve_cfg.clickhouse.host = "127.0.0.1".into();
+        serve_cfg.clickhouse.http_port = ch.port;
+        serve_cfg.electrum_server.tcp_addr = Some("127.0.0.1:0".into());
+
+        let daemon_cfg = DaemonConfig {
+            blocks_dir,
+            utxo_dir: utxo_dir.clone(),
+            rpc: RpcConfig {
+                url: "http://127.0.0.1:8332".into(),
+                cookie_path: None,
+                user: Some("u".into()),
+                password: Some("p".into()),
+            },
+            zmq_endpoint: None,
+            ch: ch.ch_config(),
+            serve_cfg,
+            network: Network::Mainnet,
+            index_profile: IndexProfile::Serving,
+            threads: Some(2),
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(8),
+            capture_witness: true,
+            max_reorg_depth: 10,
+            // Exercise the connectivity pre-flight branch (all other daemon
+            // tests set this to `true` to bypass the probe).
+            skip_preflight: false,
+            skip_disk_check: true,
+            mempool_poll_interval: Duration::from_millis(10),
+            max_live_ticks: Some(1),
+        };
+
+        run_daemon_with_clients(
+            daemon_cfg,
+            |_| Ok(NodeClient::with_transport(Box::new(node.clone()))),
+            None,
+        )
+        .unwrap();
+
+        // The `SELECT 1` connectivity probe reached ClickHouse before schema init.
+        assert!(ch
+            .queries
+            .lock()
+            .iter()
+            .any(|q| q.contains("SELECT 1")));
+        let store = UtxoStore::open_live(&utxo_dir).unwrap();
+        assert_eq!(store.tip().unwrap().unwrap().height, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

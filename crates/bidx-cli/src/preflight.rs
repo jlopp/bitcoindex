@@ -197,6 +197,24 @@ pub fn check_and_raise_nofile() -> Result<()> {
     Ok(())
 }
 
+/// Fail-fast ClickHouse reachability probe for `bidx run`, so a dead/absent
+/// server is reported with the resolved endpoint and a fix hint *before* any
+/// schema initialization or bulk ingest begins. `loader` is guaranteed to be
+/// able to answer a trivial `SELECT 1` once this returns `Ok`.
+pub fn check_clickhouse_connectivity(loader: &bidx_loader::ChLoader) -> Result<()> {
+    loader
+        .check_connectivity()
+        .context("ClickHouse connectivity pre-flight failed")?;
+    info!(
+        host = %loader.cfg.host,
+        port = loader.cfg.port,
+        http_port = loader.cfg.http_port,
+        database = %loader.cfg.database,
+        "ClickHouse connectivity pre-flight OK"
+    );
+    Ok(())
+}
+
 /// Pure evaluation of available host RAM and user-pinned cache overrides.
 pub fn evaluate_memory_budget(
     available_kb: u64,
@@ -810,6 +828,40 @@ mod tests {
         )
         .unwrap();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_clickhouse_connectivity_reports_ok_and_actionable_failure() {
+        let _g = crate::testlock::fork_guard();
+        init_tracing();
+        use std::os::unix::fs::PermissionsExt;
+        fn script(tag: &str, body: &str) -> std::path::PathBuf {
+            let path =
+                std::env::temp_dir().join(format!("bidx-pf-ch-{tag}-{}", std::process::id()));
+            std::fs::write(&path, body).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+
+        // Reachable -> Ok, and the log line names the resolved endpoint.
+        let ok = script("ok", "#!/bin/sh\nexit 0\n");
+        let loader =
+            bidx_loader::ChLoader::with_client(bidx_loader::ChConfig::default(), ok.clone());
+        check_clickhouse_connectivity(&loader).unwrap();
+        let _ = std::fs::remove_file(&ok);
+
+        // Unreachable -> error names the endpoint, the database, and the override.
+        let down = script("down", "#!/bin/sh\necho 'connection refused' >&2\nexit 1\n");
+        let loader =
+            bidx_loader::ChLoader::with_client(bidx_loader::ChConfig::default(), down.clone());
+        let err = check_clickhouse_connectivity(&loader).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("connectivity pre-flight failed"), "got: {msg}");
+        assert!(msg.contains("cannot reach ClickHouse at http://localhost:8123"), "got: {msg}");
+        assert!(msg.contains("BIDX_CLICKHOUSE__HTTP_PORT"), "got: {msg}");
+        let _ = std::fs::remove_file(&down);
     }
 
     #[test]
