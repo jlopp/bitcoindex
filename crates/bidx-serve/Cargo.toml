@@ -26,6 +26,8 @@ base64.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 ring.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
 bidx-store.workspace = true

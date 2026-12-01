@@ -48,6 +48,8 @@ fn parquet_roundtrip_genesis() {
         weight: 1136,
         total_fee: 0,
         coinbase_value: 5_000_000_000,
+        blk_file_id: 0,
+        blk_data_offset: 8,
     })
     .unwrap();
 
@@ -63,6 +65,7 @@ fn parquet_roundtrip_genesis() {
         input_count: 1,
         output_count: 1,
         has_witness: false,
+        tx_offset: 81,
     })
     .unwrap();
 

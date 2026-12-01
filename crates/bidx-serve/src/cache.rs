@@ -35,7 +35,7 @@ fn shard_index(key: &str) -> usize {
 pub struct Cached {
     pub status: u16,
     pub content_type: &'static str,
-    pub body: Arc<str>,
+    pub body: Arc<[u8]>,
     pub max_age_secs: u64,
     expires: Instant,
 }
@@ -44,7 +44,7 @@ impl Cached {
     pub fn new(
         status: u16,
         content_type: &'static str,
-        body: Arc<str>,
+        body: impl Into<Arc<[u8]>>,
         ttl: Duration,
         max_age_secs: u64,
         now: Instant,
@@ -52,7 +52,7 @@ impl Cached {
         Cached {
             status,
             content_type,
-            body,
+            body: body.into(),
             max_age_secs,
             expires: now + ttl,
         }
@@ -163,8 +163,8 @@ impl ResponseCache {
 mod tests {
     use super::*;
 
-    fn body(s: &str) -> Arc<str> {
-        Arc::from(s)
+    fn body(s: &str) -> Arc<[u8]> {
+        Arc::from(s.as_bytes())
     }
 
     #[test]
@@ -187,7 +187,7 @@ mod tests {
         let hit = c.get("/a", t0 + Duration::from_millis(999)).unwrap();
         assert_eq!(
             (hit.status, hit.content_type, &*hit.body, hit.max_age_secs),
-            (200, "application/json", "x", 1)
+            (200, "application/json", b"x".as_slice(), 1)
         );
         assert!(c.get("/a", t0 + Duration::from_secs(1)).is_none());
         // Expired entry was dropped.
@@ -245,10 +245,10 @@ mod tests {
         c.put(a, Cached::new(200, "t", body("A"), ttl, 60, now), now);
         c.put(b, Cached::new(200, "t", body("B"), ttl, 60, now), now); // a → old
                                                                        // Hit on `a` in old promotes it to young (b → old).
-        assert_eq!(&*c.get(a, now).unwrap().body, "A");
+        assert_eq!(&*c.get(a, now).unwrap().body, b"A");
         c.put(d, Cached::new(200, "t", body("D"), ttl, 60, now), now); // a → old, b dropped
         assert!(c.get(b, now).is_none());
-        assert_eq!(&*c.get(a, now).unwrap().body, "A");
+        assert_eq!(&*c.get(a, now).unwrap().body, b"A");
         // Re-putting a key already in young overwrites without rotating.
         let young_key = a; // promoted again by the get above
         c.put(
@@ -256,8 +256,8 @@ mod tests {
             Cached::new(200, "t", body("A2"), ttl, 60, now),
             now,
         );
-        assert_eq!(&*c.get(young_key, now).unwrap().body, "A2");
-        assert_eq!(&*c.get(d, now).unwrap().body, "D");
+        assert_eq!(&*c.get(young_key, now).unwrap().body, b"A2");
+        assert_eq!(&*c.get(d, now).unwrap().body, b"D");
     }
 
     #[test]

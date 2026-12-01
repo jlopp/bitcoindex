@@ -185,6 +185,12 @@ pub struct BlockRow {
     pub weight: u32,
     pub total_fee: u64,
     pub coinbase_value: u64,
+    /// `blkNNNNN.dat` file id where this block record resides (`u32::MAX` when
+    /// ingested over RPC/ZMQ without local `blk` location).
+    pub blk_file_id: u32,
+    /// Byte offset of the 80-byte block header (i.e. `record_offset + 8`) inside
+    /// `blk{blk_file_id:05}.dat`.
+    pub blk_data_offset: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -201,6 +207,10 @@ pub struct TxRow {
     pub output_count: u32,
     /// Marker/flag witness presence (BIP144).
     pub has_witness: bool,
+    /// Byte offset of this transaction relative to the start of the block's
+    /// 80-byte header (`blk_data_offset + tx_offset` gives the exact `pread`
+    /// offset in `blk{blk_file_id:05}.dat`).
+    pub tx_offset: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

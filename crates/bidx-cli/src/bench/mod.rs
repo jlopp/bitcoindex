@@ -2455,6 +2455,8 @@ mod tests {
                 weight: 400,
                 total_fee: 0,
                 coinbase_value: 5_000_000_000,
+                blk_file_id: 0,
+                blk_data_offset: 8,
             },
             txs: vec![TxRow {
                 height,
@@ -2468,6 +2470,7 @@ mod tests {
                 input_count: 1,
                 output_count: 1,
                 has_witness: false,
+                tx_offset: 81,
             }],
             inputs: vec![InputRow {
                 height,
@@ -3722,6 +3725,7 @@ mod tests {
                 input_count: 1,
                 output_count: 1,
                 has_witness: false,
+                tx_offset: 81,
             }];
             let out0 = OutputRow {
                 height: 0,
@@ -3746,6 +3750,8 @@ mod tests {
                 weight: 0,
                 total_fee: 0,
                 coinbase_value: 1000,
+                blk_file_id: 0,
+                blk_data_offset: 8,
             };
             store
                 .apply_block_in_place(0, &mut blk0, &mut tx0, &mut [], &[out0])
@@ -3764,6 +3770,7 @@ mod tests {
                 input_count: 1,
                 output_count: 0,
                 has_witness: false,
+                tx_offset: 81,
             }];
             let mut inp1 = [InputRow {
                 height: 1,
@@ -3795,6 +3802,8 @@ mod tests {
                 weight: 0,
                 total_fee: 0,
                 coinbase_value: 0,
+                blk_file_id: 0,
+                blk_data_offset: 8,
             };
             let res = store
                 .apply_block_in_place(1, &mut blk1, &mut tx1, &mut inp1, &[])

@@ -270,6 +270,11 @@ enum Cmd {
         #[arg(long)]
         sharded_utxo: bool,
 
+        /// Use the custom pure-Rust 64-shard Robin-Hood mmap UTXO engine (`FlatUtxoEngine`),
+        /// eliminating RocksDB LSM compactions and WAL amplification completely.
+        #[arg(long)]
+        flat_utxo: bool,
+
         #[command(flatten)]
         ch: ChArgs,
     },
@@ -638,6 +643,7 @@ fn run(cli: Cli) -> Result<()> {
             stats_interval,
             use_rev_files,
             sharded_utxo,
+            flat_utxo,
             ch,
         } => {
             if stream_clickhouse && direct_clickhouse {
@@ -649,8 +655,11 @@ fn run(cli: Cli) -> Result<()> {
             if !direct_clickhouse && out.is_none() {
                 anyhow::bail!("--out is required unless --direct-clickhouse is set");
             }
-            if use_rev_files && sharded_utxo {
-                anyhow::bail!("--use-rev-files and --sharded-utxo are mutually exclusive");
+            let engine_flags = (use_rev_files as u8) + (sharded_utxo as u8) + (flat_utxo as u8);
+            if engine_flags > 1 {
+                anyhow::bail!(
+                    "--use-rev-files, --sharded-utxo, and --flat-utxo are mutually exclusive"
+                );
             }
             let net: Option<Network> = network.map(Into::into);
             let params = resolve_bitcoin_params(
@@ -720,6 +729,7 @@ fn run(cli: Cli) -> Result<()> {
                 stream_clickhouse: stream_ch,
                 use_rev_files,
                 sharded_utxo,
+                flat_utxo,
             })?;
         }
 

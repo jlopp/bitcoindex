@@ -221,15 +221,51 @@ pub fn scan_blk_headers(
     path: &Path,
     file_id: u32,
     xor_key: Option<[u8; 8]>,
+    on_record: impl FnMut(BlkRecord),
+) -> Result<u64, BlkError> {
+    scan_blk_headers_from(path, file_id, xor_key, 0, on_record)
+}
+
+/// Like [`scan_blk_headers`], starting at byte `start_offset` (used by
+/// incremental header-index updates to read only newly appended tail records
+/// while batch-hashing 80-byte headers 8 at a time with SIMD `dsha256_80_x8`).
+pub fn scan_blk_headers_from(
+    path: &Path,
+    file_id: u32,
+    xor_key: Option<[u8; 8]>,
+    start_offset: u64,
     mut on_record: impl FnMut(BlkRecord),
 ) -> Result<u64, BlkError> {
     let (file, file_len) = open_with_len(path).map_err(|source| BlkError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    if start_offset > file_len {
+        return Err(BlkError::Corrupt {
+            file_id,
+            offset: start_offset,
+            reason: format!("start_offset {start_offset} exceeds file_len {file_len}"),
+        });
+    }
 
-    let mut pos = 0u64;
+    let mut pos = start_offset;
     let mut raw = [0u8; 8 + BLOCK_HEADER_LEN];
+    let mut batch_locs = [BlockLocation {
+        file_id: 0,
+        offset: 0,
+        record_len: 0,
+    }; 8];
+    let mut batch_hdrs = [BlockHeader {
+        version: 0,
+        prev_hash: bidx_core::Hash32::ZERO,
+        merkle_root: bidx_core::Hash32::ZERO,
+        time: 0,
+        bits: 0,
+        nonce: 0,
+    }; 8];
+    let mut batch_raws = [[0u8; BLOCK_HEADER_LEN]; 8];
+    let mut batch_len = 0usize;
+
     while pos + 8 <= file_len {
         let rem = file_len - pos;
         let want = rem.min((8 + BLOCK_HEADER_LEN) as u64) as usize;
@@ -255,12 +291,6 @@ pub fn scan_blk_headers(
         let bad_magic = !is_known_network_magic(magic);
         let bad_len = len < BLOCK_HEADER_LEN as u64 || len > rem - 8;
         if bad_magic || bad_len {
-            // At offset 0, distinguish preallocated zero padding (raw zeros on
-            // disk or XOR-streamed zeros that decode to `magic == 0`) from a
-            // genuinely malformed file so a wrong `--blocks-dir` still surfaces
-            // "bad magic" / "bad record len". After at least one valid record
-            // (`pos > 0`), any non-magic or truncated tail is preallocated
-            // padding or an incomplete write and ends the scan cleanly.
             if pos == 0 && !raw_first_zero && magic != 0 {
                 let reason = if bad_magic {
                     format!("bad magic 0x{magic:08x}")
@@ -276,22 +306,37 @@ pub fn scan_blk_headers(
             break;
         }
 
-        let mut header_raw = [0u8; BLOCK_HEADER_LEN];
-        header_raw.copy_from_slice(&raw[8..8 + BLOCK_HEADER_LEN]);
-        let header = BlockHeader::parse(&header_raw);
-        let hash = header.hash(&header_raw);
-        let location = BlockLocation {
+        batch_raws[batch_len].copy_from_slice(&raw[8..8 + BLOCK_HEADER_LEN]);
+        batch_hdrs[batch_len] = BlockHeader::parse(&batch_raws[batch_len]);
+        batch_locs[batch_len] = BlockLocation {
             file_id,
             offset: pos,
             record_len: (len + 8) as u32,
         };
-        on_record(BlkRecord {
-            location,
-            header,
-            hash,
-            header_raw,
-        });
+        batch_len += 1;
+        if batch_len == 8 {
+            let hashes = bidx_core::dsha256_80_x8(&batch_raws);
+            for i in 0..8 {
+                on_record(BlkRecord {
+                    location: batch_locs[i],
+                    header: batch_hdrs[i],
+                    hash: hashes[i],
+                    header_raw: batch_raws[i],
+                });
+            }
+            batch_len = 0;
+        }
         pos += 8 + len;
+    }
+
+    for i in 0..batch_len {
+        let hash = batch_hdrs[i].hash(&batch_raws[i]);
+        on_record(BlkRecord {
+            location: batch_locs[i],
+            header: batch_hdrs[i],
+            hash,
+            header_raw: batch_raws[i],
+        });
     }
     bidx_core::drop_file_page_cache(&file);
     Ok(pos)
@@ -1333,6 +1378,35 @@ mod tests {
                 .collect();
             xor_decode_at_offset(&mut encoded, &key, shift);
             assert_eq!(encoded, orig, "shift={shift}");
+        }
+
+        // Exercise >8 records (SIMD 8-way header batch flush + remainder) and
+        // `scan_blk_headers_from` with valid + out-of-bounds `start_offset`.
+        let many_plain = synth_records(11, 80, false);
+        let many_path = tmp.join("blk00008.dat");
+        fs::write(&many_path, &many_plain).unwrap();
+        let mut all_hashes = Vec::new();
+        let end_all = scan_blk_headers(&many_path, 8, None, |r| {
+            assert_eq!(r.hash, bidx_core::dsha256(&r.header_raw));
+            all_hashes.push(r.hash);
+        })
+        .unwrap();
+        assert_eq!(all_hashes.len(), 11);
+        assert_eq!(end_all, many_plain.len() as u64);
+
+        // Incremental tail scan from record #3 (`3 * 88` bytes).
+        let mut tail_hashes = Vec::new();
+        let end_tail = scan_blk_headers_from(&many_path, 8, None, 3 * 88, |r| {
+            tail_hashes.push(r.hash);
+        })
+        .unwrap();
+        assert_eq!(end_tail, end_all);
+        assert_eq!(tail_hashes.as_slice(), &all_hashes[3..]);
+
+        // `start_offset > file_len` surfaces `BlkError::Corrupt`.
+        match scan_blk_headers_from(&many_path, 8, None, end_all + 1, |_| {}) {
+            Err(BlkError::Corrupt { reason, .. }) => assert!(reason.contains("exceeds file_len")),
+            other => panic!("expected Corrupt for start_offset > file_len, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&tmp);

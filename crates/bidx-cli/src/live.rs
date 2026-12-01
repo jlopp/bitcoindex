@@ -301,6 +301,8 @@ mod tests {
                 weight: 0,
                 total_fee: 0,
                 coinbase_value: 100,
+                blk_file_id: u32::MAX,
+                blk_data_offset: 0,
             },
             txs: vec![bidx_core::TxRow {
                 height,
@@ -314,6 +316,7 @@ mod tests {
                 input_count: 1,
                 output_count: 1,
                 has_witness: false,
+                tx_offset: 81,
             }],
             inputs: vec![bidx_core::InputRow {
                 height,
@@ -411,6 +414,7 @@ mod tests {
             input_count: 1,
             output_count: 1,
             has_witness: false,
+            tx_offset: 120,
         });
         block.inputs.push(bidx_core::InputRow {
             height: 7,
@@ -673,10 +677,10 @@ mod tests {
         out.retract_from(5).unwrap();
         out.finish().unwrap();
 
-        // The block row reached the blocks pipe, and the P2WPKH address was
-        // emitted once into `address_prefix`.
+        // The block row reached the blocks pipe (156 bytes including blk_file_id
+        // and blk_data_offset), and the P2WPKH address was emitted once into `address_prefix`.
         let blocks_out = std::fs::read(format!("{}.blocks.out", client.display())).unwrap();
-        assert_eq!(blocks_out.len(), 144);
+        assert_eq!(blocks_out.len(), 156);
         let ap_out = std::fs::read(format!("{}.address_prefix.out", client.display())).unwrap();
         assert!(!ap_out.is_empty());
         // The retraction issued deletes for every base table at the floor.
@@ -757,10 +761,8 @@ pub fn run_live(cfg: LiveConfig) -> Result<()> {
 
     let zmq = match &resolved_zmq {
         Some(ep) => {
-            info!(endpoint = %ep, "connecting ZMQ hashblock subscriber");
-            Some(ZmqSubscriber::connect(&ZmqConfig {
-                hashblock_endpoint: ep.clone(),
-            })?)
+            info!(endpoint = %ep, "connecting ZMQ block/sequence subscriber");
+            Some(ZmqSubscriber::connect(&ZmqConfig::all_topics(ep.clone()))?)
         }
         None => {
             warn!("no --zmq endpoint given and pre-flight skipped; using RPC poll fallback");

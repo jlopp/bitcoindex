@@ -242,6 +242,80 @@ impl LiveTracker {
         Ok(())
     }
 
+    /// Fast zero-RPC path for applying a ZMQ `rawblock` frame directly onto the
+    /// local tip!
+    ///
+    /// Returns `Ok(true)` if the block's `prev_hash` exactly matched `local.hash`
+    /// and the block was parsed and applied in memory without any RPC roundtrip.
+    /// Returns `Ok(false)` if:
+    /// * there is no stored local tip yet,
+    /// * the block is already our current tip (`hash == local.hash`), or
+    /// * `header.prev_hash != local.hash` (out-of-order block, gap, or reorg), in
+    ///   which case the caller falls back to `catch_up`.
+    pub fn try_apply_raw_block<F>(&self, raw: &[u8], on_event: &mut F) -> Result<bool, TrackerError>
+    where
+        F: FnMut(TrackerEvent, Option<&bidx_parser::FullBlock>),
+    {
+        let Some(local) = self.utxo.tip()? else {
+            return Ok(false);
+        };
+        let (header, hdr_raw) = parse_header(raw)?;
+        let hash = bidx_core::dsha256(&hdr_raw);
+        if hash == local.hash {
+            return Ok(true);
+        }
+        if header.prev_hash != local.hash {
+            return Ok(false);
+        }
+
+        let next_height = local.height + 1;
+        let mut block = parse_block_full_opts(
+            raw,
+            next_height,
+            hash,
+            &header,
+            ParseOptions {
+                capture_witness: self.cfg.capture_witness,
+            },
+        )?;
+
+        let stats = self.utxo.apply_block_in_place(
+            next_height,
+            &mut block.block_row,
+            &mut block.txs,
+            &mut block.inputs,
+            &block.outputs,
+        )?;
+
+        let new_tip = TipState {
+            height: next_height,
+            hash,
+        };
+        self.utxo.set_tip(&new_tip)?;
+        if stats.missing > 0 {
+            // coverage-exempt — `warn!` field expressions are only evaluated when a subscriber is installed
+            warn!(
+                height = next_height,
+                missing = stats.missing,
+                "missing prevouts"
+            );
+        }
+        on_event(
+            TrackerEvent::Applied {
+                height: next_height,
+                hash,
+            },
+            Some(&block),
+        );
+        on_event(
+            TrackerEvent::CaughtUp {
+                height: next_height,
+            },
+            None,
+        );
+        Ok(true)
+    }
+
     // coverage-exempt — `live_loop` is the long-running tip watcher. In
     // the no-ZMQ branch it polls forever, and with ZMQ it loops forever, so it
     // cannot return inside a test (it is exited by killing the process). Its
@@ -264,21 +338,31 @@ impl LiveTracker {
             }
         };
         loop {
-            match zmq.next_block_hash() {
-                Ok(_hash) => {
-                    // A new block arrived (or several, possibly out of order /
-                    // on a stale branch). Rather than trust the notification's
-                    // hash/height, re-run catch_up: it's idempotent, cheap
-                    // (usually a single getblockhash+getblock), and correctly
-                    // resolves any reorg via the undo log.
-                    if let Err(e) = self.catch_up(on_event) {
-                        error!(error = %e, "catch_up failed in live loop");
-                        // On transient RPC errors, keep going; on reorg-too-
-                        // deep, surface by returning.
-                        if matches!(e, TrackerError::ReorgTooDeep(_)) {
-                            return Err(e);
+            match zmq.next_event() {
+                Ok(env) => {
+                    let applied_fast = match env.event {
+                        crate::zmqsub::ZmqEvent::RawBlock(raw) if !env.sequence_gap => {
+                            self.try_apply_raw_block(&raw, on_event).unwrap_or(false)
                         }
-                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        crate::zmqsub::ZmqEvent::RawTx(_)
+                        | crate::zmqsub::ZmqEvent::Sequence {
+                            kind:
+                                crate::zmqsub::SequenceKind::MempoolAcceptance { .. }
+                                | crate::zmqsub::SequenceKind::MempoolRemoval { .. },
+                            ..
+                        } if !env.sequence_gap => true,
+                        _ => false,
+                    };
+                    if !applied_fast {
+                        if let Err(e) = self.catch_up(on_event) {
+                            error!(error = %e, "catch_up failed in live loop");
+                            // On transient RPC errors, keep going; on reorg-too-
+                            // deep, surface by returning.
+                            if matches!(e, TrackerError::ReorgTooDeep(_)) {
+                                return Err(e);
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
                     }
                 }
                 Err(e) => {
@@ -1130,6 +1214,68 @@ mod tests {
             })
             .unwrap();
         assert!(saw_block);
+        let _ = std::fs::remove_dir_all(&utxo_dir);
+    }
+
+    #[test]
+    fn try_apply_raw_block_applies_zero_rpc_and_falls_back_on_mismatch_or_no_tip() {
+        let (raw_g, h_g) = synth_block(0, Hash32::ZERO, 50_0000_0000);
+        let (raw_1, h_1) = synth_block(1, h_g, 50_0000_0000);
+        let (raw_2, h_2) = synth_block(2, h_1, 50_0000_0000);
+
+        // Node returns error on every RPC method to prove zero RPC calls happen!
+        struct PanicRpc;
+        impl RpcTransport for PanicRpc {
+            fn roundtrip(
+                &self,
+                _body: &serde_json::Value,
+            ) -> Result<serde_json::Value, crate::node::RpcError> {
+                Err(crate::node::RpcError::BadResponse("no rpc allowed".into()))
+            }
+        }
+
+        let utxo_dir = tmp_utxo("rawblock-fast");
+        let utxo = Arc::new(UtxoStore::open_live(&utxo_dir).unwrap());
+        let tracker = LiveTracker::new(
+            NodeClient::with_transport(Box::new(PanicRpc)),
+            None,
+            utxo.clone(),
+            TrackerConfig::default(),
+        );
+
+        // 1. No tip yet -> returns Ok(false).
+        assert!(!tracker.try_apply_raw_block(&raw_1, &mut |_, _| {}).unwrap());
+
+        // Seed tip at genesis.
+        utxo.set_tip(&TipState {
+            height: 0,
+            hash: h_g,
+        })
+        .unwrap();
+
+        // 2. Duplicate genesis block -> returns Ok(true) idempotently.
+        assert!(tracker.try_apply_raw_block(&raw_g, &mut |_, _| {}).unwrap());
+
+        // 3. Out-of-order height 2 before height 1 -> prev_hash mismatch -> returns Ok(false).
+        assert!(!tracker.try_apply_raw_block(&raw_2, &mut |_, _| {}).unwrap());
+
+        // 4. Valid height 1 -> applies directly in memory with zero RPC!
+        let mut applied = Vec::new();
+        assert!(tracker
+            .try_apply_raw_block(&raw_1, &mut |ev, blk| {
+                if let TrackerEvent::Applied { height, hash } = ev {
+                    assert!(blk.is_some());
+                    applied.push((height, hash));
+                }
+            })
+            .unwrap());
+        assert_eq!(applied, vec![(1, h_1)]);
+        assert_eq!(utxo.tip().unwrap().unwrap().height, 1);
+
+        // 5. Valid height 2 -> applies directly in memory with zero RPC!
+        assert!(tracker.try_apply_raw_block(&raw_2, &mut |_, _| {}).unwrap());
+        assert_eq!(utxo.tip().unwrap().unwrap().hash, h_2);
+
         let _ = std::fs::remove_dir_all(&utxo_dir);
     }
 }

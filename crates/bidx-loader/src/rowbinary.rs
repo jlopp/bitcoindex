@@ -18,11 +18,11 @@ use bidx_core::{BlockRow, InputRow, OutputRow, TxRow, WitnessRow};
 /// Column list for `blocks`, in schema order. `fee_rate` is omitted: it is a
 /// materialized column ClickHouse computes itself.
 pub const BLOCKS_COLS: &str = "height, hash, prev_hash, merkle_root, time, bits, nonce, \
-     version, tx_count, size, weight, total_fee, coinbase_value";
+     version, tx_count, size, weight, total_fee, coinbase_value, blk_file_id, blk_data_offset";
 
 /// Column list for `transactions` (again excluding the materialized `fee_rate`).
 pub const TXS_COLS: &str = "height, tx_index, txid, version, locktime, size, weight, fee, \
-     input_count, output_count, has_witness";
+     input_count, output_count, has_witness, tx_offset";
 
 /// Column list for `inputs` (schema v3: enriched in place with `spent_*` fields, `txid` pruned).
 pub const INPUTS_COLS: &str = "height, tx_index, input_index, prev_txid, prev_vout, \
@@ -113,6 +113,8 @@ pub fn block(r: &BlockRow, out: &mut Vec<u8>) {
     u32_(out, r.weight);
     u64_(out, r.total_fee);
     u64_(out, r.coinbase_value);
+    u32_(out, r.blk_file_id);
+    u64_(out, r.blk_data_offset);
 }
 
 /// Encode one `transactions` row. `bool` maps to `UInt8` (0/1).
@@ -128,6 +130,7 @@ pub fn tx(r: &TxRow, out: &mut Vec<u8>) {
     u32_(out, r.input_count);
     u32_(out, r.output_count);
     u8_(out, r.has_witness as u8);
+    u32_(out, r.tx_offset);
 }
 
 /// Encode one `inputs` row (schema v3: `txid` pruned, `spent_*` appended). `bool` maps to `UInt8` (0/1).
@@ -234,6 +237,8 @@ mod tests {
             weight: 6,
             total_fee: 7,
             coinbase_value: 8,
+            blk_file_id: 9,
+            blk_data_offset: 1024,
         }
     }
 
@@ -250,6 +255,7 @@ mod tests {
             input_count: 7,
             output_count: 8,
             has_witness: true,
+            tx_offset: 81,
         }
     }
 
@@ -286,30 +292,33 @@ mod tests {
 
     /// The full `blocks` row must be exactly the schema width: 4 (height) +
     /// 3×32 (hashes) + 7×4 (time, bits, nonce, version, tx_count, size, weight)
-    /// + 2×8 (total_fee, coinbase_value) = 144 bytes, height little-endian first.
+    /// + 2×8 (total_fee, coinbase_value) + 4 (blk_file_id) + 8 (blk_data_offset) = 156 bytes.
     #[test]
     fn block_row_layout_is_little_endian_and_fixed_width() {
         let mut out = Vec::new();
         block(&sample_block(), &mut out);
-        assert_eq!(out.len(), 4 + 32 * 3 + 4 * 7 + 8 * 2);
+        assert_eq!(out.len(), 4 + 32 * 3 + 4 * 7 + 8 * 2 + 4 + 8);
         assert_eq!(&out[0..4], &0x0102_0304u32.to_le_bytes());
         assert_eq!(&out[4..36], &[0xAA; 32]);
         // version is the first Int32 after the three hashes + time/bits/nonce.
         let ver_at = 4 + 32 * 3 + 4 * 3;
         assert_eq!(&out[ver_at..ver_at + 4], &(-7i32).to_le_bytes());
+        assert_eq!(&out[144..148], &9u32.to_le_bytes());
+        assert_eq!(&out[148..156], &1024u64.to_le_bytes());
     }
 
     #[test]
     fn tx_row_encodes_bool_as_one_byte() {
         let mut out = Vec::new();
         tx(&sample_tx(), &mut out);
-        assert_eq!(out.len(), 4 + 4 + 32 + 4 + 4 + 4 + 4 + 8 + 4 + 4 + 1);
-        assert_eq!(*out.last().unwrap(), 1, "has_witness=true -> 1");
+        assert_eq!(out.len(), 4 + 4 + 32 + 4 + 4 + 4 + 4 + 8 + 4 + 4 + 1 + 4);
+        assert_eq!(out[72], 1, "has_witness=true -> 1");
+        assert_eq!(&out[73..77], &81u32.to_le_bytes());
         let mut t = sample_tx();
         t.has_witness = false;
         let mut out2 = Vec::new();
         tx(&t, &mut out2);
-        assert_eq!(*out2.last().unwrap(), 0);
+        assert_eq!(out2[72], 0);
     }
 
     #[test]

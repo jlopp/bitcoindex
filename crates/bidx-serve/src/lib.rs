@@ -23,9 +23,12 @@ pub mod esplora;
 pub mod health;
 pub mod limits;
 pub mod metrics;
+pub mod raw_chain;
+pub mod rowbinary;
 pub mod server;
 pub mod service;
 pub mod shutdown;
+pub mod singleflight;
 pub mod store;
 
 #[cfg(test)]

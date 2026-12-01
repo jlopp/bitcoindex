@@ -55,10 +55,20 @@ pub fn wait_for_signal(poll: Duration) {
 
 /// Stop flag shared by listeners, plus the addresses to poke so blocked
 /// `accept` calls return promptly.
-#[derive(Default)]
 pub struct Shutdown {
     stopping: AtomicBool,
     wake: Mutex<Vec<SocketAddr>>,
+    notify: tokio::sync::Notify,
+}
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self {
+            stopping: AtomicBool::new(false),
+            wake: Mutex::new(Vec::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 impl Shutdown {
@@ -70,6 +80,15 @@ impl Shutdown {
         self.stopping.load(Ordering::SeqCst)
     }
 
+    /// Async wait until `trigger()` is invoked (returns immediately if already stopping).
+    pub async fn stopped(&self) {
+        let notified = self.notify.notified();
+        if self.is_stopping() {
+            return;
+        }
+        notified.await;
+    }
+
     /// Record a listener address to wake on [`trigger`](Self::trigger).
     pub fn register(&self, addr: SocketAddr) {
         self.wake.lock().push(wake_target(addr));
@@ -78,6 +97,7 @@ impl Shutdown {
     /// Stop all listeners. Idempotent.
     pub fn trigger(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
         let addrs: Vec<SocketAddr> = self.wake.lock().clone();
         for addr in addrs {
             let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(1));

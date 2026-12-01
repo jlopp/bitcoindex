@@ -21,4 +21,6 @@ pub use mempool::{
 };
 pub use node::{BlockchainInfo, NodeClient, RpcConfig, RpcError, RpcTransport, ZmqNotification};
 pub use tracker::{LiveTracker, TrackerConfig, TrackerEvent};
-pub use zmqsub::{ZmqConfig, ZmqSubscriber};
+pub use zmqsub::{
+    parse_zmq_multipart, SequenceKind, ZmqConfig, ZmqEnvelope, ZmqError, ZmqEvent, ZmqSubscriber,
+};

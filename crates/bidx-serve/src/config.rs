@@ -50,6 +50,9 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     /// Optional stateful Electrum TCP / TLS / WebSocket listener settings.
     pub electrum_server: ElectrumServerConfig,
+    /// Optional local Bitcoin Core `blocks/` directory (`blkNNNNN.dat`) for
+    /// zero-RPC positional `pread` serving of raw transactions and blocks.
+    pub blocks_dir: Option<String>,
 }
 
 /// Stateful Electrum 1.4 server configuration (TCP, TLS, WebSocket, push subscriptions).
@@ -296,6 +299,7 @@ impl Default for Config {
             auth: AuthConfig::default(),
             rate_limit: RateLimitConfig::default(),
             electrum_server: ElectrumServerConfig::default(),
+            blocks_dir: None,
         }
     }
 }
@@ -355,6 +359,9 @@ impl Config {
         }
         if let Some(v) = get("BIDX_RUST_LOG") {
             self.log = v;
+        }
+        if let Some(v) = get("BIDX_BLOCKS_DIR") {
+            self.blocks_dir = (!v.trim().is_empty()).then(|| v.trim().to_string());
         }
         // Nested ClickHouse settings use the `__` separator.
         if let Some(v) = get("BIDX_CLICKHOUSE__HOST") {
@@ -645,6 +652,7 @@ struct FileConfig {
     esplora_enabled: Option<bool>,
     electrum_enabled: Option<bool>,
     log: Option<String>,
+    blocks_dir: Option<String>,
     clickhouse: Option<FileClickHouse>,
     node: Option<FileNode>,
     server: Option<FileServer>,
@@ -840,6 +848,9 @@ impl FileConfig {
         }
         if let Some(v) = self.log {
             cfg.log = v;
+        }
+        if let Some(v) = self.blocks_dir {
+            cfg.blocks_dir = (!v.trim().is_empty()).then(|| v);
         }
         if let Some(ch) = self.clickhouse {
             if let Some(v) = ch.host {

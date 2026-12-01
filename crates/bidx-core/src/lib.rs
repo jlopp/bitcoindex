@@ -19,7 +19,10 @@ pub use disk::{
     projected_total_bytes, read_checkpoints, DiskCheckpoint, FsStat, Network,
     CHECKPOINT_HEIGHT_STEP, MIN_FREE_BYTES,
 };
-pub use hash::{dsha256, hash160, Hash32};
+pub use hash::{
+    dsha256, dsha256_64_x8, dsha256_80_x8, dsha256_batch, dsha256_split3, hash160,
+    merkle_root_simd, Hash32,
+};
 pub use mem::{
     drop_file_page_cache, plan_cache_budget, plan_memory, plan_memory_for_host, trim_allocator,
     CacheBudget, MemoryPlan,

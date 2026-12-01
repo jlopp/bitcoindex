@@ -16,12 +16,12 @@
 use crate::config::Config;
 use crate::store::{self, Store, StoreError};
 use bidx_live::{Mempool, NodeClient, PrevoutLookup};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 /// Maximum history / unspent rows fetched per Electrum call.
-const ELECTRUM_ROW_CAP: u32 = 10_000;
+pub const ELECTRUM_ROW_CAP: u32 = 10_000;
 
 /// A JSON-RPC error (code + message).
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +64,7 @@ pub struct Electrum<'a> {
     pub mempool: Option<&'a Mempool>,
     pub node: Option<&'a NodeClient>,
     pub utxo: Option<&'a dyn PrevoutLookup>,
+    pub raw_chain: Option<&'a crate::raw_chain::RawChainReader>,
 }
 
 impl<'a> Electrum<'a> {
@@ -74,6 +75,7 @@ impl<'a> Electrum<'a> {
             mempool: None,
             node: None,
             utxo: None,
+            raw_chain: None,
         }
     }
 
@@ -89,6 +91,14 @@ impl<'a> Electrum<'a> {
 
     pub fn with_utxo(mut self, utxo: Option<&'a dyn PrevoutLookup>) -> Self {
         self.utxo = utxo;
+        self
+    }
+
+    pub fn with_raw_chain(
+        mut self,
+        raw_chain: Option<&'a crate::raw_chain::RawChainReader>,
+    ) -> Self {
+        self.raw_chain = raw_chain;
         self
     }
 
@@ -162,6 +172,326 @@ impl<'a> Electrum<'a> {
         Ok(None)
     }
 
+    /// Execute a JSON-RPC batch (`[req1, req2, ...]`), coalescing multi-scripthash
+    /// `get_balance`, `get_history`, `listunspent`, and `subscribe` lookups into
+    /// batched ClickHouse `WHERE ... IN (...)` queries (Project 7).
+    pub fn handle_batch_items(
+        &self,
+        items: &[Value],
+    ) -> Vec<(Option<Value>, Result<(String, [u8; 32], String, Value), (Value, RpcError)>)> {
+        // Collect all valid scripthashes referenced by batchable scripthash methods.
+        let mut scripthashes = Vec::new();
+        let mut seen_sh = FxHashSet::default();
+        let mut needs_stats = false;
+        let mut needs_history = false;
+        let mut needs_utxos = false;
+
+        for item in items {
+            let Some(m) = item.get("method").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let empty = Value::Null;
+            let params = item.get("params").unwrap_or(&empty);
+            match m {
+                "blockchain.scripthash.get_balance" => {
+                    if let Ok((sh, _)) = Self::parse_scripthash_param(params) {
+                        if seen_sh.insert(sh) {
+                            scripthashes.push(sh);
+                        }
+                        needs_stats = true;
+                    }
+                }
+                "blockchain.scripthash.get_history" | "blockchain.scripthash.subscribe" => {
+                    if let Ok((sh, _)) = Self::parse_scripthash_param(params) {
+                        if seen_sh.insert(sh) {
+                            scripthashes.push(sh);
+                        }
+                        needs_history = true;
+                    }
+                }
+                "blockchain.scripthash.listunspent" => {
+                    if let Ok((sh, _)) = Self::parse_scripthash_param(params) {
+                        if seen_sh.insert(sh) {
+                            scripthashes.push(sh);
+                        }
+                        needs_utxos = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Prefetch scripthash -> address_hash resolution and requested data tables in batch!
+        let sh_map_res = if scripthashes.len() >= 2 {
+            Some(self.store.resolve_scripthashes_batch(&scripthashes))
+        } else {
+            None
+        };
+
+        let mut resolved_sh: FxHashMap<[u8; 32], [u8; 32]> = FxHashMap::default();
+        let mut batch_err: Option<RpcError> = None;
+
+        if let Some(res) = sh_map_res {
+            match res {
+                Ok(m) => {
+                    for &sh in &scripthashes {
+                        if let Some(&(_, addr)) = m.get(&sh) {
+                            resolved_sh.insert(sh, addr);
+                        } else if let Some(mp) = self.mempool {
+                            if let Some((_, addr)) = mp.resolve_scripthash(&sh) {
+                                resolved_sh.insert(sh, addr);
+                            }
+                        }
+                    }
+                }
+                Err(e) => batch_err = Some(RpcError::from(e)),
+            }
+        }
+
+        let unique_addrs: Vec<[u8; 32]> = {
+            let mut set = FxHashSet::default();
+            resolved_sh
+                .values()
+                .copied()
+                .filter(|a| set.insert(*a))
+                .collect()
+        };
+
+        let mut stats_map: Option<FxHashMap<[u8; 32], store::AddressStatsRow>> = None;
+        let mut hist_map: Option<FxHashMap<[u8; 32], Vec<store::HistoryRow>>> = None;
+        let mut utxo_map: Option<FxHashMap<[u8; 32], Vec<store::UtxoRow>>> = None;
+
+        if batch_err.is_none() && scripthashes.len() >= 2 && !unique_addrs.is_empty() {
+            if needs_stats {
+                match self.store.address_stats_batch(&unique_addrs) {
+                    Ok(m) => stats_map = Some(m),
+                    Err(e) => batch_err = Some(RpcError::from(e)),
+                }
+            }
+            if batch_err.is_none() && needs_history {
+                match self
+                    .store
+                    .address_history_batch(&unique_addrs, ELECTRUM_ROW_CAP)
+                {
+                    Ok(m) => hist_map = Some(m),
+                    Err(e) => batch_err = Some(RpcError::from(e)),
+                }
+            }
+            if batch_err.is_none() && needs_utxos {
+                match self
+                    .store
+                    .address_utxos_batch(&unique_addrs, ELECTRUM_ROW_CAP)
+                {
+                    Ok(m) => utxo_map = Some(m),
+                    Err(e) => batch_err = Some(RpcError::from(e)),
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            let id_opt = item.get("id").cloned();
+            let id_val = id_opt.clone().unwrap_or(Value::Null);
+            let Some(method) = item.get("method").and_then(|v| v.as_str()) else {
+                results.push((
+                    Some(id_val.clone()),
+                    Err((
+                        id_val,
+                        RpcError {
+                            code: -32600,
+                            message: "invalid request: missing method".into(),
+                        },
+                    )),
+                ));
+                continue;
+            };
+            let empty = Value::Null;
+            let params = item.get("params").unwrap_or(&empty);
+
+            // Fast-path when we have pre-batched data for >=2 scripthashes:
+            if scripthashes.len() >= 2
+                && matches!(
+                    method,
+                    "blockchain.scripthash.get_balance"
+                        | "blockchain.scripthash.get_history"
+                        | "blockchain.scripthash.listunspent"
+                        | "blockchain.scripthash.subscribe"
+                )
+            {
+                if let Some(ref e) = batch_err {
+                    results.push((id_opt, Err((id_val, e.clone()))));
+                    continue;
+                }
+                match Self::parse_scripthash_param(params) {
+                    Ok((sh_wire, disp_hex)) => {
+                        let addr_opt = resolved_sh.get(&sh_wire).copied();
+                        let val = match (method, addr_opt) {
+                            ("blockchain.scripthash.get_balance", None) => {
+                                json!({ "confirmed": 0, "unconfirmed": 0 })
+                            }
+                            ("blockchain.scripthash.get_balance", Some(addr)) => {
+                                let confirmed = stats_map
+                                    .as_ref()
+                                    .and_then(|m| m.get(&addr))
+                                    .map(|s| s.funded_sum.saturating_sub(s.spent_sum))
+                                    .unwrap_or(0);
+                                let unconfirmed = self
+                                    .mempool
+                                    .map(|mp| mp.address_unconfirmed_delta(&addr))
+                                    .unwrap_or(0);
+                                json!({ "confirmed": confirmed, "unconfirmed": unconfirmed })
+                            }
+                            ("blockchain.scripthash.get_history", None) => json!([]),
+                            ("blockchain.scripthash.get_history", Some(addr)) => {
+                                let empty_rows = Vec::new();
+                                let rows = hist_map
+                                    .as_ref()
+                                    .and_then(|m| m.get(&addr))
+                                    .unwrap_or(&empty_rows);
+                                self.format_history(&addr, rows)
+                            }
+                            ("blockchain.scripthash.subscribe", None) => Value::Null,
+                            ("blockchain.scripthash.subscribe", Some(addr)) => {
+                                let empty_rows = Vec::new();
+                                let rows = hist_map
+                                    .as_ref()
+                                    .and_then(|m| m.get(&addr))
+                                    .unwrap_or(&empty_rows);
+                                let mp_items = self
+                                    .mempool
+                                    .map(|mp| mp.electrum_mempool(&addr))
+                                    .unwrap_or_default();
+                                match scripthash_status_with_mempool(rows, &mp_items) {
+                                    Some(s) => json!(s),
+                                    None => Value::Null,
+                                }
+                            }
+                            (_, None) => json!([]),
+                            (_, Some(addr)) => {
+                                let empty_rows = Vec::new();
+                                let rows = utxo_map
+                                    .as_ref()
+                                    .and_then(|m| m.get(&addr))
+                                    .unwrap_or(&empty_rows);
+                                self.format_unspent(&addr, rows)
+                            }
+                        };
+                        results.push((
+                            id_opt,
+                            Ok((method.to_string(), sh_wire, disp_hex, val)),
+                        ));
+                    }
+                    Err(e) => results.push((id_opt, Err((id_val, e)))),
+                }
+                continue;
+            }
+
+            // Fallback to single-item dispatch:
+            let sh_meta = Self::parse_scripthash_param(params).unwrap_or(([0u8; 32], String::new()));
+            match self.handle(method, params) {
+                Ok(val) => results.push((
+                    id_opt,
+                    Ok((method.to_string(), sh_meta.0, sh_meta.1, val)),
+                )),
+                Err(e) => results.push((id_opt, Err((id_val, e)))),
+            }
+        }
+        results
+    }
+
+    fn format_history(&self, hash: &[u8; 32], rows: &[store::HistoryRow]) -> Value {
+        let mut out: Vec<Value> = dedup_history(rows)
+            .into_iter()
+            .map(|(disp, height)| json!({ "tx_hash": disp, "height": height }))
+            .collect();
+        if let Some(mp) = self.mempool {
+            for item in mp.electrum_mempool(hash) {
+                out.push(json!({
+                    "tx_hash": display_hash(&item.txid),
+                    "height": item.height,
+                    "fee": item.fee,
+                }));
+            }
+        }
+        json!(out)
+    }
+
+    fn format_unspent(&self, hash: &[u8; 32], rows: &[store::UtxoRow]) -> Value {
+        let mut out: Vec<Value> = Vec::with_capacity(rows.len());
+        for u in rows {
+            if let Some(mp) = self.mempool {
+                if let Ok(txid_wire) = store::parse_hex32(&u.txid) {
+                    if mp.outpoint_spend(&txid_wire, u.output_index).is_some() {
+                        continue;
+                    }
+                }
+            }
+            out.push(json!({
+                "tx_hash": store::reverse_hex(&u.txid).unwrap_or_else(|_| u.txid.clone()),
+                "tx_pos": u.output_index,
+                "height": u.height,
+                "value": u.value_sat,
+            }));
+        }
+        if let Some(mp) = self.mempool {
+            for mu in mp.address_unspent_outputs(hash) {
+                out.push(json!({
+                    "tx_hash": display_hash(&mu.txid),
+                    "tx_pos": mu.vout,
+                    "height": 0,
+                    "value": mu.value_sat,
+                }));
+            }
+        }
+        json!(out)
+    }
+
+    /// Resolve status hashes for a slice of forward scripthashes in at most 2 ClickHouse queries!
+    pub fn batch_statuses(
+        &self,
+        scripthashes: &[[u8; 32]],
+    ) -> Result<Vec<([u8; 32], Option<String>)>, RpcError> {
+        if scripthashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sh_map = self.store.resolve_scripthashes_batch(scripthashes)?;
+        let mut sh_to_addr: FxHashMap<[u8; 32], [u8; 32]> = FxHashMap::default();
+        let mut addrs = Vec::new();
+        let mut seen = FxHashSet::default();
+        for &sh in scripthashes {
+            let resolved = sh_map
+                .get(&sh)
+                .map(|&(_, a)| a)
+                .or_else(|| self.mempool.and_then(|mp| mp.resolve_scripthash(&sh).map(|(_, a)| a)));
+            if let Some(addr) = resolved {
+                sh_to_addr.insert(sh, addr);
+                if seen.insert(addr) {
+                    addrs.push(addr);
+                }
+            }
+        }
+        let hist_map = if addrs.is_empty() {
+            FxHashMap::default()
+        } else {
+            self.store
+                .address_history_batch(&addrs, ELECTRUM_ROW_CAP)?
+        };
+        let empty = Vec::new();
+        let mut out = Vec::with_capacity(scripthashes.len());
+        for &sh in scripthashes {
+            if let Some(&addr) = sh_to_addr.get(&sh) {
+                let rows = hist_map.get(&addr).unwrap_or(&empty);
+                let mp_items = self
+                    .mempool
+                    .map(|mp| mp.electrum_mempool(&addr))
+                    .unwrap_or_default();
+                out.push((sh, scripthash_status_with_mempool(rows, &mp_items)));
+            } else {
+                out.push((sh, None));
+            }
+        }
+        Ok(out)
+    }
     /// Parse and reverse a display-order scripthash string into forward wire `SHA256(scriptPubKey)`.
     pub fn parse_scripthash_param(params: &Value) -> Result<([u8; 32], String), RpcError> {
         let sh = params
@@ -281,20 +611,7 @@ impl<'a> Electrum<'a> {
             return Ok(json!([]));
         };
         let rows = self.store.address_history(&hash, ELECTRUM_ROW_CAP)?;
-        let mut out: Vec<Value> = dedup_history(&rows)
-            .into_iter()
-            .map(|(disp, height)| json!({ "tx_hash": disp, "height": height }))
-            .collect();
-        if let Some(mp) = self.mempool {
-            for item in mp.electrum_mempool(&hash) {
-                out.push(json!({
-                    "tx_hash": display_hash(&item.txid),
-                    "height": item.height,
-                    "fee": item.fee,
-                }));
-            }
-        }
-        Ok(json!(out))
+        Ok(self.format_history(&hash, &rows))
     }
 
     fn get_mempool(&self, params: &Value) -> Result<Value, RpcError> {
@@ -323,33 +640,7 @@ impl<'a> Electrum<'a> {
             return Ok(json!([]));
         };
         let rows = self.store.address_utxos(&hash, ELECTRUM_ROW_CAP)?;
-        let mut out: Vec<Value> = Vec::with_capacity(rows.len());
-        for u in &rows {
-            if let Some(mp) = self.mempool {
-                if let Ok(txid_wire) = store::parse_hex32(&u.txid) {
-                    if mp.outpoint_spend(&txid_wire, u.output_index).is_some() {
-                        continue;
-                    }
-                }
-            }
-            out.push(json!({
-                "tx_hash": store::reverse_hex(&u.txid).unwrap_or_else(|_| u.txid.clone()),
-                "tx_pos": u.output_index,
-                "height": u.height,
-                "value": u.value_sat,
-            }));
-        }
-        if let Some(mp) = self.mempool {
-            for mu in mp.address_unspent_outputs(&hash) {
-                out.push(json!({
-                    "tx_hash": display_hash(&mu.txid),
-                    "tx_pos": mu.vout,
-                    "height": 0,
-                    "value": mu.value_sat,
-                }));
-            }
-        }
-        Ok(json!(out))
+        Ok(self.format_unspent(&hash, &rows))
     }
 
     /// `blockchain.scripthash.subscribe` returns the current status hash (or
@@ -421,14 +712,31 @@ impl<'a> Electrum<'a> {
 
         let raw_opt = if let Some(mp) = self.mempool.and_then(|m| m.get_tx(&wire)) {
             Some(mp.raw)
-        } else if let Some(node) = self.node {
-            match node.get_raw_transaction(&bidx_core::Hash32(wire)) {
-                Ok(raw) => Some(raw),
-                Err(bidx_live::RpcError::Rpc { code: -5, .. }) => None,
-                Err(e) => return Err(RpcError::internal(&e.to_string())),
-            }
         } else {
-            None
+            let mut from_chain = None;
+            if let Some(rc) = self.raw_chain {
+                if let Some(pos) = self.store.tx_raw_pos(&wire)? {
+                    if let Ok(raw) = rc.read_raw_tx(
+                        pos.blk_file_id,
+                        pos.blk_data_offset,
+                        pos.tx_offset,
+                        pos.tx_len,
+                    ) {
+                        from_chain = Some(raw);
+                    }
+                }
+            }
+            if from_chain.is_some() {
+                from_chain
+            } else if let Some(node) = self.node {
+                match node.get_raw_transaction(&bidx_core::Hash32(wire)) {
+                    Ok(raw) => Some(raw),
+                    Err(bidx_live::RpcError::Rpc { code: -5, .. }) => None,
+                    Err(e) => return Err(RpcError::internal(&e.to_string())),
+                }
+            } else {
+                None
+            }
         };
 
         let Some(raw) = raw_opt else {
@@ -1129,6 +1437,134 @@ mod tests {
         let e: RpcError = StoreError::Transport("boom".into()).into();
         assert_eq!(e.code, -32603);
         assert!(e.message.contains("boom"));
+    }
+
+    #[test]
+    fn batch_multi_scripthash_coalescing_and_error_paths() {
+        use crate::rowbinary::RbWriter;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Display scripthashes (reversed in `parse_scripthash_param`):
+        // symmetric 0x11..11, 0x22..22, 0x33..33 (unseen).
+        let sh1 = hex64(0x11);
+        let sh2 = hex64(0x22);
+        let sh3 = hex64(0x33);
+
+        let queries = std::sync::Arc::new(AtomicUsize::new(0));
+        let q_clone = queries.clone();
+
+        struct BatchRbMock(std::sync::Arc<AtomicUsize>);
+        impl crate::store::Transport for BatchRbMock {
+            fn query(&self, _: &str) -> Result<String, StoreError> {
+                unreachable!()
+            }
+            fn supports_row_binary(&self) -> bool {
+                true
+            }
+            fn query_row_binary(&self, sql: &str) -> Result<Vec<u8>, StoreError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut w = RbWriter::new();
+                if sql.contains("GROUP BY scripthash") {
+                    w.write_hash32(&[0x11; 32])
+                        .write_u8(4)
+                        .write_hash32(&[0xaa; 32]);
+                    w.write_hash32(&[0x22; 32])
+                        .write_u8(4)
+                        .write_hash32(&[0xbb; 32]);
+                } else if sql.contains("address_stats") {
+                    if sql.contains("GROUP BY") {
+                        w.write_hash32(&[0xaa; 32]);
+                    }
+                    w.write_u64(1)
+                        .write_u64(12_000)
+                        .write_u64(0)
+                        .write_u64(0)
+                        .write_u64(1);
+                } else if sql.contains("address_history") {
+                    if sql.contains("LIMIT") && sql.contains("BY address_hash") {
+                        w.write_hash32(&[0xaa; 32]);
+                    }
+                    w.write_hash32(&[0x01; 32])
+                        .write_u32(10)
+                        .write_u32(1)
+                        .write_i64(12_000)
+                        .write_u8(0);
+                } else if sql.contains("utxos_by_address") {
+                    if sql.contains("BY u.address_hash") {
+                        w.write_hash32(&[0xaa; 32]);
+                    }
+                    w.write_hash32(&[0x01; 32])
+                        .write_u32(0)
+                        .write_u64(12_000)
+                        .write_u32(10)
+                        .write_u32(1)
+                        .write_hash32(&[0x02; 32])
+                        .write_u32(1000);
+                }
+                Ok(w.into_vec())
+            }
+        }
+
+        let s = Store::new(Box::new(BatchRbMock(q_clone)), "bitcoin");
+        let e = Electrum::new(&s, cfg());
+
+        let batch = vec![
+            json!({"id": 1, "method": "blockchain.scripthash.get_balance", "params": [sh1]}),
+            json!({"id": 2, "method": "blockchain.scripthash.get_balance", "params": [sh3]}),
+            json!({"id": 3, "method": "blockchain.scripthash.get_history", "params": [sh1]}),
+            json!({"id": 4, "method": "blockchain.scripthash.get_history", "params": [sh3]}),
+            json!({"id": 5, "method": "blockchain.scripthash.listunspent", "params": [sh1]}),
+            json!({"id": 6, "method": "blockchain.scripthash.listunspent", "params": [sh3]}),
+            json!({"id": 7, "method": "blockchain.scripthash.subscribe", "params": [sh1]}),
+            json!({"id": 8, "method": "blockchain.scripthash.subscribe", "params": [sh2]}),
+            json!({"id": 9, "method": "blockchain.scripthash.subscribe", "params": [sh3]}),
+            json!({"id": 10, "method": "blockchain.scripthash.get_balance", "params": ["bad_hex"]}),
+            json!({"id": 11}), // missing method
+            json!({"id": 12, "method": "server.ping", "params": []}),
+        ];
+
+        let out = e.handle_batch_items(&batch);
+        assert_eq!(out.len(), 12);
+        // Only 4 underlying ClickHouse queries ran for 9 scripthash RPCs across 3 addresses!
+        // (1 scripthash_map + 1 address_stats + 1 address_history + 1 utxos_by_address)
+        assert_eq!(queries.load(Ordering::SeqCst), 4);
+
+        // Verify values:
+        assert_eq!(out[0].1.as_ref().unwrap().3["confirmed"], 12_000);
+        assert_eq!(out[1].1.as_ref().unwrap().3["confirmed"], 0);
+        assert_eq!(out[2].1.as_ref().unwrap().3.as_array().unwrap().len(), 1);
+        assert_eq!(out[3].1.as_ref().unwrap().3.as_array().unwrap().len(), 0);
+        assert_eq!(out[4].1.as_ref().unwrap().3.as_array().unwrap().len(), 1);
+        assert_eq!(out[5].1.as_ref().unwrap().3.as_array().unwrap().len(), 0);
+        assert!(out[6].1.as_ref().unwrap().3.is_string());
+        assert!(out[7].1.as_ref().unwrap().3.is_null()); // sh2 resolved to 0xbb, empty history -> null
+        assert!(out[8].1.as_ref().unwrap().3.is_null()); // sh3 unseen -> null
+        assert!(out[9].1.is_err()); // bad_hex
+        assert!(out[10].1.is_err()); // missing method
+        assert!(out[11].1.as_ref().unwrap().3.is_null()); // server.ping
+
+        // `batch_statuses` empty + non-empty:
+        assert!(e.batch_statuses(&[]).unwrap().is_empty());
+        let bs = e.batch_statuses(&[[0x11; 32], [0x33; 32]]).unwrap();
+        assert_eq!(bs.len(), 2);
+        assert!(bs[0].1.is_some());
+        assert!(bs[1].1.is_none());
+
+        // Transport failure propagation in batch:
+        struct FailBatch;
+        impl crate::store::Transport for FailBatch {
+            fn query(&self, _: &str) -> Result<String, StoreError> {
+                Err(StoreError::Transport("down".into()))
+            }
+        }
+        let s_fail = Store::new(Box::new(FailBatch), "bitcoin");
+        let e_fail = Electrum::new(&s_fail, cfg());
+        let fail_out = e_fail.handle_batch_items(&[
+            json!({"id": 1, "method": "blockchain.scripthash.get_balance", "params": [sh1]}),
+            json!({"id": 2, "method": "blockchain.scripthash.get_balance", "params": [sh2]}),
+        ]);
+        assert!(fail_out[0].1.is_err());
+        assert!(fail_out[1].1.is_err());
     }
 
     fn hex_decode(s: &str) -> Vec<u8> {

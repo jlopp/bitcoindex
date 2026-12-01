@@ -36,12 +36,16 @@ use thiserror::Error;
 pub enum UtxoError {
     #[error(transparent)]
     Rocks(#[from] rocksdb::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error("no undo record for height {0}")]
     NoUndo(u32),
     #[error("corrupt undo record at height {0}")]
     CorruptUndo(u32),
     #[error("tip state missing")]
     NoTip,
+    #[error("corrupt flat UTXO store: {0}")]
+    CorruptFlat(String),
 }
 
 const CF_UNDO: &str = "undo";
@@ -1081,7 +1085,7 @@ pub struct BlockUndo {
 }
 
 impl BlockUndo {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.spent.len() * 68 + self.created.len() * 36 + 16);
         put_varint(&mut out, self.spent.len() as u64);
         for (key, val) in &self.spent {
@@ -1095,7 +1099,7 @@ impl BlockUndo {
         out
     }
 
-    fn decode(mut b: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(mut b: &[u8]) -> Option<Self> {
         let n_spent = read_varint(&mut b)? as usize;
         let mut spent = Vec::with_capacity(n_spent.min(65_536));
         for _ in 0..n_spent {
@@ -3669,6 +3673,7 @@ mod tests {
             input_count: 1,
             output_count: 1,
             has_witness: false,
+            tx_offset: 0,
         }
     }
 

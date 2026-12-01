@@ -15,11 +15,12 @@
 use crate::config::ServerConfig;
 use crate::service::{HttpResponse, Request, Service};
 use crate::shutdown::Shutdown;
-use crossbeam_channel::{RecvTimeoutError, TrySendError};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::io::{BufRead, Cursor, Read, Write};
+use std::net::{IpAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::sync::Semaphore;
 
 /// Maximum request body we will read (JSON-RPC batches are tiny).
 const MAX_BODY: usize = 1 << 20;
@@ -185,129 +186,245 @@ pub fn write_response<W: Write>(
     w.flush()
 }
 
-fn handle_connection(stream: TcpStream, svc: &Service, opts: &ServerOptions, stop: &Shutdown) {
+const SHED_PAYLOAD: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: 27\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"error\":\"server overload\"}";
+
+async fn read_line_async<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    line: &mut String,
+) -> std::io::Result<Option<()>> {
+    line.clear();
+    let n = r.take(MAX_LINE).read_line(line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if !line.ends_with('\n') && n as u64 >= MAX_LINE {
+        return Err(invalid("line too long"));
+    }
+    Ok(Some(()))
+}
+
+/// Async non-blocking HTTP/1.1 request parser over any `AsyncBufRead`.
+pub async fn read_request_async<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    peer: Option<IpAddr>,
+) -> std::io::Result<Option<Request>> {
+    let mut line = String::new();
+    match read_line_async(r, &mut line).await {
+        Ok(None) => return Ok(None),
+        Ok(Some(())) => {}
+        Err(e) => return Err(e),
+    }
+    let mut parts = line.trim_end().split(' ');
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let http11 = parts.next() == Some("HTTP/1.1");
+    if method.is_empty() {
+        return Err(invalid("empty request line"));
+    }
+
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    let mut connection: Option<String> = None;
+    loop {
+        if read_line_async(r, &mut line).await?.is_none() || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(invalid("too many headers"));
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim();
+        match k.as_str() {
+            "content-length" => {
+                content_length = v.parse().map_err(|_| invalid("bad content-length"))?;
+                if content_length > MAX_BODY {
+                    return Err(invalid("body too large"));
+                }
+            }
+            "transfer-encoding" => return Err(invalid("transfer-encoding not supported")),
+            "connection" => connection = Some(v.to_ascii_lowercase()),
+            _ => {}
+        }
+        headers.push((k, v.to_string()));
+    }
+    let mut body = vec![0u8; content_length];
+    r.read_exact(&mut body).await?;
+
+    let has = |tok: &str| {
+        connection
+            .as_deref()
+            .is_some_and(|c| c.split(',').any(|t| t.trim() == tok))
+    };
+    let mut req = Request::new(&method, &target, &String::from_utf8_lossy(&body));
+    req.headers = headers;
+    req.peer = peer;
+    req.keep_alive = if http11 {
+        !has("close")
+    } else {
+        has("keep-alive")
+    };
+    Ok(Some(req))
+}
+
+async fn write_response_async<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    resp: &HttpResponse,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let mut head = Vec::with_capacity(256 + resp.body.len());
+    write_response(&mut Cursor::new(&mut head), resp, keep_alive)?;
+    tokio::time::timeout(IO_TIMEOUT, async {
+        w.write_all(&head).await?;
+        w.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))?
+}
+
+async fn handle_connection_async(
+    stream: tokio::net::TcpStream,
+    svc: Arc<Service>,
+    opts: Arc<ServerOptions>,
+    stop: Arc<Shutdown>,
+) {
     let peer = stream.peer_addr().ok().map(|a| a.ip());
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let mut reader = BufReader::new(&stream);
-    let mut writer = BufWriter::with_capacity(16 * 1024, &stream);
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = TokioBufReader::new(read_half);
     let mut served = 0u32;
+
     loop {
         let timeout = match (served, opts.keep_alive) {
             (0, _) | (_, None) => IO_TIMEOUT,
+            (_, Some(ka)) if ka.is_zero() => return,
             (_, Some(ka)) => ka,
         };
-        if stream.set_read_timeout(Some(timeout)).is_err() {
-            return;
-        }
-        let req = match read_request(&mut reader, peer) {
-            Ok(Some(req)) => req,
-            Ok(None) => return,
-            Err(_) => {
+        let req = match tokio::time::timeout(timeout, read_request_async(&mut reader, peer)).await {
+            Ok(Ok(Some(req))) => req,
+            Ok(Ok(None)) | Err(_) => return,
+            Ok(Err(_)) => {
                 let bad = HttpResponse::json(400, "{\"error\":\"bad request\"}".to_string());
-                let _ = write_response(&mut writer, &bad, false);
+                let _ = write_response_async(&mut write_half, &bad, false).await;
                 return;
             }
         };
         served += 1;
-        let resp = svc.handle(&req);
-        let keep = req.keep_alive
+        let svc_c = Arc::clone(&svc);
+        let req_ka = req.keep_alive;
+        let resp = match tokio::task::spawn_blocking(move || svc_c.handle(&req)).await {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let keep = req_ka
             && opts.keep_alive.is_some()
             && served < opts.max_requests_per_conn
             && !stop.is_stopping();
-        if write_response(&mut writer, &resp, keep).is_err() || !keep {
+        if write_response_async(&mut write_half, &resp, keep)
+            .await
+            .is_err()
+            || !keep
+        {
             return;
         }
     }
 }
 
-fn shed(mut stream: TcpStream) {
-    let _ = stream.set_write_timeout(Some(SHED_WRITE_TIMEOUT));
-    let _ = stream.write_all(
-        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: 27\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"error\":\"server overload\"}",
-    );
+async fn shed_async(mut stream: tokio::net::TcpStream) {
+    let _ = tokio::time::timeout(SHED_WRITE_TIMEOUT, async {
+        stream.write_all(SHED_PAYLOAD).await?;
+        stream.flush().await
+    })
+    .await;
 }
 
-/// The accept loop: hand each connection to the pool, shed when the queue is
-/// full, stop once `stop` is set (checked after each accept, which
-/// [`Shutdown::trigger`] wakes). Generic over the connection source so
-/// accept errors can be exercised.
-fn dispatch<I>(
-    incoming: I,
-    tx: &crossbeam_channel::Sender<TcpStream>,
-    metrics: &crate::metrics::Metrics,
-    stop: &Shutdown,
-) where
-    I: Iterator<Item = std::io::Result<TcpStream>>,
-{
-    for stream in incoming {
+/// Async non-blocking epoll/kqueue HTTP/1.1 serve loop backed by `tokio` (Project 7).
+/// Enforces exact `workers + queue` active connection bounds via `Semaphore::try_acquire_owned`,
+/// shedding excess sockets immediately with `503 Retry-After: 1`.
+pub async fn serve_until_async(
+    std_listener: TcpListener,
+    service: Arc<Service>,
+    opts: ServerOptions,
+    stop: Arc<Shutdown>,
+) -> std::io::Result<()> {
+    stop.register(std_listener.local_addr()?);
+    std_listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(std_listener)?;
+    let max_active = opts.workers.saturating_add(opts.queue).max(1);
+    let sem = Arc::new(Semaphore::new(max_active));
+    let opts = Arc::new(opts);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    loop {
         if stop.is_stopping() {
             break;
         }
-        let stream = match stream {
-            Ok(s) => s,
-            // coverage-exempt — `Err` arm runs (lines below hit), tarpaulin omits counter on pattern header
-            Err(e) => {
-                // EMFILE and friends: back off instead of spinning.
-                tracing::warn!(error = %e, "accept failed");
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
+        tokio::select! {
+            biased;
+            _ = stop.stopped() => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        if stop.is_stopping() {
+                            break;
+                        }
+                        match Arc::clone(&sem).try_acquire_owned() {
+                            Ok(permit) => {
+                                let svc = Arc::clone(&service);
+                                let o = Arc::clone(&opts);
+                                let st = Arc::clone(&stop);
+                                join_set.spawn(async move {
+                                    handle_connection_async(stream, svc, o, st).await;
+                                    drop(permit);
+                                });
+                            }
+                            Err(_) => {
+                                service.metrics.inc_shed();
+                                tokio::spawn(shed_async(stream));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "accept failed");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
             }
-        };
-        match tx.try_send(stream) {
-            Ok(()) => {}
-            // coverage-exempt — `Full` arm runs (`inc_shed`/`shed` below hit), tarpaulin omits counter on pattern header
-            Err(TrySendError::Full(s)) => {
-                metrics.inc_shed();
-                shed(s);
-            }
-            Err(TrySendError::Disconnected(_)) => break,
+            Some(_) = join_set.join_next(), if !join_set.is_empty() => {}
         }
     }
+
+    let drain_all = async {
+        while join_set.join_next().await.is_some() {}
+    };
+    if tokio::time::timeout(opts.shutdown_timeout, drain_all)
+        .await
+        .is_err()
+    {
+        tracing::warn!("shutdown timeout reached with requests still in flight");
+        join_set.abort_all();
+    }
+    Ok(())
 }
 
-/// Serve `listener` until `stop` is triggered, then drain. Returns once the
-/// workers have finished (or `opts.shutdown_timeout` elapsed).
+/// Serve `listener` until `stop` is triggered, running on a multi-threaded
+/// non-blocking `tokio` epoll/kqueue reactor (Project 7).
 pub fn serve_until(
     listener: TcpListener,
     service: Arc<Service>,
     opts: ServerOptions,
     stop: Arc<Shutdown>,
 ) -> std::io::Result<()> {
-    stop.register(listener.local_addr()?);
-    let (tx, rx) = crossbeam_channel::bounded::<TcpStream>(opts.queue);
-    // Each worker holds a clone of `done_tx`; the channel disconnects when
-    // the last worker exits.
-    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
-    let opts = Arc::new(opts);
-    for i in 0..opts.workers {
-        let rx = rx.clone();
-        let svc = service.clone();
-        let opts = opts.clone();
-        let stop = stop.clone();
-        let done = done_tx.clone();
-        std::thread::Builder::new()
-            .name(format!("bidx-http-{i}"))
-            .spawn(move || {
-                for stream in rx.iter() {
-                    handle_connection(stream, &svc, &opts, &stop);
-                }
-                drop(done);
-            })?;
-    }
-    drop(done_tx);
-    drop(rx);
-
-    dispatch(listener.incoming(), &tx, &service.metrics, &stop);
-    drop(tx);
-    match done_rx.recv_timeout(opts.shutdown_timeout) {
-        Err(RecvTimeoutError::Timeout) => {
-            tracing::warn!("shutdown timeout reached with requests still in flight");
-        }
-        // Nothing sends on `done`; workers signal completion by disconnecting.
-        Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
-    }
-    Ok(())
+    let worker_threads = opts.workers.clamp(1, 16);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(opts.workers.max(16))
+        .enable_all()
+        .thread_name("bidx-http")
+        .build()?;
+    rt.block_on(serve_until_async(listener, service, opts, stop))
 }
 
 /// Serve forever on an already-bound listener with the service's
@@ -332,7 +449,8 @@ mod tests {
     use crate::health::Health;
     use crate::metrics::Metrics;
     use crate::testutil::store as mock_store;
-    use std::io::Cursor;
+    use std::io::{BufReader, Cursor};
+    use std::net::TcpStream;
 
     fn service_with_cfg(routes: &[(&str, &str)], cfg: Config) -> Arc<Service> {
         let (s, _) = mock_store(routes, r#"{"data":[],"rows":0}"#);
@@ -722,24 +840,63 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_backs_off_on_accept_errors_and_stops_when_the_pool_is_gone() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let _client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        let (accepted, _) = l.accept().unwrap();
-        let (tx, rx) = crossbeam_channel::bounded::<TcpStream>(1);
-        drop(rx);
-        let metrics = Metrics::new();
-        let stop = Shutdown::new();
-        let items: Vec<std::io::Result<TcpStream>> = vec![
-            Err(std::io::Error::other("too many open files")),
-            Ok(accepted),
-            Err(std::io::Error::other("never reached")),
-        ];
-        let mut it = items.into_iter();
-        dispatch(&mut it, &tx, &metrics, &stop);
-        // The error was skipped, the stream hit a disconnected pool → stop.
-        assert_eq!(it.count(), 1, "loop ended at the disconnected send");
-        assert!(metrics.render().contains("bidx_shed_total 0\n"));
+    fn read_request_async_parses_and_rejects_invalid_headers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let raw = b"POST /tx?a=1 HTTP/1.1\r\nHost: h\r\nno-colon\r\nContent-Length: 2\r\n\r\n{}";
+            let mut r = TokioBufReader::new(&raw[..]);
+            let req = read_request_async(&mut r, None).await.unwrap().unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.body, "{}");
+            assert!(req.keep_alive);
+
+            // HTTP/1.0 Keep-Alive vs default close
+            let r10 = b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n";
+            assert!(read_request_async(&mut TokioBufReader::new(&r10[..]), None)
+                .await
+                .unwrap()
+                .unwrap()
+                .keep_alive);
+            let r10_close = b"GET / HTTP/1.0\r\n\r\n";
+            assert!(!read_request_async(&mut TokioBufReader::new(&r10_close[..]), None)
+                .await
+                .unwrap()
+                .unwrap()
+                .keep_alive);
+
+            // EOF + error cases
+            assert!(read_request_async(&mut TokioBufReader::new(&b""[..]), None)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(read_request_async(&mut TokioBufReader::new(&b"\r\n"[..]), None)
+                .await
+                .is_err());
+            assert!(read_request_async(
+                &mut TokioBufReader::new(&b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"[..]),
+                None
+            )
+            .await
+            .is_err());
+            assert!(read_request_async(
+                &mut TokioBufReader::new(&b"POST / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n"[..]),
+                None
+            )
+            .await
+            .is_err());
+            let long_line = format!("GET /{} HTTP/1.1\r\n\r\n", "x".repeat(MAX_LINE as usize));
+            assert!(read_request_async(&mut TokioBufReader::new(long_line.as_bytes()), None)
+                .await
+                .is_err());
+            let many_hdrs: String = (0..=MAX_HEADERS).map(|i| format!("X-{i}: v\r\n")).collect();
+            let raw_many = format!("GET / HTTP/1.1\r\n{many_hdrs}\r\n");
+            assert!(read_request_async(&mut TokioBufReader::new(raw_many.as_bytes()), None)
+                .await
+                .is_err());
+        });
     }
 
     #[test]

@@ -77,63 +77,94 @@ impl Request {
     }
 }
 
-/// A shared, immutable response body. Cloning is a refcount bump, so cache
-/// hits never copy the payload.
+/// A shared, immutable response body (UTF-8 JSON/text or raw binary bytes).
+/// Cloning is a refcount bump, so cache hits never copy the payload.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Body(Arc<str>);
+pub struct Body(Arc<[u8]>);
 
 impl Body {
-    pub fn as_arc(&self) -> &Arc<str> {
+    pub fn as_arc(&self) -> &Arc<[u8]> {
         &self.0
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("")
     }
 }
 
 impl std::ops::Deref for Body {
     type Target = str;
     fn deref(&self) -> &str {
-        &self.0
+        self.as_str()
     }
 }
 
 impl std::fmt::Debug for Body {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&*self.0, f)
+        match std::str::from_utf8(&self.0) {
+            Ok(s) => std::fmt::Debug::fmt(s, f),
+            Err(_) => write!(f, "<{} raw bytes>", self.0.len()),
+        }
     }
 }
 
 impl std::fmt::Display for Body {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 impl From<String> for Body {
     fn from(s: String) -> Self {
-        Body(Arc::from(s))
+        Body(Arc::from(s.into_bytes()))
+    }
+}
+
+impl From<Vec<u8>> for Body {
+    fn from(v: Vec<u8>) -> Self {
+        Body(Arc::from(v))
     }
 }
 
 impl From<Arc<str>> for Body {
     fn from(s: Arc<str>) -> Self {
-        Body(s)
+        Body(Arc::from(s.as_bytes()))
+    }
+}
+
+impl From<Arc<[u8]>> for Body {
+    fn from(b: Arc<[u8]>) -> Self {
+        Body(b)
     }
 }
 
 impl PartialEq<str> for Body {
     fn eq(&self, other: &str) -> bool {
-        &*self.0 == other
+        &*self.0 == other.as_bytes()
     }
 }
 
 impl PartialEq<&str> for Body {
     fn eq(&self, other: &&str) -> bool {
-        &*self.0 == *other
+        &*self.0 == other.as_bytes()
     }
 }
 
 impl PartialEq<String> for Body {
     fn eq(&self, other: &String) -> bool {
-        *self.0 == **other
+        &*self.0 == other.as_bytes()
     }
 }
 
@@ -184,6 +215,15 @@ impl HttpResponse {
             status,
             content_type: "text/plain; charset=utf-8",
             body: body.into().into(),
+            cache_control: CacheControl::NoStore,
+            retry_after: None,
+        }
+    }
+    pub fn binary(status: u16, body: Vec<u8>) -> Self {
+        HttpResponse {
+            status,
+            content_type: "application/octet-stream",
+            body: body.into(),
             cache_control: CacheControl::NoStore,
             retry_after: None,
         }
@@ -243,6 +283,7 @@ pub struct Service {
     pub mempool: Option<Arc<bidx_live::Mempool>>,
     pub node: Option<Arc<bidx_live::NodeClient>>,
     pub utxo: Option<Arc<dyn bidx_live::PrevoutLookup>>,
+    pub raw_chain: Option<Arc<crate::raw_chain::RawChainReader>>,
     limiter: Limiter,
     cache: Option<ResponseCache>,
 }
@@ -259,6 +300,10 @@ impl Service {
             .cache
             .enabled
             .then(|| ResponseCache::new(cfg.cache.max_entries));
+        let raw_chain = cfg
+            .blocks_dir
+            .as_deref()
+            .map(|d| Arc::new(crate::raw_chain::RawChainReader::open(d)));
         Service {
             store,
             cfg,
@@ -267,6 +312,7 @@ impl Service {
             mempool: None,
             node: None,
             utxo: None,
+            raw_chain,
             limiter,
             cache,
         }
@@ -284,6 +330,14 @@ impl Service {
 
     pub fn with_utxo(mut self, utxo: Option<Arc<dyn bidx_live::PrevoutLookup>>) -> Self {
         self.utxo = utxo;
+        self
+    }
+
+    pub fn with_raw_chain(
+        mut self,
+        raw_chain: Option<Arc<crate::raw_chain::RawChainReader>>,
+    ) -> Self {
+        self.raw_chain = raw_chain;
         self
     }
 
@@ -402,7 +456,8 @@ impl Service {
             let e = Esplora::with_metrics(&self.store, &self.cfg, &self.metrics)
                 .with_mempool(self.mempool.as_deref())
                 .with_node(self.node.as_deref())
-                .with_utxo(self.utxo.as_deref());
+                .with_utxo(self.utxo.as_deref())
+                .with_raw_chain(self.raw_chain.as_deref());
             let r = e.post_tx(&req.body);
             if r.status == 200 {
                 self.invalidate_cache_prefixes(&[
@@ -538,7 +593,8 @@ impl Service {
         let e = Esplora::with_metrics(&self.store, &self.cfg, &self.metrics)
             .with_mempool(self.mempool.as_deref())
             .with_node(self.node.as_deref())
-            .with_utxo(self.utxo.as_deref());
+            .with_utxo(self.utxo.as_deref())
+            .with_raw_chain(self.raw_chain.as_deref());
         let segs: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
         let limit = req
             .query_param("limit")
@@ -567,6 +623,7 @@ impl Service {
                 (r, f)
             }
             ["block", hash, "header"] => (e.block_header(hash), Freshness::Tip),
+            ["block", hash, "raw"] => (e.block_raw(hash), Freshness::Tip),
             ["block", hash, "status"] => (e.block_status(hash), Freshness::Tip),
             ["block", hash, "txids"] => (e.block_txids(hash), Freshness::Tip),
             ["block-height", h] => match h.parse::<u32>() {
@@ -616,6 +673,7 @@ impl Service {
                 (r, f)
             }
             ["tx", txid, "hex"] => (e.tx_hex(txid), Freshness::Tip),
+            ["tx", txid, "raw"] => (e.tx_raw(txid), Freshness::Tip),
             ["tx", txid, "status"] => (e.tx_status(txid), Freshness::Tip),
             // Outspends change when a previously unspent output is spent.
             ["tx", txid, "outspends"] => (e.tx_outspends(txid), Freshness::Address),
@@ -645,7 +703,37 @@ impl Service {
         let el = Electrum::new(&self.store, &self.cfg)
             .with_mempool(self.mempool.as_deref())
             .with_node(self.node.as_deref())
-            .with_utxo(self.utxo.as_deref());
+            .with_utxo(self.utxo.as_deref())
+            .with_raw_chain(self.raw_chain.as_deref());
+        if let Some(batch) = parsed.as_array() {
+            if batch.is_empty() {
+                return HttpResponse::json(
+                    200,
+                    json_rpc_error(serde_json::Value::Null, -32600, "empty batch"),
+                );
+            }
+            let items = el.handle_batch_items(batch);
+            let mut responses = Vec::with_capacity(items.len());
+            for (id_opt, outcome) in items {
+                match outcome {
+                    Ok((_, _, _, res)) => {
+                        if let Some(id) = id_opt {
+                            responses.push(serde_json::json!({
+                                "jsonrpc": "2.0", "id": id, "result": res
+                            }));
+                        }
+                    }
+                    Err((id, e)) => {
+                        if id_opt.is_some() {
+                            responses.push(serde_json::json!({
+                                "jsonrpc": "2.0", "id": id, "error": { "code": e.code, "message": e.message }
+                            }));
+                        }
+                    }
+                }
+            }
+            return HttpResponse::json(200, serde_json::Value::Array(responses).to_string());
+        }
         let id = parsed.get("id").cloned().unwrap_or(serde_json::Value::Null);
         let method = match parsed.get("method").and_then(|m| m.as_str()) {
             Some(m) => m,
@@ -666,6 +754,9 @@ impl Service {
 }
 
 fn render_esplora(r: esplora::Response) -> HttpResponse {
+    if let Some(bytes) = r.bytes {
+        return HttpResponse::binary(r.status, bytes);
+    }
     if let Some(text) = r.text {
         return HttpResponse::text(r.status, text);
     }
@@ -1708,5 +1799,23 @@ mod tests {
         handle3.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn http_electrum_endpoint_handles_batch_array_and_empty_batch() {
+        let svc = service_with(&[]);
+        let empty_resp = svc.handle(&Request::new("POST", "/electrum", "[]"));
+        assert_eq!(empty_resp.status, 200);
+        assert!(empty_resp.body.contains("-32600"));
+
+        let batch_body = r#"[{"jsonrpc":"2.0","id":1,"method":"server.ping"},{"jsonrpc":"2.0","method":"server.ping"},{"jsonrpc":"2.0","id":2,"method":"unknown.method"}]"#;
+        let resp = svc.handle(&Request::new("POST", "/electrum", batch_body));
+        assert_eq!(resp.status, 200);
+        let arr: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+        let items = arr.as_array().unwrap();
+        // 2 responses (notification had no `id` so was omitted).
+        assert_eq!(items.len(), 2);
+        assert!(items[0]["result"].is_null());
+        assert_eq!(items[1]["error"]["code"], -32601);
     }
 }

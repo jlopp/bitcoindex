@@ -39,6 +39,9 @@ pub struct Response {
     /// When `Some`, the HTTP response should be rendered as `text/plain` with
     /// this exact string rather than JSON-serializing `body`.
     pub text: Option<String>,
+    /// When `Some`, the HTTP response should be rendered as `application/octet-stream`
+    /// with these raw binary bytes.
+    pub bytes: Option<Vec<u8>>,
 }
 
 impl Response {
@@ -47,6 +50,7 @@ impl Response {
             status: 200,
             body,
             text: None,
+            bytes: None,
         }
     }
     pub fn ok_text(s: impl Into<String>) -> Self {
@@ -55,6 +59,15 @@ impl Response {
             status: 200,
             body: Value::String(s.clone()),
             text: Some(s),
+            bytes: None,
+        }
+    }
+    pub fn ok_bytes(b: Vec<u8>) -> Self {
+        Response {
+            status: 200,
+            body: Value::Null,
+            text: None,
+            bytes: Some(b),
         }
     }
     pub fn not_found(msg: &str) -> Self {
@@ -62,6 +75,7 @@ impl Response {
             status: 404,
             body: json!({ "error": msg }),
             text: None,
+            bytes: None,
         }
     }
     pub fn bad_request(msg: &str) -> Self {
@@ -69,6 +83,7 @@ impl Response {
             status: 400,
             body: json!({ "error": msg }),
             text: None,
+            bytes: None,
         }
     }
     pub fn server_error(msg: &str) -> Self {
@@ -76,6 +91,7 @@ impl Response {
             status: 500,
             body: json!({ "error": msg }),
             text: None,
+            bytes: None,
         }
     }
     /// Map a `StoreError` to a 500 (transport/parse) response.
@@ -109,6 +125,8 @@ pub struct Esplora<'a> {
     pub node: Option<&'a NodeClient>,
     /// Optional confirmed UTXO prevout lookup for optimistic `POST /tx` admission.
     pub utxo: Option<&'a dyn PrevoutLookup>,
+    /// Optional zero-RPC positional `blkNNNNN.dat` reader for raw txs and blocks.
+    pub raw_chain: Option<&'a crate::raw_chain::RawChainReader>,
 }
 
 impl<'a> Esplora<'a> {
@@ -120,6 +138,7 @@ impl<'a> Esplora<'a> {
             mempool: None,
             node: None,
             utxo: None,
+            raw_chain: None,
         }
     }
 
@@ -132,6 +151,7 @@ impl<'a> Esplora<'a> {
             mempool: None,
             node: None,
             utxo: None,
+            raw_chain: None,
         }
     }
 
@@ -147,6 +167,14 @@ impl<'a> Esplora<'a> {
 
     pub fn with_utxo(mut self, utxo: Option<&'a dyn PrevoutLookup>) -> Self {
         self.utxo = utxo;
+        self
+    }
+
+    pub fn with_raw_chain(
+        mut self,
+        raw_chain: Option<&'a crate::raw_chain::RawChainReader>,
+    ) -> Self {
+        self.raw_chain = raw_chain;
         self
     }
 
@@ -383,6 +411,36 @@ impl<'a> Esplora<'a> {
             },
             Ok(None) => Response::not_found("block not found"),
             Err(e) => Response::from_store_error(e),
+        }
+    }
+
+    /// `GET /block/:hash/raw` → raw consensus-serialized block bytes (`application/octet-stream`).
+    /// Serves directly via zero-RPC `pread` from local `blkNNNNN.dat` when available,
+    /// falling back to Bitcoin Core RPC `getblock(..., 0)`.
+    pub fn block_raw(&self, hash: &str) -> Response {
+        let Some(wire) = parse_display_hash32(hash) else {
+            return Response::bad_request("malformed block hash");
+        };
+        if let Some(rc) = self.raw_chain {
+            match self.store.block_raw_pos(&wire) {
+                Ok(Some(pos)) => {
+                    if let Ok(bytes) =
+                        rc.read_raw_block(pos.blk_file_id, pos.blk_data_offset, pos.size)
+                    {
+                        return Response::ok_bytes(bytes);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return Response::from_store_error(e),
+            }
+        }
+        let Some(node) = self.node else {
+            return Response::not_found("raw block unavailable (no blocks_dir or node RPC)");
+        };
+        match node.get_block_raw(&bidx_core::Hash32(wire)) {
+            Ok(bytes) => Response::ok_bytes(bytes),
+            Err(bidx_live::RpcError::Rpc { code: -5, .. }) => Response::not_found("block not found"),
+            Err(e) => Response::server_error(&e.to_string()),
         }
     }
 
@@ -717,25 +775,60 @@ impl<'a> Esplora<'a> {
         }
     }
 
+    /// Fetch raw transaction bytes from mempool, zero-RPC `RawChainReader`, or RPC fallback.
+    fn fetch_raw_tx_bytes(&self, wire: &[u8; 32]) -> Result<Option<Vec<u8>>, Response> {
+        if let Some(mp) = self.mempool {
+            if let Some(mtx) = mp.get_tx(wire) {
+                return Ok(Some(mtx.raw));
+            }
+        }
+        if let Some(rc) = self.raw_chain {
+            match self.store.tx_raw_pos(wire) {
+                Ok(Some(pos)) => {
+                    if let Ok(bytes) = rc.read_raw_tx(
+                        pos.blk_file_id,
+                        pos.blk_data_offset,
+                        pos.tx_offset,
+                        pos.tx_len,
+                    ) {
+                        return Ok(Some(bytes));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return Err(Response::from_store_error(e)),
+            }
+        }
+        let Some(node) = self.node else {
+            return Ok(None);
+        };
+        match node.get_raw_transaction(&bidx_core::Hash32(*wire)) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(bidx_live::RpcError::Rpc { code: -5, .. }) => Ok(None),
+            Err(e) => Err(Response::server_error(&e.to_string())),
+        }
+    }
+
     /// `GET /tx/:txid/hex` → raw transaction hex (`text/plain`).
     pub fn tx_hex(&self, txid_display: &str) -> Response {
         let Some(wire) = parse_display_hash32(txid_display) else {
             return Response::bad_request("malformed txid");
         };
-        if let Some(mp) = self.mempool {
-            if let Some(mtx) = mp.get_tx(&wire) {
-                return Response::ok_text(store::to_hex(&mtx.raw));
-            }
+        match self.fetch_raw_tx_bytes(&wire) {
+            Ok(Some(raw)) => Response::ok_text(store::to_hex(&raw)),
+            Ok(None) => Response::not_found("transaction not found"),
+            Err(resp) => resp,
         }
-        let Some(node) = self.node else {
-            return Response::not_found("transaction raw hex unavailable (no node RPC configured)");
+    }
+
+    /// `GET /tx/:txid/raw` → raw consensus-serialized transaction bytes (`application/octet-stream`).
+    pub fn tx_raw(&self, txid_display: &str) -> Response {
+        let Some(wire) = parse_display_hash32(txid_display) else {
+            return Response::bad_request("malformed txid");
         };
-        match node.get_raw_transaction(&bidx_core::Hash32(wire)) {
-            Ok(raw) => Response::ok_text(store::to_hex(&raw)),
-            Err(bidx_live::RpcError::Rpc { code: -5, .. }) => {
-                Response::not_found("transaction not found")
-            }
-            Err(e) => Response::server_error(&e.to_string()),
+        match self.fetch_raw_tx_bytes(&wire) {
+            Ok(Some(raw)) => Response::ok_bytes(raw),
+            Ok(None) => Response::not_found("transaction not found"),
+            Err(resp) => resp,
         }
     }
 

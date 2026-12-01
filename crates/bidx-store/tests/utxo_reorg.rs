@@ -31,6 +31,7 @@ fn tx(height: u32, tx_index: u16, marker: u8) -> TxRow {
         input_count: 1,
         output_count: 1,
         has_witness: false,
+        tx_offset: 0,
     }
 }
 

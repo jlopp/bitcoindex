@@ -89,6 +89,12 @@ impl PrevoutLookup for bidx_store::ShardedUtxoEngine {
     }
 }
 
+impl PrevoutLookup for bidx_store::FlatUtxoEngine {
+    fn get_prevout(&self, txid: &[u8; 32], vout: u32) -> Result<Option<UtxoValue>, UtxoError> {
+        self.get_outpoint(txid, vout)
+    }
+}
+
 /// Enriched input of an unconfirmed mempool transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MempoolInput {
@@ -339,6 +345,18 @@ impl Mempool {
         let mut update = MempoolUpdate::default();
         g.admit_parsed_tx(parsed, raw.to_vec(), &confirmed_prevouts, &mut update);
         Ok(update)
+    }
+
+    /// Remove a single unconfirmed transaction (and any in-mempool descendants)
+    /// when evicted or replaced (`ZMQ sequence 'R'`), refreshing surviving parent flags.
+    pub fn remove_evicted_tx(&self, txid: &[u8; 32]) -> MempoolUpdate {
+        let mut g = self.inner.write();
+        let mut update = MempoolUpdate::default();
+        if g.txs.contains_key(txid) {
+            g.remove_tx_and_descendants(txid, &mut update);
+            g.refresh_parent_flags();
+        }
+        update
     }
 
     /// Remove confirmed (or evicted) transactions when a block is applied, and
@@ -1535,12 +1553,20 @@ mod tests {
         toposort_parsed_txs(&mut indep);
         assert_eq!(indep.len(), 2);
 
-        let mut cyc1 = indep[0].clone();
+        let cyc1 = indep[0].clone();
         let mut cyc2 = indep[1].clone();
+        let mut cyc1 = cyc1;
         cyc1.0.inputs[0].prev_txid = cyc2.0.tx.txid;
         cyc2.0.inputs[0].prev_txid = cyc1.0.tx.txid;
         let mut cyclic = vec![cyc1, cyc2];
         toposort_parsed_txs(&mut cyclic);
         assert_eq!(cyclic.len(), 2);
+
+        // Exercise `remove_evicted_tx` (evicts parent + descendants and no-ops on missing txid).
+        assert!(mp.remove_evicted_tx(&[0xEE; 32]).removed_txids.is_empty());
+        let ev_upd = mp.remove_evicted_tx(&txid_parent);
+        assert_eq!(ev_upd.removed_txids.len(), 2);
+        assert!(!mp.contains(&txid_parent));
+        assert!(!mp.contains(&txid_child));
     }
 }

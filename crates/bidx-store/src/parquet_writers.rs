@@ -72,6 +72,7 @@ const DICTIONARY_COLUMNS: &[&str] = &[
     "sequence",
     "address_hash",
     "spent_address_hash",
+    "blk_file_id",
 ];
 
 /// Uniformly distributed 256-bit SHA-256d digests across a mainnet parse.
@@ -104,6 +105,8 @@ const DELTA_INT_COLUMNS: &[&str] = &[
     "coinbase_value",
     "item_index",
     "item_len",
+    "blk_data_offset",
+    "tx_offset",
 ];
 
 fn writer_props(batch_size: usize) -> WriterProperties {
@@ -228,6 +231,8 @@ pub fn blocks_schema() -> SchemaRef {
         Field::new("weight", DataType::UInt32, false),
         Field::new("total_fee", DataType::UInt64, false),
         Field::new("coinbase_value", DataType::UInt64, false),
+        Field::new("blk_file_id", DataType::UInt32, false),
+        Field::new("blk_data_offset", DataType::UInt64, false),
     ]))
 }
 
@@ -244,6 +249,7 @@ pub fn transactions_schema() -> SchemaRef {
         Field::new("input_count", DataType::UInt32, false),
         Field::new("output_count", DataType::UInt32, false),
         Field::new("has_witness", DataType::Boolean, false),
+        Field::new("tx_offset", DataType::UInt32, false),
     ]))
 }
 
@@ -311,6 +317,8 @@ struct BlocksTable {
     weight: Vec<u32>,
     total_fee: Vec<u64>,
     coinbase_value: Vec<u64>,
+    blk_file_id: Vec<u32>,
+    blk_data_offset: Vec<u64>,
 }
 
 impl BlocksTable {
@@ -333,6 +341,8 @@ impl BlocksTable {
             weight: Vec::with_capacity(cap),
             total_fee: Vec::with_capacity(cap),
             coinbase_value: Vec::with_capacity(cap),
+            blk_file_id: Vec::with_capacity(cap),
+            blk_data_offset: Vec::with_capacity(cap),
         }
     }
 
@@ -351,6 +361,8 @@ impl BlocksTable {
         self.weight.push(r.weight);
         self.total_fee.push(r.total_fee);
         self.coinbase_value.push(r.coinbase_value);
+        self.blk_file_id.push(r.blk_file_id);
+        self.blk_data_offset.push(r.blk_data_offset);
         self.buffered += 1;
     }
 
@@ -370,6 +382,8 @@ impl BlocksTable {
             finish_u32(&mut self.weight, c),
             finish_u64(&mut self.total_fee, c),
             finish_u64(&mut self.coinbase_value, c),
+            finish_u32(&mut self.blk_file_id, c),
+            finish_u64(&mut self.blk_data_offset, c),
         ];
         self.buffered = 0;
         Ok(RecordBatch::try_new(self.schema.clone(), arrays)?)
@@ -391,6 +405,7 @@ struct TxsTable {
     input_count: Vec<u32>,
     output_count: Vec<u32>,
     has_witness: BooleanBuilder,
+    tx_offset: Vec<u32>,
 }
 
 impl TxsTable {
@@ -411,6 +426,7 @@ impl TxsTable {
             input_count: Vec::with_capacity(cap),
             output_count: Vec::with_capacity(cap),
             has_witness: BooleanBuilder::with_capacity(cap),
+            tx_offset: Vec::with_capacity(cap),
         }
     }
 
@@ -427,6 +443,7 @@ impl TxsTable {
         self.input_count.push(r.input_count);
         self.output_count.push(r.output_count);
         self.has_witness.append_value(r.has_witness);
+        self.tx_offset.push(r.tx_offset);
         self.buffered += 1;
     }
 
@@ -444,6 +461,7 @@ impl TxsTable {
             finish_u32(&mut self.input_count, c),
             finish_u32(&mut self.output_count, c),
             Arc::new(self.has_witness.finish()),
+            finish_u32(&mut self.tx_offset, c),
         ];
         self.buffered = 0;
         Ok(RecordBatch::try_new(self.schema.clone(), arrays)?)
@@ -1037,6 +1055,8 @@ mod tests {
             weight: 400,
             total_fee: 0,
             coinbase_value: 50 * h as u64,
+            blk_file_id: 0,
+            blk_data_offset: 8,
         }
     }
 
@@ -1053,6 +1073,7 @@ mod tests {
             input_count: 1,
             output_count: 1,
             has_witness: false,
+            tx_offset: 81,
         }
     }
 

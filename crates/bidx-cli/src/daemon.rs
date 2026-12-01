@@ -37,8 +37,8 @@ use crate::pipeline::{run_parse, ParseConfig, StreamChMode, StreamClickHouseConf
 use anyhow::{Context, Result};
 use bidx_core::Network;
 use bidx_live::{
-    LiveTracker, Mempool, MempoolUpdate, NodeClient, RpcConfig, TrackerConfig, TrackerEvent,
-    ZmqConfig, ZmqSubscriber,
+    LiveTracker, Mempool, MempoolUpdate, NodeClient, RpcConfig, SequenceKind, TrackerConfig,
+    TrackerEvent, ZmqConfig, ZmqEnvelope, ZmqEvent, ZmqSubscriber,
 };
 use bidx_loader::{live_insert::LiveChWriter, schema::IndexProfile, ChConfig, ChLoader};
 use bidx_serve::config::Config as ServeConfig;
@@ -305,6 +305,7 @@ where
                         }),
                         use_rev_files: false,
                         sharded_utxo: true,
+                        flat_utxo: false,
                     };
                     run_parse(parse_cfg).context("bulk parse phase failed")?;
 
@@ -349,6 +350,10 @@ where
         None => crate::serve::build_service(cfg.serve_cfg.clone())?,
     };
     let utxo_lookup: Arc<dyn bidx_live::PrevoutLookup> = utxo.clone();
+    let raw_chain = base_svc
+        .raw_chain
+        .clone()
+        .or_else(|| Some(Arc::new(bidx_serve::raw_chain::RawChainReader::open(&cfg.blocks_dir))));
     let service = Arc::new(
         Service::new(
             base_svc.store.clone(),
@@ -358,7 +363,8 @@ where
         )
         .with_mempool(Some(mempool.clone()))
         .with_node(Some(serve_node))
-        .with_utxo(Some(utxo_lookup)),
+        .with_utxo(Some(utxo_lookup))
+        .with_raw_chain(raw_chain),
     );
     service.refresh_health();
 
@@ -412,9 +418,7 @@ where
 
     // Optional ZMQ subscriber for sub-millisecond new-block wakeups.
     let zmq = match &cfg.zmq_endpoint {
-        Some(ep) => Some(ZmqSubscriber::connect(&ZmqConfig {
-            hashblock_endpoint: ep.clone(),
-        })?),
+        Some(ep) => Some(ZmqSubscriber::connect(&ZmqConfig::all_topics(ep.clone()))?),
         None => None,
     };
 
@@ -462,34 +466,62 @@ where
         ticks += 1;
 
         // Wait briefly on ZMQ (if configured) or sleep `min(mempool_poll_interval, 250ms)`.
-        let woke_on_block = match &zmq {
-            Some(z) => matches!(z.recv_timeout(200), Ok(Some(_))),
+        match &zmq {
+            Some(z) => match z.recv_event_timeout(200) {
+                Ok(Some(env)) => {
+                    if let Err(e) = handle_zmq_envelope(
+                        env,
+                        &tracker,
+                        &loader,
+                        &mut ch_writer,
+                        &mut seen_addresses,
+                        &mempool,
+                        &mempool_node,
+                        &utxo,
+                        &service,
+                        &broker,
+                        cfg.network,
+                    ) {
+                        warn!(error = %e, "zmq live event handler error");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn!(error = %e, "zmq recv_event_timeout error"),
+            },
             None => {
                 std::thread::sleep(cfg.mempool_poll_interval.min(Duration::from_millis(200)));
-                true
+                if stop.is_stopping() {
+                    break;
+                }
+                if let Err(e) = catch_up_blocks_and_notify(
+                    &tracker,
+                    &loader,
+                    &mut ch_writer,
+                    &mut seen_addresses,
+                    &mempool,
+                    &service,
+                    &broker,
+                    cfg.network,
+                ) {
+                    warn!(error = %e, "live block catch_up error");
+                }
             }
-        };
+        }
 
         if stop.is_stopping() {
             break;
         }
 
-        if woke_on_block {
-            if let Err(e) = catch_up_blocks_and_notify(
-                &tracker,
-                &loader,
-                &mut ch_writer,
-                &mut seen_addresses,
-                &mempool,
-                &service,
-                &broker,
-                cfg.network,
-            ) {
-                warn!(error = %e, "live block catch_up error");
-            }
-        }
-
-        if last_mempool_sync.elapsed() >= cfg.mempool_poll_interval || cfg.max_live_ticks.is_some() {
+        // When ZMQ is active without sequence gaps, mempool events (`rawtx`, `sequence 'A'/'R'`)
+        // stream in real time with zero RPC; run periodic `sync_with_node` only as a slower
+        // anti-entropy sweep (`max(mempool_poll_interval, 60s)`), or every `mempool_poll_interval`
+        // when ZMQ is disabled.
+        let effective_mp_interval = if zmq.is_some() {
+            cfg.mempool_poll_interval.max(Duration::from_secs(60))
+        } else {
+            cfg.mempool_poll_interval
+        };
+        if last_mempool_sync.elapsed() >= effective_mp_interval || cfg.max_live_ticks.is_some() {
             last_mempool_sync = Instant::now();
             if let Err(e) = sync_mempool_and_notify(
                 &mempool,
@@ -549,6 +581,251 @@ fn run_one_sync_cycle(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn handle_zmq_envelope(
+    env: ZmqEnvelope,
+    tracker: &LiveTracker,
+    loader: &ChLoader,
+    ch_writer: &mut LiveChWriter,
+    seen_addresses: &mut rustc_hash::FxHashSet<(u8, [u8; 32])>,
+    mempool: &Mempool,
+    mempool_node: &NodeClient,
+    utxo: &UtxoStore,
+    service: &Service,
+    broker: &SubscriptionBroker,
+    network: Network,
+) -> Result<()> {
+    if env.sequence_gap {
+        warn!("ZMQ sequence gap detected; running full catch_up + mempool reconciliation");
+        catch_up_blocks_and_notify(
+            tracker,
+            loader,
+            ch_writer,
+            seen_addresses,
+            mempool,
+            service,
+            broker,
+            network,
+        )?;
+        sync_mempool_and_notify(mempool, mempool_node, utxo, service, broker, network)?;
+        return Ok(());
+    }
+
+    match env.event {
+        ZmqEvent::RawBlock(raw) => {
+            if !try_apply_raw_block_and_notify(
+                &raw,
+                tracker,
+                loader,
+                ch_writer,
+                seen_addresses,
+                mempool,
+                service,
+                broker,
+                network,
+            )? {
+                catch_up_blocks_and_notify(
+                    tracker,
+                    loader,
+                    ch_writer,
+                    seen_addresses,
+                    mempool,
+                    service,
+                    broker,
+                    network,
+                )?;
+            }
+        }
+        ZmqEvent::HashBlock(hash) => {
+            let already_at_tip = utxo
+                .tip()
+                .ok()
+                .flatten()
+                .map(|t| t.hash == hash)
+                .unwrap_or(false);
+            if !already_at_tip {
+                catch_up_blocks_and_notify(
+                    tracker,
+                    loader,
+                    ch_writer,
+                    seen_addresses,
+                    mempool,
+                    service,
+                    broker,
+                    network,
+                )?;
+            }
+        }
+        ZmqEvent::RawTx(raw) => {
+            let upd = mempool.insert_raw_tx(&raw, utxo)?;
+            notify_mempool_update(upd, service, broker, network);
+        }
+        ZmqEvent::Sequence { hash, kind } => match kind {
+            SequenceKind::BlockConnect | SequenceKind::BlockDisconnect => {
+                let already_at_tip = matches!(kind, SequenceKind::BlockConnect)
+                    && utxo
+                        .tip()
+                        .ok()
+                        .flatten()
+                        .map(|t| t.hash == hash)
+                        .unwrap_or(false);
+                if !already_at_tip {
+                    catch_up_blocks_and_notify(
+                        tracker,
+                        loader,
+                        ch_writer,
+                        seen_addresses,
+                        mempool,
+                        service,
+                        broker,
+                        network,
+                    )?;
+                }
+            }
+            SequenceKind::MempoolAcceptance { .. } => {
+                if !mempool.contains(hash.as_bytes()) {
+                    if let Ok(raw) = mempool_node.get_raw_transaction(&hash) {
+                        let upd = mempool.insert_raw_tx(&raw, utxo)?;
+                        notify_mempool_update(upd, service, broker, network);
+                    }
+                }
+            }
+            SequenceKind::MempoolRemoval { .. } => {
+                let upd = mempool.remove_evicted_tx(hash.as_bytes());
+                notify_mempool_update(upd, service, broker, network);
+            }
+        },
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_apply_raw_block_and_notify(
+    raw: &[u8],
+    tracker: &LiveTracker,
+    loader: &ChLoader,
+    ch_writer: &mut LiveChWriter,
+    seen_addresses: &mut rustc_hash::FxHashSet<(u8, [u8; 32])>,
+    mempool: &Mempool,
+    service: &Service,
+    broker: &SubscriptionBroker,
+    network: Network,
+) -> Result<bool> {
+    let mut block_mutated = false;
+    let mut latest_tip_hdr: Option<(u32, String)> = None;
+    let mut touched_scripthashes: rustc_hash::FxHashSet<[u8; 32]> =
+        rustc_hash::FxHashSet::default();
+    let mut io_err: Option<anyhow::Error> = None;
+
+    let applied = tracker.try_apply_raw_block(raw, &mut |event, block| {
+        if io_err.is_some() {
+            return;
+        }
+        if let (TrackerEvent::Applied { height, hash }, Some(b)) = (event, block) {
+            block_mutated = true;
+            if let Err(e) = persist_applied_block(
+                height,
+                hash,
+                b,
+                loader,
+                ch_writer,
+                seen_addresses,
+                mempool,
+                network,
+                &mut touched_scripthashes,
+                &mut latest_tip_hdr,
+            ) {
+                io_err = Some(e);
+            }
+        }
+    })?;
+
+    if let Some(e) = io_err {
+        return Err(e);
+    }
+    if block_mutated {
+        finalize_block_notifications(service, broker, latest_tip_hdr, &touched_scripthashes);
+    }
+    Ok(applied)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_applied_block(
+    height: u32,
+    hash: bidx_core::Hash32,
+    b: &bidx_parser::FullBlock,
+    loader: &ChLoader,
+    ch_writer: &mut LiveChWriter,
+    seen_addresses: &mut rustc_hash::FxHashSet<(u8, [u8; 32])>,
+    mempool: &Mempool,
+    network: Network,
+    touched_scripthashes: &mut rustc_hash::FxHashSet<[u8; 32]>,
+    latest_tip_hdr: &mut Option<(u32, String)>,
+) -> Result<()> {
+    ch_writer.write_block(&b.block_row);
+    for tx in &b.txs {
+        ch_writer.write_tx(tx);
+    }
+    for i in &b.inputs {
+        ch_writer.write_input(i);
+    }
+    for o in &b.outputs {
+        ch_writer.write_output(o);
+        if seen_addresses.insert((o.script_type, o.address_hash)) {
+            if let Some(addr) =
+                bidx_serve::address::render_address(network, o.script_type, &o.address_hash)
+            {
+                ch_writer.write_address_prefix(&addr, o.script_type, &o.address_hash);
+            }
+        }
+    }
+    for w in &b.witnesses {
+        ch_writer.write_witness(w);
+    }
+    ch_writer.flush()?;
+    loader.record_sync_watermark(height, hash.as_bytes())?;
+
+    let confirmed_txids: Vec<[u8; 32]> = b.txs.iter().map(|t| t.txid).collect();
+    let mp_upd = mempool.remove_confirmed_block(&confirmed_txids);
+    touched_scripthashes.extend(mp_upd.touched_scripthashes);
+    for sh in collect_block_scripthashes(b) {
+        touched_scripthashes.insert(sh);
+    }
+    *latest_tip_hdr = Some((height, block_row_header_hex(&b.block_row)));
+    Ok(())
+}
+
+fn finalize_block_notifications(
+    service: &Service,
+    broker: &SubscriptionBroker,
+    latest_tip_hdr: Option<(u32, String)>,
+    touched_scripthashes: &rustc_hash::FxHashSet<[u8; 32]>,
+) {
+    service.invalidate_cache_all();
+    service.refresh_health();
+    if let Some((h, hdr_hex)) = latest_tip_hdr {
+        broker.notify_new_tip(h, &hdr_hex);
+    }
+    if !touched_scripthashes.is_empty() {
+        broker.notify_scripthashes(service, touched_scripthashes.iter());
+    }
+}
+
+fn notify_mempool_update(
+    upd: MempoolUpdate,
+    service: &Service,
+    broker: &SubscriptionBroker,
+    network: Network,
+) {
+    if !upd.added_txids.is_empty() || !upd.removed_txids.is_empty() {
+        let prefixes = cache_prefixes_for_mempool_update(network, &upd);
+        service.invalidate_cache_prefixes(&prefixes);
+        if !upd.touched_scripthashes.is_empty() {
+            broker.notify_scripthashes(service, upd.touched_scripthashes.iter());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn catch_up_blocks_and_notify(
     tracker: &LiveTracker,
     loader: &ChLoader,
@@ -573,49 +850,20 @@ fn catch_up_blocks_and_notify(
             TrackerEvent::Applied { height, hash } => {
                 block_mutated = true;
                 if let Some(b) = block {
-                    ch_writer.write_block(&b.block_row);
-                    for tx in &b.txs {
-                        ch_writer.write_tx(tx);
+                    if let Err(e) = persist_applied_block(
+                        height,
+                        hash,
+                        b,
+                        loader,
+                        ch_writer,
+                        seen_addresses,
+                        mempool,
+                        network,
+                        &mut touched_scripthashes,
+                        &mut latest_tip_hdr,
+                    ) {
+                        io_err = Some(e);
                     }
-                    for i in &b.inputs {
-                        ch_writer.write_input(i);
-                    }
-                    for o in &b.outputs {
-                        ch_writer.write_output(o);
-                        if seen_addresses.insert((o.script_type, o.address_hash)) {
-                            if let Some(addr) = bidx_serve::address::render_address(
-                                network,
-                                o.script_type,
-                                &o.address_hash,
-                            ) {
-                                ch_writer.write_address_prefix(
-                                    &addr,
-                                    o.script_type,
-                                    &o.address_hash,
-                                );
-                            }
-                        }
-                    }
-                    for w in &b.witnesses {
-                        ch_writer.write_witness(w);
-                    }
-                    if let Err(e) = ch_writer.flush() {
-                        io_err = Some(e.into());
-                        return;
-                    }
-                    if let Err(e) = loader.record_sync_watermark(height, hash.as_bytes()) {
-                        io_err = Some(e.into());
-                        return;
-                    }
-
-                    // Evict confirmed transactions from the in-memory mempool!
-                    let confirmed_txids: Vec<[u8; 32]> = b.txs.iter().map(|t| t.txid).collect();
-                    let mp_upd = mempool.remove_confirmed_block(&confirmed_txids);
-                    touched_scripthashes.extend(mp_upd.touched_scripthashes);
-                    for sh in collect_block_scripthashes(b) {
-                        touched_scripthashes.insert(sh);
-                    }
-                    latest_tip_hdr = Some((height, block_row_header_hex(&b.block_row)));
                 }
             }
             TrackerEvent::Disconnected { height, .. } => {
@@ -634,14 +882,7 @@ fn catch_up_blocks_and_notify(
     }
 
     if block_mutated {
-        service.invalidate_cache_all();
-        service.refresh_health();
-        if let Some((h, hdr_hex)) = latest_tip_hdr {
-            broker.notify_new_tip(h, &hdr_hex);
-        }
-        if !touched_scripthashes.is_empty() {
-            broker.notify_scripthashes(service, touched_scripthashes.iter());
-        }
+        finalize_block_notifications(service, broker, latest_tip_hdr, &touched_scripthashes);
     }
     Ok(())
 }
@@ -655,13 +896,7 @@ fn sync_mempool_and_notify(
     network: Network,
 ) -> Result<()> {
     let upd = mempool.sync_with_node(node, utxo)?;
-    if !upd.added_txids.is_empty() || !upd.removed_txids.is_empty() {
-        let prefixes = cache_prefixes_for_mempool_update(network, &upd);
-        service.invalidate_cache_prefixes(&prefixes);
-        if !upd.touched_scripthashes.is_empty() {
-            broker.notify_scripthashes(service, upd.touched_scripthashes.iter());
-        }
-    }
+    notify_mempool_update(upd, service, broker, network);
     Ok(())
 }
 
@@ -997,6 +1232,8 @@ mod tests {
             weight: 320,
             total_fee: 0,
             coinbase_value: 50,
+            blk_file_id: u32::MAX,
+            blk_data_offset: 0,
         };
         assert_eq!(block_row_header_hex(&br).len(), 160);
 
@@ -1187,6 +1424,260 @@ mod tests {
         let store = UtxoStore::open_live(&utxo_dir).unwrap();
         assert_eq!(store.tip().unwrap().unwrap().height, 1);
         assert_eq!(ch.watermark.lock().as_ref().unwrap().0, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_zmq_envelope_exercises_zero_rpc_rawblock_rawtx_sequence_and_gap_recovery() {
+        let ch = MiniChServer::start();
+        let dir = temp_dir("zmq-env");
+        let utxo_dir = dir.join("utxo");
+        std::fs::create_dir_all(&utxo_dir).unwrap();
+
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend_from_slice(&[0x55u8; 20]);
+        let (b0_raw, b0_hash) = build_raw_block(Hash32::ZERO, 0, &p2wpkh);
+        let (b1_raw, b1_hash) = build_raw_block(b0_hash, 1, &p2wpkh);
+        let (b2_raw, b2_hash) = build_raw_block(b1_hash, 2, &p2wpkh);
+
+        let utxo = Arc::new(UtxoStore::open_live(&utxo_dir).unwrap());
+        {
+            let hdr = bidx_core::BlockHeader::parse(b0_raw[..80].try_into().unwrap());
+            let mut fb = bidx_parser::parse_block_full(&b0_raw, 0, b0_hash, &hdr).unwrap();
+            utxo.apply_block_in_place(0, &mut fb.block_row, &mut fb.txs, &mut fb.inputs, &fb.outputs)
+                .unwrap();
+            utxo.set_tip(&TipState {
+                height: 0,
+                hash: b0_hash,
+            })
+            .unwrap();
+        }
+
+        let loader = ChLoader::native(ch.ch_config()).unwrap();
+        loader.init_schema().unwrap();
+        let mut ch_writer = LiveChWriter::open_transport(&ch.ch_config(), loader.transport(), false).unwrap();
+        let mut seen_addresses = rustc_hash::FxHashSet::default();
+        let mempool = Arc::new(Mempool::new());
+
+        // Build two unconfirmed mempool transactions spending b0 coinbase.
+        let cb_txid = bidx_core::dsha256(&b0_raw[81..]);
+        let make_mp_tx = |locktime: u32| {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&2i32.to_le_bytes());
+            raw.push(1);
+            raw.extend_from_slice(cb_txid.as_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.push(0);
+            raw.extend_from_slice(&0xffff_fffdu32.to_le_bytes());
+            raw.push(1);
+            raw.extend_from_slice(&4_999_990_000u64.to_le_bytes());
+            raw.push(p2wpkh.len() as u8);
+            raw.extend_from_slice(&p2wpkh);
+            raw.extend_from_slice(&locktime.to_le_bytes());
+            let txid = bidx_core::dsha256(&raw);
+            (raw, txid)
+        };
+        let (tx1_raw, tx1_hash) = make_mp_tx(1);
+        let (tx2_raw, tx2_hash) = make_mp_tx(2);
+
+        #[derive(Clone)]
+        struct FallbackNode {
+            b0_hash: Hash32,
+            b1_hash: Hash32,
+            b2_hash: Hash32,
+            b1_raw: Vec<u8>,
+            b2_raw: Vec<u8>,
+            tx2_hash: Hash32,
+            tx2_raw: Vec<u8>,
+        }
+        impl RpcTransport for FallbackNode {
+            fn roundtrip(&self, body: &Value) -> Result<Value, bidx_live::RpcError> {
+                let method = body["method"].as_str().unwrap_or("");
+                let res = match method {
+                    "getblockcount" => json!(2u32),
+                    "getblockhash" => match body["params"][0].as_u64().unwrap_or(0) {
+                        0 => json!(self.b0_hash.to_hex()),
+                        1 => json!(self.b1_hash.to_hex()),
+                        _ => json!(self.b2_hash.to_hex()),
+                    },
+                    "getblock" => {
+                        let hx = body["params"][0].as_str().unwrap_or("");
+                        if hx == self.b1_hash.to_hex() {
+                            json!(hex::encode(&self.b1_raw))
+                        } else {
+                            json!(hex::encode(&self.b2_raw))
+                        }
+                    }
+                    "getrawmempool" => json!([self.tx2_hash.to_hex()]),
+                    "getrawtransaction" => json!(hex::encode(&self.tx2_raw)),
+                    _ => json!(null),
+                };
+                Ok(json!({ "result": res, "error": null }))
+            }
+        }
+
+        let fb_node = FallbackNode {
+            b0_hash,
+            b1_hash,
+            b2_hash,
+            b1_raw: b1_raw.clone(),
+            b2_raw: b2_raw.clone(),
+            tx2_hash,
+            tx2_raw: tx2_raw.clone(),
+        };
+        let tracker_node = NodeClient::with_transport(Box::new(fb_node.clone()));
+        let mp_node = NodeClient::with_transport(Box::new(fb_node));
+        let tracker = LiveTracker::new(tracker_node, None, utxo.clone(), TrackerConfig::default());
+
+        let mut serve_cfg = ServeConfig::default();
+        serve_cfg.clickhouse.host = "127.0.0.1".into();
+        serve_cfg.clickhouse.http_port = ch.port;
+        let base_svc = crate::serve::build_service(serve_cfg).unwrap();
+        let service = Arc::new(
+            Service::new(
+                base_svc.store.clone(),
+                base_svc.cfg.clone(),
+                base_svc.metrics.clone(),
+                base_svc.health.clone(),
+            )
+            .with_mempool(Some(mempool.clone())),
+        );
+        let broker = SubscriptionBroker::new(16, 16);
+
+        // 1. ZmqEvent::RawTx admits tx1 directly in memory without RPC!
+        handle_zmq_envelope(
+            ZmqEnvelope {
+                event: ZmqEvent::RawTx(tx1_raw),
+                sequence_gap: false,
+            },
+            &tracker,
+            &loader,
+            &mut ch_writer,
+            &mut seen_addresses,
+            &mempool,
+            &mp_node,
+            &utxo,
+            &service,
+            &broker,
+            Network::Mainnet,
+        )
+        .unwrap();
+        assert!(mempool.contains(tx1_hash.as_bytes()));
+
+        // 2. Sequence MempoolRemoval evicts tx1 cleanly!
+        handle_zmq_envelope(
+            ZmqEnvelope {
+                event: ZmqEvent::Sequence {
+                    hash: tx1_hash,
+                    kind: SequenceKind::MempoolRemoval { mempool_seq: 1 },
+                },
+                sequence_gap: false,
+            },
+            &tracker,
+            &loader,
+            &mut ch_writer,
+            &mut seen_addresses,
+            &mempool,
+            &mp_node,
+            &utxo,
+            &service,
+            &broker,
+            Network::Mainnet,
+        )
+        .unwrap();
+        assert!(!mempool.contains(tx1_hash.as_bytes()));
+
+        // 3. Sequence MempoolAcceptance fetches tx2 if not yet received via rawtx.
+        handle_zmq_envelope(
+            ZmqEnvelope {
+                event: ZmqEvent::Sequence {
+                    hash: tx2_hash,
+                    kind: SequenceKind::MempoolAcceptance { mempool_seq: 2 },
+                },
+                sequence_gap: false,
+            },
+            &tracker,
+            &loader,
+            &mut ch_writer,
+            &mut seen_addresses,
+            &mempool,
+            &mp_node,
+            &utxo,
+            &service,
+            &broker,
+            Network::Mainnet,
+        )
+        .unwrap();
+        assert!(mempool.contains(tx2_hash.as_bytes()));
+
+        // 4. ZmqEvent::RawBlock(b1_raw) applies height 1 directly onto height 0 with zero RPC!
+        handle_zmq_envelope(
+            ZmqEnvelope {
+                event: ZmqEvent::RawBlock(b1_raw),
+                sequence_gap: false,
+            },
+            &tracker,
+            &loader,
+            &mut ch_writer,
+            &mut seen_addresses,
+            &mempool,
+            &mp_node,
+            &utxo,
+            &service,
+            &broker,
+            Network::Mainnet,
+        )
+        .unwrap();
+        assert_eq!(utxo.tip().unwrap().unwrap().height, 1);
+
+        // 5. Duplicate HashBlock(b1_hash) and Sequence BlockConnect(b1_hash) short-circuit (`already_at_tip`).
+        for ev in [
+            ZmqEvent::HashBlock(b1_hash),
+            ZmqEvent::Sequence {
+                hash: b1_hash,
+                kind: SequenceKind::BlockConnect,
+            },
+        ] {
+            handle_zmq_envelope(
+                ZmqEnvelope {
+                    event: ev,
+                    sequence_gap: false,
+                },
+                &tracker,
+                &loader,
+                &mut ch_writer,
+                &mut seen_addresses,
+                &mempool,
+                &mp_node,
+                &utxo,
+                &service,
+                &broker,
+                Network::Mainnet,
+            )
+            .unwrap();
+        }
+        assert_eq!(utxo.tip().unwrap().unwrap().height, 1);
+
+        // 6. Sequence gap (`sequence_gap: true`) triggers full `catch_up` (advancing to height 2) + mempool sync!
+        handle_zmq_envelope(
+            ZmqEnvelope {
+                event: ZmqEvent::HashBlock(b2_hash),
+                sequence_gap: true,
+            },
+            &tracker,
+            &loader,
+            &mut ch_writer,
+            &mut seen_addresses,
+            &mempool,
+            &mp_node,
+            &utxo,
+            &service,
+            &broker,
+            Network::Mainnet,
+        )
+        .unwrap();
+        assert_eq!(utxo.tip().unwrap().unwrap().height, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

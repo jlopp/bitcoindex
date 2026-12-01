@@ -1909,8 +1909,8 @@ mod tests {
         let applied = loader.migrate().expect("fake client succeeds");
         assert_eq!(
             applied,
-            vec![2],
-            "v2 address_stats rebuild is pending at v0"
+            vec![2, 4],
+            "v2 address_stats rebuild and v4 blk_pos columns are pending at v0"
         );
         let _ = std::fs::remove_file(&client);
     }

@@ -8,7 +8,7 @@
 
 use bidx_core::{
     cursor::{Cursor, ParseError},
-    dsha256, BlockRow, Hash32, InputRow, OutputRow, TxRow,
+    dsha256, dsha256_split3, BlockRow, Hash32, InputRow, OutputRow, TxRow,
 };
 use thiserror::Error;
 
@@ -236,6 +236,8 @@ pub fn parse_block_full_into(
         weight: block_weight,
         total_fee: 0,
         coinbase_value,
+        blk_file_id: u32::MAX,
+        blk_data_offset: 0,
     };
 
     Ok(())
@@ -390,20 +392,7 @@ fn parse_tx_inner<'a>(
     let txid = if has_witness {
         let prefix = &block[abs_start..stripped_prefix_end];
         let lock = &block[abs_end - 4..abs_end];
-        // Hash in three parts to avoid allocating: version || inputs/outputs
-        // (skipping marker+flag at prefix[4..6]) || locktime.
-        let mut h = sha2::Sha256::new();
-        use sha2::Digest;
-        h.update(&prefix[..4]);
-        h.update(&prefix[6..]);
-        h.update(lock);
-        let first = h.finalize();
-        let mut h2 = sha2::Sha256::new();
-        h2.update(first);
-        let second = h2.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&second);
-        Hash32::from_bytes(out)
+        dsha256_split3(&prefix[..4], &prefix[6..], lock)
     } else {
         dsha256(&block[abs_start..abs_end])
     };
@@ -432,6 +421,7 @@ fn parse_tx_inner<'a>(
         input_count: input_count as u32,
         output_count: output_count as u32,
         has_witness,
+        tx_offset: abs_start as u32,
     })
 }
 

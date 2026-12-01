@@ -20,8 +20,8 @@ use bidx_parser::{
     read_xor_key_from_dir, BlkFile, FullBlock, RevFile, RevRecordLoc,
 };
 use bidx_store::{
-    ParquetSink, ShardedUtxoEngine, SinkConfig, UtxoStore, WindowBlock, WindowStats,
-    DEFAULT_UTXO_WINDOW_BLOCKS,
+    FlatUtxoEngine, ParquetSink, ShardedUtxoEngine, SinkConfig, UtxoStore, WindowBlock,
+    WindowStats, DEFAULT_UTXO_WINDOW_BLOCKS,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -189,6 +189,9 @@ pub struct ParseConfig {
     /// Use the 64-shard parallel UTXO engine ([`ShardedUtxoEngine`], Project 4)
     /// during bulk UTXO resolution instead of the single-shard store.
     pub sharded_utxo: bool,
+    /// Use the custom pure-Rust 64-shard Robin-Hood mmap UTXO engine ([`FlatUtxoEngine`],
+    /// Project 10) with zero RocksDB LSM overhead.
+    pub flat_utxo: bool,
 }
 
 /// Strategy for resolving spent inputs (`spent_*` + `fee`) in `consume_ordered`.
@@ -197,6 +200,8 @@ pub(crate) enum UtxoBackend {
     Single(Arc<UtxoStore>),
     /// 64-shard Rayon-parallel UTXO engine backed by RocksDB (Project 4).
     Sharded(Arc<ShardedUtxoEngine>),
+    /// Custom pure-Rust 64-shard Robin-Hood mmap UTXO engine (Project 10).
+    Flat(Arc<FlatUtxoEngine>),
     /// Zero-RocksDB mode: inputs & fees were already resolved on Rayon workers
     /// via `revNNNNN.dat` undo records (Project 5).
     RevResolved,
@@ -207,7 +212,7 @@ impl UtxoBackend {
         match self {
             Self::Single(s) => Some(s.as_ref()),
             Self::Sharded(s) => Some(s.backing()),
-            Self::RevResolved => None,
+            Self::Flat(_) | Self::RevResolved => None,
         }
     }
 
@@ -239,6 +244,19 @@ impl UtxoBackend {
                     .collect();
                 Ok(engine.apply_window_parallel(&mut refs)?)
             }
+            Self::Flat(engine) => {
+                let mut refs: Vec<WindowBlock<'_>> = window
+                    .iter_mut()
+                    .map(|(h, blk)| WindowBlock {
+                        height: *h,
+                        block_row: &mut blk.block_row,
+                        txs: &mut blk.txs,
+                        inputs: &mut blk.inputs,
+                        outputs: &blk.outputs,
+                    })
+                    .collect();
+                Ok(engine.apply_window_parallel(&mut refs)?)
+            }
             Self::RevResolved => Ok(WindowStats::default()),
         }
     }
@@ -258,6 +276,11 @@ impl UtxoBackend {
                 }
                 Ok(())
             }
+            Self::Flat(engine) => {
+                engine.flush()?;
+                info!("finalized flat Robin-Hood UTXO engine");
+                Ok(())
+            }
             Self::RevResolved => Ok(()),
         }
     }
@@ -272,8 +295,8 @@ pub(crate) enum WorkItem {
 }
 
 pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
-    if cfg.use_rev_files && cfg.sharded_utxo {
-        anyhow::bail!("--use-rev-files and --sharded-utxo are mutually exclusive");
+    if (cfg.use_rev_files as u8) + (cfg.sharded_utxo as u8) + (cfg.flat_utxo as u8) > 1 {
+        anyhow::bail!("--use-rev-files, --sharded-utxo, and --flat-utxo are mutually exclusive");
     }
     let uses_parquet_out = !matches!(
         cfg.stream_clickhouse.as_ref().map(|s| s.mode),
@@ -307,10 +330,13 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     }
 
     info!(?cfg.blocks_dir, "building chain index");
-    let (mut index, stats) = bidx_parser::build_chain_index(&cfg.blocks_dir)?;
+    let header_cache_path = cfg.blocks_dir.join(".bidx-header-cache.bin");
+    let (mut index, stats) =
+        bidx_parser::build_chain_index_cached(&cfg.blocks_dir, &header_cache_path)?;
     info!(
         tip = stats.tip_height,
         orphans = stats.orphans,
+        files_scanned = stats.files_scanned,
         "chain index ready"
     );
 
@@ -550,6 +576,10 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         let engine = ShardedUtxoEngine::open_planned(&cfg.utxo, &planned)?;
         info!("using 64-shard parallel UTXO engine");
         (Arc::new(UtxoBackend::Sharded(Arc::new(engine))), None, None)
+    } else if cfg.flat_utxo {
+        let engine = FlatUtxoEngine::open(&cfg.utxo)?;
+        info!("using 64-shard Robin-Hood mmap flat UTXO engine");
+        (Arc::new(UtxoBackend::Flat(Arc::new(engine))), None, None)
     } else {
         let store = UtxoStore::open_planned_bulk(&cfg.utxo, &planned)?;
         (Arc::new(UtxoBackend::Single(Arc::new(store))), None, None)
@@ -706,6 +736,8 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                         parse_block_full_into(
                             &bytes, height, hash, &header, parse_opts, &mut block,
                         )?;
+                        block.block_row.blk_file_id = loc.file_id;
+                        block.block_row.blk_data_offset = loc.data_offset();
                         // Release the `Arc<BlkFile>` reference before blocking on
                         // `tx.send` so an evicted 128 MiB file buffer can be freed
                         // immediately rather than lingering across channel backpressure.
@@ -785,17 +817,39 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         // 6.17B `outputs UNION ALL inputs` rows in ClickHouse. When
         // `--use-rev-files` (`RevResolved`) is active, ClickHouse computes
         // `utxos_by_address` via SQL collapse automatically.
-        let skip_utxos_by_address = match utxo_backend.as_utxo_store() {
-            Some(store) if start == 0 && cfg.orphan_blocks.is_none() => {
-                let live_count = export_live_utxos(store, &loader)
-                    .context("export live UTXOs from RocksDB to ClickHouse")?;
-                info!(
-                    live_utxos = live_count,
-                    "exported live UTXO snapshot to ClickHouse"
-                );
-                true
+        let skip_utxos_by_address = if start == 0 && cfg.orphan_blocks.is_none() {
+            match utxo_backend.as_ref() {
+                UtxoBackend::Single(store) => {
+                    let live_count = export_live_utxos(store, &loader)
+                        .context("export live UTXOs from RocksDB to ClickHouse")?;
+                    info!(
+                        live_utxos = live_count,
+                        "exported live UTXO snapshot to ClickHouse"
+                    );
+                    true
+                }
+                UtxoBackend::Sharded(engine) => {
+                    let live_count = export_live_utxos(engine.backing(), &loader)
+                        .context("export live UTXOs from ShardedUtxoEngine to ClickHouse")?;
+                    info!(
+                        live_utxos = live_count,
+                        "exported live UTXO snapshot to ClickHouse"
+                    );
+                    true
+                }
+                UtxoBackend::Flat(engine) => {
+                    let live_count = export_live_utxos_flat(engine, &loader)
+                        .context("export live UTXOs from FlatUtxoEngine to ClickHouse")?;
+                    info!(
+                        live_utxos = live_count,
+                        "exported live flat UTXO snapshot to ClickHouse"
+                    );
+                    true
+                }
+                UtxoBackend::RevResolved => false,
             }
-            _ => false,
+        } else {
+            false
         };
         let skip_scripthash_map = true;
         loader
@@ -851,6 +905,27 @@ impl From<ExportLiveUtxoErr> for bidx_loader::LoadError {
 
 fn export_live_utxos(
     utxo: &UtxoStore,
+    loader: &bidx_loader::ChLoader,
+) -> Result<usize, bidx_loader::LoadError> {
+    loader.stream_utxos_by_address(|emit| {
+        utxo.for_each_live_utxo(|txid, vout, val| {
+            emit(
+                txid,
+                vout,
+                val.value_sat,
+                val.script_type,
+                val.height,
+                &val.address_hash,
+            )
+            .map_err(ExportLiveUtxoErr::Load)
+        })
+        .map(|_| ())
+        .map_err(Into::into)
+    })
+}
+
+fn export_live_utxos_flat(
+    utxo: &FlatUtxoEngine,
     loader: &bidx_loader::ChLoader,
 ) -> Result<usize, bidx_loader::LoadError> {
     loader.stream_utxos_by_address(|emit| {
@@ -2198,6 +2273,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse");
@@ -2279,6 +2355,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse with witness capture");
@@ -2331,6 +2408,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse without witness capture");
@@ -2372,6 +2450,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .err()
@@ -2419,6 +2498,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -2451,6 +2531,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .expect("skip_preflight run should succeed");
@@ -2506,6 +2587,7 @@ mod tests {
                 input_count: 1,
                 output_count: 1,
                 has_witness: false,
+                tx_offset: 100,
             });
             block.inputs.push(bidx_core::InputRow {
                 height: h,
@@ -2566,6 +2648,8 @@ mod tests {
                 weight: 0,
                 total_fee: 0,
                 coinbase_value: 100,
+                blk_file_id: 0,
+                blk_data_offset: 8,
             },
             txs: vec![bidx_core::TxRow {
                 height,
@@ -2579,6 +2663,7 @@ mod tests {
                 input_count: 1,
                 output_count: 1,
                 has_witness: false,
+                tx_offset: 81,
             }],
             inputs: vec![bidx_core::InputRow {
                 height,
@@ -3219,6 +3304,8 @@ mod tests {
                 weight: 320,
                 total_fee: 0,
                 coinbase_value: 0,
+                blk_file_id: 0,
+                blk_data_offset: 8,
             },
             txs: Vec::new(),
             inputs: Vec::new(),
@@ -3485,6 +3572,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("run_parse with orphan skip");
@@ -3550,6 +3638,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse without rpc");
@@ -3592,6 +3681,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .err()
@@ -3656,6 +3746,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: Some(Box::new(TipsFailRpc { node_tip: 1 })),
         })
         .expect("orphan fetch failure must be non-fatal");
@@ -3738,6 +3829,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: Some(Box::new(NoTipsRpc)),
         })
         .expect("run_parse with auto-detected network and default checkpoint path");
@@ -3786,6 +3878,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("orphan at final height must finish cleanly");
@@ -3875,6 +3968,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: Some(Box::new(NoOrphanRpc { node_tip: 2 })),
         })
         .expect("run_parse with no orphans");
@@ -3944,6 +4038,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse with a spend");
@@ -4054,6 +4149,7 @@ mod tests {
             }),
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .expect("streaming parse to ClickHouse");
@@ -4131,6 +4227,7 @@ mod tests {
             }),
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .expect("direct RowBinary parse to ClickHouse");
@@ -4191,6 +4288,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .is_err());
@@ -4234,6 +4332,7 @@ mod tests {
             }),
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4283,6 +4382,7 @@ mod tests {
                 }),
                 use_rev_files: false,
                 sharded_utxo: false,
+            flat_utxo: false,
                 rpc_transport: None,
             })
             .unwrap_err();
@@ -4332,6 +4432,7 @@ mod tests {
             }),
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4374,6 +4475,7 @@ mod tests {
             }),
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4416,6 +4518,7 @@ mod tests {
             }),
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4460,6 +4563,7 @@ mod tests {
             }),
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4606,6 +4710,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: false,
             sharded_utxo: false,
+            flat_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4969,6 +5074,7 @@ mod tests {
             stream_clickhouse: None,
             use_rev_files: true,
             sharded_utxo: true,
+            flat_utxo: false,
         });
         assert!(conflict.is_err());
 
@@ -5021,6 +5127,7 @@ mod tests {
             }),
             use_rev_files: true,
             sharded_utxo: false,
+            flat_utxo: false,
         })
         .expect("use_rev_files direct parse");
 
@@ -5053,6 +5160,7 @@ mod tests {
             }),
             use_rev_files: false,
             sharded_utxo: true,
+            flat_utxo: false,
         })
         .expect("sharded_utxo direct parse");
 

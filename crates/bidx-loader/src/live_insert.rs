@@ -491,6 +491,8 @@ mod tests {
             weight: 400,
             total_fee: 5,
             coinbase_value: 50,
+            blk_file_id: 0,
+            blk_data_offset: 8,
         }
     }
 
@@ -507,6 +509,7 @@ mod tests {
             input_count: 1,
             output_count: 1,
             has_witness: false,
+            tx_offset: 81,
         }
     }
 
@@ -564,10 +567,10 @@ mod tests {
         w.finish().unwrap();
 
         // Each table received exactly one encoded row.
-        assert_eq!(read_out(&client, "blocks").len(), 144);
+        assert_eq!(read_out(&client, "blocks").len(), 156);
         assert_eq!(
             read_out(&client, "transactions").len(),
-            4 + 4 + 32 + 4 + 4 + 4 + 4 + 8 + 4 + 4 + 1
+            4 + 4 + 32 + 4 + 4 + 4 + 4 + 8 + 4 + 4 + 1 + 4
         );
         assert_eq!(
             read_out(&client, "inputs").len(),
@@ -834,15 +837,15 @@ mod tests {
             item_bytes: vec![0xAA, 0xBB],
         });
         w.flush_if_needed().unwrap();
-        assert_eq!(w.blocks.buf.len(), 144);
+        assert_eq!(w.blocks.buf.len(), 156);
 
-        // 2nd block row brings `blocks.buf` to 288 bytes (>= 200) -> flushed!
+        // 2nd block row brings `blocks.buf` to 312 bytes (>= 200) -> flushed!
         w.write_block(&sample_block());
         w.flush_if_needed().unwrap();
         assert!(w.blocks.buf.is_empty());
         assert!(!w.txs.buf.is_empty());
         w.finish().unwrap();
-        assert_eq!(read_out(&client, "blocks").len(), 288);
+        assert_eq!(read_out(&client, "blocks").len(), 312);
 
         // Also exercise `open_bulk` constructor directly.
         let bulk = LiveChWriter::open_bulk(&ChConfig::default(), client.clone(), false).unwrap();

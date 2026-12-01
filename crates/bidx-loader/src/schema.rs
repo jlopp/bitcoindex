@@ -275,7 +275,7 @@ pub fn all_table_names() -> Vec<&'static str> {
 /// Additive, `IF NOT EXISTS`-guarded DDL in [`all_ddl`] does not need a version
 /// bump — re-running `init-db` already applies it — but anything an operator
 /// must *migrate* rather than merely re-create does.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Ordered, forward-only migrations applied after [`all_ddl`]. Each entry is
 /// `(version, statements)`; a fresh database starts at version
@@ -285,7 +285,26 @@ pub fn migrations() -> Vec<(u32, Vec<String>)> {
     // 2: rebuild `address_stats` from AggregatingMergeTree (which silently
     //    dropped rows for addresses funded more than once) to
     //    SummingMergeTree, backfilling the counters from `outputs`/`spends`.
-    vec![(2, migrate_address_stats_to_summing("__DB__"))]
+    // 4: add `blk_file_id`, `blk_data_offset` to `blocks` and `tx_offset` to
+    //    `transactions` for zero-RPC local `blk*.dat` raw block/tx serving (Project 8).
+    vec![
+        (2, migrate_address_stats_to_summing("__DB__")),
+        (4, migrate_add_blk_pos_columns("__DB__")),
+    ]
+}
+
+fn migrate_add_blk_pos_columns(db: &str) -> Vec<String> {
+    vec![
+        format!(
+            "ALTER TABLE {db}.blocks ADD COLUMN IF NOT EXISTS blk_file_id UInt32 DEFAULT 4294967295"
+        ),
+        format!(
+            "ALTER TABLE {db}.blocks ADD COLUMN IF NOT EXISTS blk_data_offset UInt64 DEFAULT 0"
+        ),
+        format!(
+            "ALTER TABLE {db}.transactions ADD COLUMN IF NOT EXISTS tx_offset UInt32 DEFAULT 0"
+        ),
+    ]
 }
 
 /// Migration to schema version 2: replace `address_stats` with the
@@ -436,7 +455,8 @@ fn blocks(db: &str) -> String {
          (height UInt32, hash FixedString(32), prev_hash FixedString(32), \
           merkle_root FixedString(32), time UInt32, bits UInt32, nonce UInt32, \
           version Int32, tx_count UInt32, size UInt32, weight UInt32, \
-          total_fee UInt64, coinbase_value UInt64) \
+          total_fee UInt64, coinbase_value UInt64, \
+          blk_file_id UInt32 DEFAULT 4294967295, blk_data_offset UInt64 DEFAULT 0) \
          ENGINE = MergeTree \
          PARTITION BY intDiv(height, 10000) \
          ORDER BY height"
@@ -448,7 +468,8 @@ fn transactions(db: &str) -> String {
         "CREATE TABLE IF NOT EXISTS {db}.transactions \
          (height UInt32, tx_index UInt32, txid FixedString(32), version Int32, \
           locktime UInt32, size UInt32, weight UInt32, fee UInt64, \
-          input_count UInt32, output_count UInt32, has_witness UInt8) \
+          input_count UInt32, output_count UInt32, has_witness UInt8, \
+          tx_offset UInt32 DEFAULT 0) \
          ENGINE = MergeTree \
          PARTITION BY intDiv(height, 10000) \
          ORDER BY (height, tx_index)"
@@ -1609,22 +1630,32 @@ mod tests {
     /// `IF EXISTS`, so a retry after the swap already happened is a no-op.
     #[test]
     fn migration_is_rerunnable_from_a_leading_reset() {
-        for (_, stmts) in migrations() {
-            let first = stmts.first().expect("migration has statements");
+        let all = migrations();
+        // v2 rebuilds a table via scratch table + atomic RENAME.
+        let (_, v2_stmts) = all.iter().find(|(v, _)| *v == 2).expect("v2 migration");
+        let first = v2_stmts.first().expect("migration has statements");
+        assert!(
+            first.starts_with("DROP TABLE IF EXISTS") && first.contains("_new"),
+            "migration must begin by clearing its scratch table: {first}"
+        );
+        assert!(
+            v2_stmts
+                .iter()
+                .any(|s| s.starts_with("DROP TABLE IF EXISTS") && !s.contains("_new")),
+            "the old-table drop must be IF EXISTS so a post-swap retry is a no-op"
+        );
+        assert!(
+            v2_stmts.last().expect("non-empty").starts_with("RENAME TABLE"),
+            "the rename must be the final, atomic commit step"
+        );
+
+        // v4 adds positional columns idempotently via `ADD COLUMN IF NOT EXISTS`.
+        let (_, v4_stmts) = all.iter().find(|(v, _)| *v == 4).expect("v4 migration");
+        assert_eq!(v4_stmts.len(), 3);
+        for s in v4_stmts {
             assert!(
-                first.starts_with("DROP TABLE IF EXISTS") && first.contains("_new"),
-                "migration must begin by clearing its scratch table: {first}"
-            );
-            assert!(
-                stmts
-                    .iter()
-                    .any(|s| s.starts_with("DROP TABLE IF EXISTS") && !s.contains("_new")),
-                "the old-table drop must be IF EXISTS so a post-swap retry is a no-op"
-            );
-            // The rename is the commit point and must come last.
-            assert!(
-                stmts.last().expect("non-empty").starts_with("RENAME TABLE"),
-                "the rename must be the final, atomic commit step"
+                s.contains("ADD COLUMN IF NOT EXISTS"),
+                "v4 column addition must be idempotent: {s}"
             );
         }
     }
@@ -1635,21 +1666,27 @@ mod tests {
     #[test]
     fn migrations_are_materialized_per_database() {
         let raw = migrations();
-        assert_eq!(raw.len(), 1, "exactly one migration so far");
+        assert_eq!(raw.len(), 2, "v2 and v4 migrations");
         assert_eq!(raw[0].0, 2, "the address_stats rebuild is version 2");
-        assert!(
-            raw[0].1.iter().any(|s| s.contains("__DB__")),
-            "raw migration should still carry the placeholder"
-        );
+        assert_eq!(raw[1].0, 4, "the blk_pos columns addition is version 4");
+        for (_, stmts) in &raw {
+            assert!(
+                stmts.iter().any(|s| s.contains("__DB__")),
+                "raw migration should still carry the placeholder"
+            );
+        }
 
         let mat = materialize_migrations("bitcoin");
-        assert_eq!(mat.len(), 1);
+        assert_eq!(mat.len(), 2);
         assert_eq!(mat[0].0, 2);
-        assert!(
-            mat[0].1.iter().all(|s| !s.contains("__DB__")),
-            "placeholder left after materialization: {:?}",
-            mat[0].1
-        );
+        assert_eq!(mat[1].0, 4);
+        for (_, stmts) in &mat {
+            assert!(
+                stmts.iter().all(|s| !s.contains("__DB__")),
+                "placeholder left after materialization: {:?}",
+                stmts
+            );
+        }
         assert!(mat[0]
             .1
             .iter()
@@ -1658,6 +1695,10 @@ mod tests {
             .1
             .iter()
             .any(|s| s == "RENAME TABLE bitcoin.address_stats_new TO bitcoin.address_stats"));
+        assert!(mat[1]
+            .1
+            .iter()
+            .any(|s| s.contains("ALTER TABLE bitcoin.blocks ADD COLUMN IF NOT EXISTS blk_file_id")));
     }
 
     #[test]

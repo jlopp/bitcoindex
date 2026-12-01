@@ -22,7 +22,6 @@
 use crate::electrum::Electrum;
 use crate::service::Service;
 use crate::shutdown::Shutdown;
-use crate::store;
 use base64::Engine as _;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use parking_lot::Mutex;
@@ -53,6 +52,7 @@ const SESSION_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
 struct ClientEntry {
     tx: Sender<Arc<str>>,
+    async_tx: Option<tokio::sync::mpsc::Sender<Arc<str>>>,
     headers_subscribed: bool,
     /// `forward_scripthash -> (display_hex, last_pushed_status)`
     scripthashes: FxHashMap<[u8; 32], (String, Option<String>)>,
@@ -68,6 +68,19 @@ pub struct SubscriptionBroker {
     clients: Mutex<FxHashMap<u64, ClientEntry>>,
     /// Reverse index: `forward_scripthash -> set of client_ids` for O(touched) fanout!
     by_scripthash: Mutex<FxHashMap<[u8; 32], FxHashSet<u64>>>,
+}
+
+impl ClientEntry {
+    fn try_push(&self, msg: Arc<str>) -> bool {
+        if let Some(atx) = &self.async_tx {
+            atx.try_send(msg).is_ok()
+        } else {
+            !matches!(
+                self.tx.try_send(msg),
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_))
+            )
+        }
+    }
 }
 
 impl Default for SubscriptionBroker {
@@ -106,11 +119,34 @@ impl SubscriptionBroker {
             id,
             ClientEntry {
                 tx,
+                async_tx: None,
                 headers_subscribed: false,
                 scripthashes: FxHashMap::default(),
             },
         );
         Some((id, rx))
+    }
+
+    /// Register an async epoll/kqueue client session (`tokio::sync::mpsc::Receiver`).
+    pub fn register_client_async(&self) -> Option<(u64, tokio::sync::mpsc::Receiver<Arc<str>>)> {
+        let prev = self.active_clients.fetch_add(1, Ordering::SeqCst);
+        if prev >= self.max_clients {
+            self.active_clients.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (dummy_tx, _dummy_rx) = bounded(1);
+        let (atx, arx) = tokio::sync::mpsc::channel(CLIENT_OUTBOX_CAP);
+        self.clients.lock().insert(
+            id,
+            ClientEntry {
+                tx: dummy_tx,
+                async_tx: Some(atx),
+                headers_subscribed: false,
+                scripthashes: FxHashMap::default(),
+            },
+        );
+        Some((id, arx))
     }
 
     /// Remove a client session and clean up all reverse-index entries.
@@ -206,11 +242,10 @@ impl SubscriptionBroker {
             let clients = self.clients.lock();
             for (&cid, entry) in clients.iter() {
                 if entry.headers_subscribed {
-                    match entry.tx.try_send(payload.clone()) {
-                        Ok(()) => sent += 1,
-                        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                            overflowed.push(cid);
-                        }
+                    if entry.try_push(payload.clone()) {
+                        sent += 1;
+                    } else {
+                        overflowed.push(cid);
                     }
                 }
             }
@@ -244,24 +279,17 @@ impl SubscriptionBroker {
             return 0;
         }
 
-        // Compute current status hash for each subscribed target outside locks.
+        // Compute current status hash for all subscribed targets in a single batched pass!
         let el = Electrum::new(&svc.store, &svc.cfg)
             .with_mempool(svc.mempool.as_deref())
             .with_node(svc.node.as_deref())
-            .with_utxo(svc.utxo.as_deref());
+            .with_utxo(svc.utxo.as_deref())
+            .with_raw_chain(svc.raw_chain.as_deref());
 
-        let mut computed: Vec<([u8; 32], Option<String>)> =
-            Vec::with_capacity(subscribed_targets.len());
-        for sh in subscribed_targets {
-            let mut disp_bytes = sh;
-            disp_bytes.reverse();
-            let disp_hex = store::to_hex(&disp_bytes);
-            let params = json!([disp_hex]);
-            if let Ok(val) = el.subscribe(&params) {
-                let status = val.as_str().map(|s| s.to_string());
-                computed.push((sh, status));
-            }
-        }
+        let computed = match el.batch_statuses(&subscribed_targets) {
+            Ok(v) => v,
+            Err(_) => return 0,
+        };
 
         let mut sent = 0usize;
         let mut overflowed = Vec::new();
@@ -293,9 +321,10 @@ impl SubscriptionBroker {
                             })
                             .to_string()
                             .into();
-                            match entry.tx.try_send(msg) {
-                                Ok(()) => sent += 1,
-                                Err(_) => overflowed.push(cid),
+                            if entry.try_push(msg) {
+                                sent += 1;
+                            } else {
+                                overflowed.push(cid);
                             }
                         }
                     }
@@ -342,10 +371,49 @@ pub fn process_session_message(
                 .to_string(),
             );
         }
-        let mut responses = Vec::with_capacity(batch.len());
-        for item in batch {
-            if let Some(r) = dispatch_single(item, client_id, svc, broker) {
-                responses.push(r);
+        let el = Electrum::new(&svc.store, &svc.cfg)
+            .with_mempool(svc.mempool.as_deref())
+            .with_node(svc.node.as_deref())
+            .with_utxo(svc.utxo.as_deref())
+            .with_raw_chain(svc.raw_chain.as_deref());
+        let outcomes = el.handle_batch_items(batch);
+        let mut responses = Vec::with_capacity(outcomes.len());
+        for (id_opt, res) in outcomes {
+            let final_res = match res {
+                Ok((method, sh_wire, disp_hex, mut val)) => {
+                    if method == "blockchain.headers.subscribe" {
+                        broker.subscribe_headers(client_id);
+                    } else if method == "blockchain.scripthash.subscribe" {
+                        let init_status = val.as_str().map(|s| s.to_string());
+                        if !broker.subscribe_scripthash(client_id, sh_wire, disp_hex, init_status) {
+                            let err = crate::electrum::RpcError::invalid_params(
+                                "subscription limit exceeded",
+                            );
+                            if let Some(id) = id_opt {
+                                responses.push(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": err.code, "message": err.message }
+                                }));
+                            }
+                            continue;
+                        }
+                    } else if method == "blockchain.scripthash.unsubscribe" {
+                        val = json!(broker.unsubscribe_scripthash(client_id, &sh_wire));
+                    }
+                    Ok(val)
+                }
+                Err((_id, e)) => Err(e),
+            };
+            if let Some(id) = id_opt {
+                responses.push(match final_res {
+                    Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": e.code, "message": e.message }
+                    }),
+                });
             }
         }
         if responses.is_empty() {
@@ -377,7 +445,8 @@ fn dispatch_single(
     let el = Electrum::new(&svc.store, &svc.cfg)
         .with_mempool(svc.mempool.as_deref())
         .with_node(svc.node.as_deref())
-        .with_utxo(svc.utxo.as_deref());
+        .with_utxo(svc.utxo.as_deref())
+        .with_raw_chain(svc.raw_chain.as_deref());
 
     let result = match method {
         "blockchain.headers.subscribe" => match el.headers_subscribe() {
@@ -1292,38 +1361,344 @@ pub fn spawn_electrum_listeners(
     })
 }
 
+async fn run_line_session_async<S>(
+    stream: S,
+    svc: Arc<Service>,
+    broker: Arc<SubscriptionBroker>,
+    stop: Arc<Shutdown>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncWriteExt;
+    let Some((client_id, mut outbox)) = broker.register_client_async() else {
+        return;
+    };
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let mut line = String::new();
+
+    async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+        reader: &mut R,
+        line: &mut String,
+    ) -> std::io::Result<usize> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        reader.take((MAX_FRAME_BYTES + 1) as u64).read_line(line).await
+    }
+
+    loop {
+        line.clear();
+        tokio::select! {
+            biased;
+            _ = stop.stopped() => break,
+            Some(msg) = outbox.recv() => {
+                if write_half.write_all(msg.as_bytes()).await.is_err()
+                    || write_half.write_all(b"\n").await.is_err()
+                {
+                    break;
+                }
+                while let Ok(more) = outbox.try_recv() {
+                    if write_half.write_all(more.as_bytes()).await.is_err()
+                        || write_half.write_all(b"\n").await.is_err()
+                    {
+                        broker.unregister_client(client_id);
+                        return;
+                    }
+                }
+                if write_half.flush().await.is_err() {
+                    break;
+                }
+            }
+            res = read_bounded_line(&mut reader, &mut line) => {
+                match res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !line.ends_with('\n') && n > MAX_FRAME_BYTES {
+                            break;
+                        }
+                        let trimmed = line.trim().to_string();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let svc_c = Arc::clone(&svc);
+                        let broker_c = Arc::clone(&broker);
+                        let Ok(resp_opt) = tokio::task::spawn_blocking(move || {
+                            process_session_message(&trimmed, client_id, &svc_c, &broker_c)
+                        }).await else {
+                            break;
+                        };
+                        if let Some(resp) = resp_opt {
+                            if write_half.write_all(resp.as_bytes()).await.is_err()
+                                || write_half.write_all(b"\n").await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    broker.unregister_client(client_id);
+}
+
+async fn run_tls_session_async(
+    stream: tokio::net::TcpStream,
+    tls_cfg: Arc<rustls::ServerConfig>,
+    svc: Arc<Service>,
+    broker: Arc<SubscriptionBroker>,
+    stop: Arc<Shutdown>,
+) {
+    let _ = stream.set_nodelay(true);
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+    let Ok(Ok(tls_stream)) = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream)).await else {
+        return;
+    };
+    run_line_session_async(tls_stream, svc, broker, stop).await;
+}
+
+async fn perform_ws_handshake_async<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let mut line = String::new();
+    let n = reader.take(8192).read_line(&mut line).await?;
+    if n == 0 || !line.starts_with("GET ") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad ws request line",
+        ));
+    }
+    let mut ws_key: Option<String> = None;
+    loop {
+        line.clear();
+        let m = reader.take(8192).read_line(&mut line).await?;
+        if m == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(v.trim().to_string());
+            }
+        }
+    }
+    let Some(key) = ws_key else {
+        let _ = writer
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        let _ = writer.flush().await;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "missing Sec-WebSocket-Key",
+        ));
+    };
+    let accept = websocket_accept_key(&key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    writer.write_all(resp.as_bytes()).await?;
+    writer.flush().await
+}
+
+async fn run_ws_session_async(
+    stream: tokio::net::TcpStream,
+    svc: Arc<Service>,
+    broker: Arc<SubscriptionBroker>,
+    stop: Arc<Shutdown>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some((client_id, mut outbox)) = broker.register_client_async() else {
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(read_half);
+
+    let hs = tokio::time::timeout(
+        Duration::from_secs(5),
+        perform_ws_handshake_async(&mut reader, &mut write_half),
+    )
+    .await;
+    if !matches!(hs, Ok(Ok(()))) {
+        broker.unregister_client(client_id);
+        return;
+    }
+
+    let mut frame_buf: Vec<u8> = reader.buffer().to_vec();
+    let mut raw_read = reader.into_inner();
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        // Drain any already-buffered frames first (handles pipelined Upgrade+Frame).
+        let mut closed = false;
+        loop {
+            match try_decode_ws_frame(&frame_buf) {
+                Ok(Some((frame, consumed))) => {
+                    frame_buf.drain(..consumed);
+                    match frame {
+                        WsFrame::Text(txt) => {
+                            let trimmed = txt.trim().to_string();
+                            if !trimmed.is_empty() {
+                                let svc_c = Arc::clone(&svc);
+                                let broker_c = Arc::clone(&broker);
+                                let Ok(resp_opt) = tokio::task::spawn_blocking(move || {
+                                    process_session_message(&trimmed, client_id, &svc_c, &broker_c)
+                                })
+                                .await
+                                else {
+                                    closed = true;
+                                    break;
+                                };
+                                if let Some(resp) = resp_opt {
+                                    let out_f = encode_ws_frame(0x1, resp.as_bytes());
+                                    if write_half.write_all(&out_f).await.is_err()
+                                        || write_half.flush().await.is_err()
+                                    {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        WsFrame::Ping(p) => {
+                            let pong = encode_ws_frame(0xA, &p);
+                            if write_half.write_all(&pong).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        WsFrame::Pong(_) => {}
+                        WsFrame::Close => {
+                            let _ = write_half.write_all(&encode_ws_frame(0x8, &[])).await;
+                            let _ = write_half.flush().await;
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            _ = stop.stopped() => break,
+            Some(msg) = outbox.recv() => {
+                let f = encode_ws_frame(0x1, msg.as_bytes());
+                if write_half.write_all(&f).await.is_err() {
+                    break;
+                }
+                while let Ok(more) = outbox.try_recv() {
+                    let mf = encode_ws_frame(0x1, more.as_bytes());
+                    if write_half.write_all(&mf).await.is_err() {
+                        broker.unregister_client(client_id);
+                        return;
+                    }
+                }
+                if write_half.flush().await.is_err() {
+                    break;
+                }
+            }
+            res = raw_read.read(&mut tmp) => {
+                match res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if frame_buf.len() + n > MAX_FRAME_BYTES * 2 {
+                            break;
+                        }
+                        frame_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    broker.unregister_client(client_id);
+}
+
 fn spawn_accept_loop(
-    listener: TcpListener,
+    std_listener: TcpListener,
     mode: TransportMode,
     svc: Arc<Service>,
     broker: Arc<SubscriptionBroker>,
     stop: Arc<Shutdown>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut session_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
-        for incoming in listener.incoming() {
-            if stop.is_stopping() {
-                break;
-            }
-            // Reap finished session threads opportunistically.
-            session_handles.retain(|h| !h.is_finished());
-            if let Ok(stream) = incoming {
-                let svc_c = svc.clone();
-                let broker_c = broker.clone();
-                let stop_c = stop.clone();
-                let mode_c = mode.clone();
-                session_handles.push(std::thread::spawn(move || match mode_c {
-                    TransportMode::PlainTcp => run_tcp_session(stream, svc_c, broker_c, stop_c),
-                    TransportMode::Tls(tcfg) => {
-                        run_tls_session(stream, tcfg, svc_c, broker_c, stop_c)
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .thread_name("bidx-electrum")
+            .build()
+        else {
+            return;
+        };
+        rt.block_on(async move {
+            let _ = std_listener.set_nonblocking(true);
+            let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                return;
+            };
+            let mut tasks = tokio::task::JoinSet::new();
+            loop {
+                if stop.is_stopping() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.stopped() => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                if stop.is_stopping() {
+                                    break;
+                                }
+                                let svc_c = Arc::clone(&svc);
+                                let broker_c = Arc::clone(&broker);
+                                let stop_c = Arc::clone(&stop);
+                                let mode_c = mode.clone();
+                                tasks.spawn(async move {
+                                    match mode_c {
+                                        TransportMode::PlainTcp => {
+                                            let _ = stream.set_nodelay(true);
+                                            run_line_session_async(stream, svc_c, broker_c, stop_c).await;
+                                        }
+                                        TransportMode::Tls(tcfg) => {
+                                            run_tls_session_async(stream, tcfg, svc_c, broker_c, stop_c).await;
+                                        }
+                                        TransportMode::WebSocket => {
+                                            run_ws_session_async(stream, svc_c, broker_c, stop_c).await;
+                                        }
+                                    }
+                                });
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
                     }
-                    TransportMode::WebSocket => run_ws_session(stream, svc_c, broker_c, stop_c),
-                }));
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                }
             }
-        }
-        for h in session_handles {
-            let _ = h.join();
-        }
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            tasks.abort_all();
+        });
     })
 }
 
@@ -1333,7 +1708,8 @@ mod tests {
     use crate::config::Config;
     use crate::health::Health;
     use crate::metrics::Metrics;
-    use crate::testutil::{hex64, store, wire};
+    use crate::store;
+    use crate::testutil::{hex64, store as mock_store, wire};
     use sha2::Digest as _;
 
     fn make_service() -> Arc<Service> {
@@ -1350,7 +1726,7 @@ mod tests {
             r#"{{"data":[{{"script_type":4,"address_hash":"{}"}}],"rows":1}}"#,
             store::to_hex(&addr_hash)
         );
-        let (s, _) = store(
+        let (s, _) = mock_store(
             &[
                 ("max(height)", r#"{"data":[{"height":800000}],"rows":1}"#),
                 ("FROM bitcoin.blocks", &block),
