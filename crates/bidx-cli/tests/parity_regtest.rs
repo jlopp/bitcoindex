@@ -4,6 +4,10 @@
 //! containers for `bitcoind` (28.1, regtest + ZMQ + RPC), ClickHouse 24.8,
 //! `Blockstream/electrs` (HTTP Esplora + TCP Electrum RPC + `--address-search`),
 //! and `spesmilo/electrumx` (TCP Electrum JSON-RPC), then runs this test.
+//! `bitcoind` publishes `hashblock`, `rawblock`, `rawtx`, and `sequence` on the
+//! ZMQ endpoint (the full set `ZmqConfig::all_topics` subscribes to), so the
+//! live phase exercises the zero-RPC rawblock-apply, mempool, and reorg
+//! disconnect paths rather than only the `hashblock` wakeup.
 //!
 //! Three full parity snapshots are executed against the exact same chain:
 //!   1. **Snapshot 1 (Post-Bulk Load)**: ~118 blocks covering `P2PKH`, `P2SH`

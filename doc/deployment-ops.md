@@ -232,8 +232,11 @@ bidx live \
   --out ./out-live
 ```
 
-- Enable ZMQ in `bitcoin.conf`: `zmqpubhashblock=tcp://127.0.0.1:28332`. Without
-  `--zmq` it polls every 2s.
+- Enable ZMQ in `bitcoin.conf`. `zmqpubhashblock=tcp://127.0.0.1:28332` is
+  required; add `zmqpubrawblock`, `zmqpubrawtx`, and `zmqpubsequence` on the
+  same endpoint to unlock the zero-RPC block-payload, mempool, and reorg
+  fast paths (each absent topic only warns and falls back to RPC polling).
+  Without `--zmq` it polls every 2s.
 - `catch_up` is **idempotent** and ignores the notification's hash/height,
   re-deriving the difference from the node — robust to duplicate, out-of-order,
   or stale-branch notifications.

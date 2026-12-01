@@ -111,6 +111,9 @@ else
         -rpcallowip=0.0.0.0/0 \
         -rpcbind=0.0.0.0:18443 \
         -zmqpubhashblock=tcp://0.0.0.0:28332 \
+        -zmqpubrawblock=tcp://0.0.0.0:28332 \
+        -zmqpubrawtx=tcp://0.0.0.0:28332 \
+        -zmqpubsequence=tcp://0.0.0.0:28332 \
         -zmqpubhashtx=tcp://0.0.0.0:28333 \
         -fallbackfee=0.00001 \
         -printtoconsole=1 >/dev/null

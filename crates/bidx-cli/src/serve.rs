@@ -134,6 +134,29 @@ pub fn handle_serve_zmq_event(
     Ok(())
 }
 
+/// Startup pre-flight for `bidx serve`'s ZMQ subscriber: query the node's
+/// `getzmqnotifications` and warn about any topic `bidx` subscribes to but the
+/// node does not publish. Unlike `bidx live`/`bidx run`, `serve` keeps its
+/// periodic anti-entropy refresh as an RPC fallback, so a missing topic (or an
+/// unreachable node) is logged, never fatal.
+pub fn preflight_serve_zmq(node: &bidx_live::NodeClient, endpoint: &str) {
+    match node.get_zmq_notifications() {
+        Ok(notifications) => {
+            tracing::info!(
+                endpoint,
+                "bidx serve ZMQ `getzmqnotifications` pre-flight OK"
+            );
+            crate::preflight::warn_zmq_topic_coverage(&notifications);
+        }
+        Err(e) => tracing::warn!(
+            endpoint,
+            error = %e,
+            "bidx serve could not query `getzmqnotifications`; proceeding without ZMQ topic \
+             verification (the periodic RPC refresh still tracks the tip)"
+        ),
+    }
+}
+
 /// Sync `DenseHeaderTable`, flush HTTP cache, refresh health, and push
 /// `blockchain.headers.subscribe` to connected Electrum clients on tip advance.
 pub fn refresh_serve_tip_and_notify(svc: &Service) {
@@ -225,6 +248,11 @@ where
         .as_ref()
         .and_then(|n| n.zmq_endpoint.clone())
     {
+        // Verify the node publishes every topic the subscriber needs before
+        // connecting (warn-only; `serve` has an RPC refresh fallback).
+        if let Some(node) = &service.node {
+            preflight_serve_zmq(node, &zmq_ep);
+        }
         match bidx_live::ZmqSubscriber::connect(&bidx_live::ZmqConfig::all_topics(zmq_ep.clone())) {
             Ok(z) => {
                 tracing::info!(endpoint = %zmq_ep, "bidx serve ZMQ subscriber connected");
@@ -618,5 +646,63 @@ mod tests {
         )
         .unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn preflight_serve_zmq_warns_on_missing_topics_and_node_errors() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+
+        // Node advertises only `pubhashblock`: warn-only, never fatal.
+        struct PartialNode;
+        impl bidx_live::RpcTransport for PartialNode {
+            fn roundtrip(
+                &self,
+                _body: &serde_json::Value,
+            ) -> std::result::Result<serde_json::Value, bidx_live::RpcError> {
+                Ok(serde_json::json!({
+                    "result": [{ "type": "pubhashblock", "address": "tcp://127.0.0.1:28332", "hwm": 1000u64 }],
+                    "error": null
+                }))
+            }
+        }
+        let node = bidx_live::NodeClient::with_transport(Box::new(PartialNode));
+        preflight_serve_zmq(&node, "tcp://127.0.0.1:28332");
+
+        // Node advertises every topic: the OK branch runs.
+        struct FullNode;
+        impl bidx_live::RpcTransport for FullNode {
+            fn roundtrip(
+                &self,
+                _body: &serde_json::Value,
+            ) -> std::result::Result<serde_json::Value, bidx_live::RpcError> {
+                Ok(serde_json::json!({
+                    "result": [
+                        { "type": "pubhashblock", "address": "tcp://127.0.0.1:28332", "hwm": 1000u64 },
+                        { "type": "pubrawblock", "address": "tcp://127.0.0.1:28332", "hwm": 1000u64 },
+                        { "type": "pubrawtx", "address": "tcp://127.0.0.1:28332", "hwm": 1000u64 },
+                        { "type": "pubsequence", "address": "tcp://127.0.0.1:28332", "hwm": 1000u64 },
+                    ],
+                    "error": null
+                }))
+            }
+        }
+        let node = bidx_live::NodeClient::with_transport(Box::new(FullNode));
+        preflight_serve_zmq(&node, "tcp://127.0.0.1:28332");
+
+        // Node RPC error: warn and continue (never panic/fail).
+        struct ErrNode;
+        impl bidx_live::RpcTransport for ErrNode {
+            fn roundtrip(
+                &self,
+                _body: &serde_json::Value,
+            ) -> std::result::Result<serde_json::Value, bidx_live::RpcError> {
+                Err(bidx_live::RpcError::Rpc {
+                    code: -32601,
+                    message: "Method not found".into(),
+                })
+            }
+        }
+        let node = bidx_live::NodeClient::with_transport(Box::new(ErrNode));
+        preflight_serve_zmq(&node, "tcp://127.0.0.1:28332");
     }
 }

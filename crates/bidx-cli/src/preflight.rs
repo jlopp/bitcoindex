@@ -25,8 +25,9 @@
 //!      targets loopback (`127.0.0.1` / `localhost` / `[::1]`).
 //!    - Queries `getblockchaininfo` to verify RPC liveness, network agreement,
 //!      pruning safety against the stored UTXO tip, and IBD status.
-//!    - Queries `getzmqnotifications` to verify Bitcoin Core has `pubhashblock`
-//!      ZMQ event emission enabled (`-zmqpubhashblock=<endpoint>`), auto-adopts
+//!    - Queries `getzmqnotifications` to verify Bitcoin Core publishes every ZMQ
+//!      topic `bidx` subscribes to (`pubhashblock` mandatory, plus `pubrawblock`
+//!      / `pubrawtx` / `pubsequence` for the zero-RPC fast paths), auto-adopts
 //!      the node's published endpoint when `--zmq` was omitted, verifies port
 //!      agreement when `--zmq` was passed explicitly, and probes TCP
 //!      reachability on `tcp://` endpoints.
@@ -431,6 +432,145 @@ pub fn verify_zmq_tcp_reachable(endpoint: &str, timeout: Duration) -> Result<()>
     }
 }
 
+/// Every ZMQ publisher topic `bidx` relies on, in the order it should be
+/// reported. `pubhashblock` is mandatory; the rest are optional fast paths.
+/// This is the single source of truth shared by the `live`/`run` preflight and
+/// by [`check_zmq_topic_coverage`], which the `serve`/`run` paths call.
+pub const REQUIRED_ZMQ_TOPICS: &[(&str, &str)] = &[
+    ("pubhashblock", "-zmqpubhashblock"),
+    ("pubrawblock", "-zmqpubrawblock"),
+    ("pubrawtx", "-zmqpubrawtx"),
+    ("pubsequence", "-zmqpubsequence"),
+];
+
+/// Topics from [`REQUIRED_ZMQ_TOPICS`] that `zmq_notifications` does not
+/// advertise, as `(topic, bitcoin.conf flag)` pairs.
+fn missing_zmq_topics(zmq_notifications: &[ZmqNotification]) -> Vec<(&'static str, &'static str)> {
+    REQUIRED_ZMQ_TOPICS
+        .iter()
+        .filter(|(topic, _)| {
+            !zmq_notifications
+                .iter()
+                .any(|n| n.notification_type == *topic)
+        })
+        .copied()
+        .collect()
+}
+
+/// Verify that a Bitcoin Core `getzmqnotifications` reply advertises every ZMQ
+/// topic `bidx` subscribes to. `pubhashblock` is mandatory (block-arrival
+/// wakeup) and missing it aborts; the remaining topics degrade a zero-RPC fast
+/// path to RPC polling and are only warned about. `bidx live` and `bidx run`
+/// call this (directly or via [`resolve_zmq_endpoint_from_notifications`]).
+pub fn check_zmq_topic_coverage(zmq_notifications: &[ZmqNotification]) -> Result<()> {
+    let configured_types: Vec<&str> = zmq_notifications
+        .iter()
+        .map(|n| n.notification_type.as_str())
+        .collect();
+    let missing = missing_zmq_topics(zmq_notifications);
+    if missing.iter().any(|(topic, _)| *topic == "pubhashblock") {
+        anyhow::bail!(
+            "Bitcoin Core does not have ZMQ `hashblock` event emission enabled \
+             (getzmqnotifications returned topics: {:?}). Start `bitcoind` with \
+             `-zmqpubhashblock=tcp://127.0.0.1:28332` (or set `zmqpubhashblock=...` in \
+             `bitcoin.conf`) and restart `bitcoind`.",
+            configured_types
+        );
+    }
+    for (topic, flag) in missing {
+        warn!(
+            topic,
+            configured = ?configured_types,
+            "Bitcoin Core is not publishing ZMQ `{topic}`; the matching zero-RPC \
+             fast path will fall back to RPC polling. Add `{flag}=tcp://127.0.0.1:28332` \
+             to `bitcoin.conf` and restart `bitcoind` to enable it"
+        );
+    }
+    Ok(())
+}
+
+/// Warn-only counterpart to [`check_zmq_topic_coverage`] for paths where ZMQ is
+/// an optional latency optimization with an RPC fallback (`bidx serve` runs a
+/// periodic anti-entropy refresh), so a missing topic — even `pubhashblock` —
+/// is logged but never refuses startup.
+pub fn warn_zmq_topic_coverage(zmq_notifications: &[ZmqNotification]) {
+    let configured_types: Vec<&str> = zmq_notifications
+        .iter()
+        .map(|n| n.notification_type.as_str())
+        .collect();
+    for (topic, flag) in missing_zmq_topics(zmq_notifications) {
+        warn!(
+            topic,
+            configured = ?configured_types,
+            "Bitcoin Core is not publishing ZMQ `{topic}`; the matching live fast path \
+             will fall back to RPC polling. Add `{flag}=tcp://127.0.0.1:28332` to \
+             `bitcoin.conf` and restart `bitcoind` to enable it"
+        );
+    }
+}
+
+/// Resolve the ZMQ endpoint a `--zmq`-consuming path (`bidx live`, `bidx run`,
+/// `bidx serve`) should connect to from a `getzmqnotifications` reply. Callers
+/// decide how strict to be about missing topics by calling
+/// [`check_zmq_topic_coverage`] (abort) or [`warn_zmq_topic_coverage`] first.
+///
+/// When `--zmq` was passed, its port must agree with the node's advertised
+/// `pubhashblock` port (a mismatch is a hard error naming the right value to
+/// pass). When `--zmq` was omitted, the node's advertised `pubhashblock` bind
+/// address is normalized for a local client (wildcard binds like
+/// `tcp://0.0.0.0:28332` become `tcp://127.0.0.1:28332`); if the node publishes
+/// no `pubhashblock` at all this errors.
+pub fn resolve_zmq_endpoint_from_notifications(
+    configured_zmq: Option<&str>,
+    zmq_notifications: &[ZmqNotification],
+) -> Result<String> {
+    let hashblock_pubs: Vec<&ZmqNotification> = zmq_notifications
+        .iter()
+        .filter(|n| n.notification_type == "pubhashblock")
+        .collect();
+    // When `--zmq` was passed with a TCP port, verify it agrees with the node's
+    // advertised `pubhashblock` port (whether or not a separate strict coverage
+    // check ran). `None` (no `pubhashblock`) cannot agree with any port, so a
+    // TCP `--zmq` there is a mismatch too — never index the empty list.
+    if let Some(user_ep) = configured_zmq {
+        if let Some(user_port) = extract_tcp_port(user_ep) {
+            let node_port = hashblock_pubs
+                .iter()
+                .find_map(|n| extract_tcp_port(&n.address));
+            if node_port != Some(user_port) {
+                let node_addrs: Vec<&str> =
+                    hashblock_pubs.iter().map(|n| n.address.as_str()).collect();
+                let suggested = hashblock_pubs
+                    .first()
+                    .map(|n| normalize_zmq_connect_endpoint(&n.address))
+                    .unwrap_or_else(|| user_ep.to_string());
+                anyhow::bail!(
+                    "ZMQ endpoint mismatch: `--zmq {user_ep}` uses port {user_port}, \
+                     but Bitcoin Core `pubhashblock` is bound to {:?}. Pass `--zmq {}` \
+                     to match `bitcoind`.",
+                    node_addrs,
+                    suggested,
+                );
+            }
+        }
+        return Ok(user_ep.to_string());
+    }
+
+    let Some(first) = hashblock_pubs.first() else {
+        anyhow::bail!(
+            "Bitcoin Core advertises no `pubhashblock` ZMQ endpoint \
+             (getzmqnotifications returned none); pass `--zmq <endpoint>` or enable \
+             `zmqpubhashblock=...` in `bitcoin.conf`."
+        );
+    };
+    let auto_ep = normalize_zmq_connect_endpoint(&first.address);
+    info!(
+        endpoint = %auto_ep,
+        "auto-detected Bitcoin Core ZMQ `pubhashblock` endpoint from getzmqnotifications"
+    );
+    Ok(auto_ep)
+}
+
 ///Inputs to the pure `bidx live` Bitcoin Core & ZMQ safety evaluator.
 pub struct LiveNodePreflightInput<'a> {
     pub rpc_url: &'a str,
@@ -526,58 +666,17 @@ pub fn evaluate_live_node_preflight(
         );
     }
 
-    // 5. ZMQ `pubhashblock` event emission check.
-    let hashblock_pubs: Vec<&ZmqNotification> = inp
-        .zmq_notifications
-        .iter()
-        .filter(|n| n.notification_type == "pubhashblock")
-        .collect();
-
-    if hashblock_pubs.is_empty() {
-        let configured_types: Vec<&str> = inp
-            .zmq_notifications
-            .iter()
-            .map(|n| n.notification_type.as_str())
-            .collect();
-        anyhow::bail!(
-            "Bitcoin Core does not have ZMQ `hashblock` event emission enabled \
-             (getzmqnotifications returned topics: {:?}). Start `bitcoind` with \
-             `-zmqpubhashblock=tcp://127.0.0.1:28332` (or set `zmqpubhashblock=...` in \
-             `bitcoin.conf`) and restart `bitcoind`.",
-            configured_types
-        );
-    }
-
-    let resolved_zmq_endpoint = match inp.configured_zmq {
-        Some(user_ep) => {
-            // Verify port agreement if both user endpoint and node bind address are tcp://.
-            if let Some(user_port) = extract_tcp_port(user_ep) {
-                let port_matches = hashblock_pubs
-                    .iter()
-                    .any(|n| extract_tcp_port(&n.address) == Some(user_port));
-                if !port_matches {
-                    let node_addrs: Vec<&str> =
-                        hashblock_pubs.iter().map(|n| n.address.as_str()).collect();
-                    anyhow::bail!(
-                        "ZMQ endpoint mismatch: `--zmq {user_ep}` uses port {user_port}, \
-                         but Bitcoin Core `pubhashblock` is bound to {:?}. Pass `--zmq {}` \
-                         to match `bitcoind`.",
-                        node_addrs,
-                        normalize_zmq_connect_endpoint(&hashblock_pubs[0].address),
-                    );
-                }
-            }
-            user_ep.to_string()
-        }
-        None => {
-            let auto_ep = normalize_zmq_connect_endpoint(&hashblock_pubs[0].address);
-            info!(
-                endpoint = %auto_ep,
-                "auto-detected Bitcoin Core ZMQ `pubhashblock` endpoint from getzmqnotifications"
-            );
-            auto_ep
-        }
-    };
+    // 5. ZMQ event emission check across every topic `bidx` subscribes to.
+    //    `ZmqConfig::all_topics` subscribes to `hashblock`, `rawblock`, `rawtx`,
+    //    and `sequence`, so a missing publisher does NOT fail to connect — it
+    //    silently never delivers that topic. `pubhashblock` is mandatory (it is
+    //    the block-arrival wakeup); the other three degrade the zero-RPC
+    //    `rawblock` / mempool / reorg fast paths to RPC polling when absent, so
+    //    warn rather than abort. `resolve_zmq_endpoint_from_notifications` also
+    //    verifies `--zmq` port agreement (or auto-detects the endpoint).
+    check_zmq_topic_coverage(inp.zmq_notifications)?;
+    let resolved_zmq_endpoint =
+        resolve_zmq_endpoint_from_notifications(inp.configured_zmq, inp.zmq_notifications)?;
 
     Ok(LiveNodePreflightOutcome {
         network: node_net,
@@ -1397,5 +1496,94 @@ mod tests {
 
         drop(zmq_listener);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zmq_topic_coverage_requires_hashblock_and_warns_on_optional_topics() {
+        init_tracing();
+
+        // All four topics present -> no error.
+        let all = vec![
+            sample_zmq_pub("tcp://127.0.0.1:28332"),
+            ZmqNotification {
+                notification_type: "pubrawblock".into(),
+                address: "tcp://127.0.0.1:28332".into(),
+                hwm: None,
+            },
+            ZmqNotification {
+                notification_type: "pubrawtx".into(),
+                address: "tcp://127.0.0.1:28332".into(),
+                hwm: None,
+            },
+            ZmqNotification {
+                notification_type: "pubsequence".into(),
+                address: "tcp://127.0.0.1:28332".into(),
+                hwm: None,
+            },
+        ];
+        check_zmq_topic_coverage(&all).unwrap();
+        warn_zmq_topic_coverage(&all);
+
+        // Only `pubhashblock` -> optional topics warn but do not fail.
+        check_zmq_topic_coverage(&[sample_zmq_pub("tcp://127.0.0.1:28332")]).unwrap();
+        warn_zmq_topic_coverage(&[sample_zmq_pub("tcp://127.0.0.1:28332")]);
+
+        // Missing `pubhashblock` (even with other topics) -> hard error naming the flag.
+        let no_hashblock = vec![ZmqNotification {
+            notification_type: "pubhashtx".into(),
+            address: "tcp://127.0.0.1:28333".into(),
+            hwm: None,
+        }];
+        let err = check_zmq_topic_coverage(&no_hashblock).unwrap_err();
+        assert!(err.to_string().contains("-zmqpubhashblock"), "got: {err}");
+        // The warn-only variant never aborts, even with nothing configured.
+        warn_zmq_topic_coverage(&[]);
+        warn_zmq_topic_coverage(&no_hashblock);
+    }
+
+    #[test]
+    fn resolve_zmq_endpoint_handles_explicit_match_mismatch_and_auto_detect() {
+        init_tracing();
+        let pub_ = [sample_zmq_pub("tcp://0.0.0.0:28332")];
+
+        // No `--zmq`: auto-detect and normalize the wildcard bind address.
+        assert_eq!(
+            resolve_zmq_endpoint_from_notifications(None, &pub_).unwrap(),
+            "tcp://127.0.0.1:28332"
+        );
+
+        // Explicit `--zmq` with a matching port passes through verbatim.
+        assert_eq!(
+            resolve_zmq_endpoint_from_notifications(Some("tcp://127.0.0.1:28332"), &pub_).unwrap(),
+            "tcp://127.0.0.1:28332"
+        );
+        // Explicit non-TCP endpoint with no port has nothing to disagree about.
+        assert_eq!(
+            resolve_zmq_endpoint_from_notifications(Some("ipc:///tmp/bidx.sock"), &pub_).unwrap(),
+            "ipc:///tmp/bidx.sock"
+        );
+
+        // Explicit `--zmq` with the wrong port fails, naming the node's endpoint.
+        let err =
+            resolve_zmq_endpoint_from_notifications(Some("tcp://127.0.0.1:29999"), &pub_).unwrap_err();
+        assert!(err.to_string().contains("ZMQ endpoint mismatch"), "got: {err}");
+
+        // No `--zmq` and no advertised `pubhashblock` -> error.
+        let err = resolve_zmq_endpoint_from_notifications(None, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("no `pubhashblock`"),
+            "got: {err}"
+        );
+
+        // Explicit TCP `--zmq` with no advertised `pubhashblock` at all is a
+        // mismatch (and must not panic indexing the empty publisher list).
+        let err =
+            resolve_zmq_endpoint_from_notifications(Some("tcp://127.0.0.1:28332"), &[]).unwrap_err();
+        assert!(err.to_string().contains("ZMQ endpoint mismatch"), "got: {err}");
+        // A non-TCP explicit endpoint is passed through even with no publishers.
+        assert_eq!(
+            resolve_zmq_endpoint_from_notifications(Some("ipc:///tmp/bidx.sock"), &[]).unwrap(),
+            "ipc:///tmp/bidx.sock"
+        );
     }
 }

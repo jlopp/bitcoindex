@@ -258,6 +258,35 @@ where
         crate::preflight::check_and_raise_nofile()?;
     }
 
+    // `bidx run` always tracks the tip over ZMQ (unlike `bidx live`, it has no
+    // no-ZMQ RPC-poll fallback for block arrival), so verify Bitcoin Core
+    // publishes every topic the subscriber needs and auto-resolve the endpoint
+    // from `getzmqnotifications` when `--zmq` was omitted. Done before any
+    // ClickHouse/schema work so a misconfigured node fails fast.
+    let resolved_zmq = if cfg.skip_preflight {
+        cfg.zmq_endpoint.clone()
+    } else {
+        let zmq_node = make_node(&cfg.rpc)?;
+        let notifications = zmq_node.get_zmq_notifications().with_context(|| {
+            format!(
+                "failed to query `getzmqnotifications` from Bitcoin Core at '{}' — \
+                 ensure `bitcoind` is running with `server=1` and ZMQ support, started with \
+                 `-zmqpubhashblock=...`",
+                cfg.rpc.url
+            )
+        })?;
+        crate::preflight::check_zmq_topic_coverage(&notifications)
+            .context("Bitcoin Core ZMQ pre-flight failed")?;
+        let ep = crate::preflight::resolve_zmq_endpoint_from_notifications(
+            cfg.zmq_endpoint.as_deref(),
+            &notifications,
+        )
+        .context("Bitcoin Core ZMQ pre-flight failed")?;
+        crate::preflight::verify_zmq_tcp_reachable(&ep, Duration::from_secs(3))?;
+        info!(endpoint = %ep, "Bitcoin Core ZMQ pre-flight OK");
+        Some(ep)
+    };
+
     let loader = ChLoader::new(cfg.ch.clone()).context("init ClickHouse loader")?;
     if let Some(opts) = &cfg.clickhouse_autostart {
         let mut probe = || {
@@ -444,8 +473,9 @@ where
     let electrum_handle = spawn_electrum_listeners(service.clone(), broker.clone(), stop.clone())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // Optional ZMQ subscriber for sub-millisecond new-block wakeups.
-    let zmq = match &cfg.zmq_endpoint {
+    // ZMQ subscriber for sub-millisecond new-block wakeups (`resolved_zmq` is
+    // `Some` unless `--skip-preflight` was passed with no `--zmq`).
+    let zmq = match &resolved_zmq {
         Some(ep) => Some(ZmqSubscriber::connect(&ZmqConfig::all_topics(ep.clone()))?),
         None => None,
     };
@@ -1498,9 +1528,16 @@ mod tests {
                 .unwrap();
         }
 
+        // Live ephemeral TCP listener standing in for `bitcoind`'s ZMQ port so
+        // the daemon's ZMQ pre-flight (`getzmqnotifications` + TCP reachability)
+        // succeeds and auto-detects the endpoint.
+        let zmq_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let zmq_ep = format!("tcp://{}", zmq_listener.local_addr().unwrap());
+
         #[derive(Clone)]
         struct TipNode {
             b0_hash: Hash32,
+            zmq_ep: String,
         }
         impl RpcTransport for TipNode {
             fn roundtrip(&self, body: &Value) -> Result<Value, bidx_live::RpcError> {
@@ -1508,12 +1545,21 @@ mod tests {
                     "getblockcount" => json!(0u32),
                     "getblockhash" => json!(self.b0_hash.to_hex()),
                     "getrawmempool" => json!([]),
+                    "getzmqnotifications" => json!([
+                        { "type": "pubhashblock", "address": self.zmq_ep, "hwm": 1000u64 },
+                        { "type": "pubrawblock", "address": self.zmq_ep, "hwm": 1000u64 },
+                        { "type": "pubrawtx", "address": self.zmq_ep, "hwm": 1000u64 },
+                        { "type": "pubsequence", "address": self.zmq_ep, "hwm": 1000u64 },
+                    ]),
                     _ => json!(null),
                 };
                 Ok(json!({ "result": res, "error": null }))
             }
         }
-        let node = TipNode { b0_hash };
+        let node = TipNode {
+            b0_hash,
+            zmq_ep: zmq_ep.clone(),
+        };
 
         let mut serve_cfg = ServeConfig {
             api_addr: "127.0.0.1:0".into(),
@@ -1567,6 +1613,90 @@ mod tests {
             .any(|q| q.contains("SELECT 1")));
         let store = UtxoStore::open_live(&utxo_dir).unwrap();
         assert_eq!(store.tip().unwrap().unwrap().height, 0);
+
+        drop(zmq_listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_daemon_zmq_preflight_fails_when_node_lacks_hashblock_zmq() {
+        let ch = MiniChServer::start();
+        let dir = temp_dir("zmq-pf");
+        let utxo_dir = dir.join("utxo");
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+
+        // Node that answers the ClickHouse/health probes but advertises only a
+        // non-`hashblock` ZMQ topic, so the daemon's ZMQ pre-flight must abort
+        // before any schema init.
+        #[derive(Clone)]
+        struct NoHashblockNode;
+        impl RpcTransport for NoHashblockNode {
+            fn roundtrip(&self, body: &Value) -> Result<Value, bidx_live::RpcError> {
+                let res = match body["method"].as_str().unwrap_or("") {
+                    "getblockcount" => json!(0u32),
+                    "getrawmempool" => json!([]),
+                    "getzmqnotifications" => json!([
+                        { "type": "pubhashtx", "address": "tcp://127.0.0.1:28333", "hwm": 1000u64 },
+                    ]),
+                    _ => json!(null),
+                };
+                Ok(json!({ "result": res, "error": null }))
+            }
+        }
+
+        let mut serve_cfg = ServeConfig {
+            api_addr: "127.0.0.1:0".into(),
+            metrics_addr: "localhost:0".into(),
+            ..ServeConfig::default()
+        };
+        serve_cfg.clickhouse.host = "127.0.0.1".into();
+        serve_cfg.clickhouse.http_port = ch.port;
+
+        let daemon_cfg = DaemonConfig {
+            blocks_dir,
+            utxo_dir,
+            rpc: RpcConfig {
+                url: "http://127.0.0.1:8332".into(),
+                cookie_path: None,
+                user: Some("u".into()),
+                password: Some("p".into()),
+            },
+            zmq_endpoint: None,
+            ch: ch.ch_config(),
+            serve_cfg,
+            network: Network::Mainnet,
+            index_profile: IndexProfile::Serving,
+            threads: Some(1),
+            block_cache_mb: None,
+            utxo_cache_mb: None,
+            capture_witness: false,
+            max_reorg_depth: 10,
+            skip_preflight: false,
+            skip_disk_check: true,
+            mempool_poll_interval: Duration::from_millis(10),
+            max_live_ticks: Some(1),
+            clickhouse_autostart: None,
+        };
+
+        let err = run_daemon_with_clients(
+            daemon_cfg,
+            |_| Ok(NodeClient::with_transport(Box::new(NoHashblockNode))),
+            None,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Bitcoin Core ZMQ pre-flight failed"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("-zmqpubhashblock"), "got: {msg}");
+        // No schema init happened because the ZMQ check runs first.
+        assert!(!ch
+            .queries
+            .lock()
+            .iter()
+            .any(|q| q.contains("CREATE TABLE")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

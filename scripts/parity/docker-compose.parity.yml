@@ -24,7 +24,13 @@ services:
       - -rpcpassword=parity
       - -rpcallowip=0.0.0.0/0
       - -rpcbind=0.0.0.0:18443
+      # All topics `bidx` subscribes to share the 28332 endpoint so
+      # `ZmqConfig::all_topics` exercises the zero-RPC rawblock / mempool /
+      # reorg fast paths, not just the `hashblock` block-arrival wakeup.
       - -zmqpubhashblock=tcp://0.0.0.0:28332
+      - -zmqpubrawblock=tcp://0.0.0.0:28332
+      - -zmqpubrawtx=tcp://0.0.0.0:28332
+      - -zmqpubsequence=tcp://0.0.0.0:28332
       - -zmqpubhashtx=tcp://0.0.0.0:28333
       - -fallbackfee=0.00001
       - -deprecatedrpc=create_bdb

@@ -109,7 +109,7 @@ bidx run --utxo ./utxo-db --start-clickhouse
 | `--config <PATH>` | *(none)* | TOML config for the serving layer (Esplora/Electrum/metrics). |
 | `--blocks-dir <PATH>` | auto from `bitcoin.conf` | Bitcoin Core blocks directory. |
 | `--rpc-url <URL>` / `--cookie <PATH>` / `--rpc-user` / `--rpc-password` | auto | Node RPC. |
-| `--zmq <ENDPOINT>` | auto-detected | ZMQ `hashblock` endpoint. |
+| `--zmq <ENDPOINT>` | auto-detected | ZMQ `hashblock` endpoint. At startup `bidx run` queries `getzmqnotifications` and requires `pubhashblock`; missing `pubrawblock`/`pubrawtx`/`pubsequence` only warns (the matching fast path falls back to RPC polling). |
 | `--index-profile <P>` | `serving` | `serving` or `full` derived-index set. |
 | `--start-clickhouse` | off | If ClickHouse is unreachable at startup, launch a local server automatically (prefers native `clickhouse` binary on `PATH` with a tuned config; falls back to `docker compose up -d <service>`) and wait until it answers. |
 | `--clickhouse-bin <PATH>` | auto on `PATH` | Explicit native `clickhouse` / `clickhouse-server` binary path for `--start-clickhouse`. |
@@ -175,6 +175,10 @@ flag wins over the env var.
 Notes:
 
 - Enable ZMQ in `bitcoin.conf`: `zmqpubhashblock=tcp://127.0.0.1:28332`.
+- `bidx live` verifies the node's `getzmqnotifications` at startup: `pubhashblock`
+  is required, and the zero-RPC fast paths for `pubrawblock` (block payload),
+  `pubrawtx` (mempool), and `pubsequence` (reorg/mempool) warn when absent. With
+  no `--zmq` and no `pubhashblock` it still runs, polling every 2s instead.
 - A **shallow** reorg (disconnected height still in the open part) is retracted
   exactly from the in-memory buffer. A **deep** reorg below the open part writes
   the retraction floor to `<out>/.live-reorg-floor` — on load, drop ClickHouse

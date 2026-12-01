@@ -461,7 +461,9 @@ curl -s http://127.0.0.1:8432/blocks/tip/height
 The disk-space guard refuses to start a run that would fill the index
 filesystem below 10 GiB free; `--skip-disk-check` bypasses it. Full flag
 reference: [cli.md](cli.md). Live mode needs `libzmq` and
-`zmqpubhashblock=tcp://127.0.0.1:28332` in `bitcoin.conf`.
+`zmqpubhashblock=tcp://127.0.0.1:28332` in `bitcoin.conf` (add `zmqpubrawblock`,
+`zmqpubrawtx`, and `zmqpubsequence` on the same endpoint for the zero-RPC fast
+paths; each absent topic falls back to RPC polling).
 
 ---
 
