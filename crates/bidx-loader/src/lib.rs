@@ -18,6 +18,8 @@ pub mod live_insert;
 pub mod rowbinary;
 pub mod schema;
 
+pub use driver::AsyncHttpDriver;
+
 use driver::{CliDriver, NativeHttpDriver, SharedTransport};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1909,8 +1911,8 @@ mod tests {
         let applied = loader.migrate().expect("fake client succeeds");
         assert_eq!(
             applied,
-            vec![2, 4],
-            "v2 address_stats rebuild and v4 blk_pos columns are pending at v0"
+            vec![2, 4, 5],
+            "v2, v4, and v5 migrations are pending at v0"
         );
         let _ = std::fs::remove_file(&client);
     }

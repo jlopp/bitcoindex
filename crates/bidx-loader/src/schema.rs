@@ -61,7 +61,7 @@ pub const WITNESS_ENTITY: &str = "witnesses";
 /// Derived index tables that store a `height` column and are populated by
 /// materialized views on base-table inserts, so `ChLoader::retract_from` must
 /// delete rows `WHERE height >= floor` from them during a live reorg.
-pub const HEIGHT_DERIVED_TABLES: [&str; 8] = [
+pub const HEIGHT_DERIVED_TABLES: [&str; 9] = [
     "transactions_by_txid",
     "inputs_by_prev_output",
     "outputs_by_address",
@@ -70,6 +70,7 @@ pub const HEIGHT_DERIVED_TABLES: [&str; 8] = [
     "address_history",
     "utxos_by_address",
     "blocks_by_miner",
+    "block_filters",
 ];
 
 /// Script type code for `OP_RETURN` (unspendable data carrier). Excluded from
@@ -233,6 +234,7 @@ pub fn all_ddl(db: &str) -> Vec<String> {
         blocks_by_miner(db),          // 17
         address_prefix(db),           // 18
         scripthash_map(db),           // 19
+        block_filters(db),            // BIP-158 compact block filters (Project 15)
     ];
     // --- materialized views (source + target both exist by now) ---
     // Kept in `materialized_views` so the bulk-load path can drop and recreate
@@ -262,6 +264,7 @@ pub fn all_table_names() -> Vec<&'static str> {
         "blocks_by_miner",
         "address_prefix",
         "scripthash_map",
+        "block_filters",
     ]
 }
 
@@ -275,7 +278,7 @@ pub fn all_table_names() -> Vec<&'static str> {
 /// Additive, `IF NOT EXISTS`-guarded DDL in [`all_ddl`] does not need a version
 /// bump — re-running `init-db` already applies it — but anything an operator
 /// must *migrate* rather than merely re-create does.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Ordered, forward-only migrations applied after [`all_ddl`]. Each entry is
 /// `(version, statements)`; a fresh database starts at version
@@ -287,9 +290,47 @@ pub fn migrations() -> Vec<(u32, Vec<String>)> {
     //    SummingMergeTree, backfilling the counters from `outputs`/`spends`.
     // 4: add `blk_file_id`, `blk_data_offset` to `blocks` and `tx_offset` to
     //    `transactions` for zero-RPC local `blk*.dat` raw block/tx serving (Project 8).
+    // 5: add `addr_key` / `sh_key` 64-bit LE prefix columns (`MATERIALIZED` from
+    //    `FixedString(32)`) + bloom_filter skip indexes on address/scripthash tables
+    //    and create `block_filters` for BIP-158 Compact Block Filters (Project 15).
     vec![
         (2, migrate_address_stats_to_summing("__DB__")),
         (4, migrate_add_blk_pos_columns("__DB__")),
+        (5, migrate_v5_compact_keys_and_filters("__DB__")),
+    ]
+}
+
+fn migrate_v5_compact_keys_and_filters(db: &str) -> Vec<String> {
+    vec![
+        format!(
+            "ALTER TABLE {db}.address_history ADD COLUMN IF NOT EXISTS addr_key UInt64 \
+             MATERIALIZED reinterpretAsUInt64(substring(address_hash, 1, 8))"
+        ),
+        format!(
+            "ALTER TABLE {db}.address_history ADD INDEX IF NOT EXISTS idx_addr_key addr_key \
+             TYPE bloom_filter(0.01) GRANULARITY 1"
+        ),
+        format!(
+            "ALTER TABLE {db}.utxos_by_address ADD COLUMN IF NOT EXISTS addr_key UInt64 \
+             MATERIALIZED reinterpretAsUInt64(substring(address_hash, 1, 8))"
+        ),
+        format!(
+            "ALTER TABLE {db}.utxos_by_address ADD INDEX IF NOT EXISTS idx_addr_key addr_key \
+             TYPE bloom_filter(0.01) GRANULARITY 1"
+        ),
+        format!(
+            "ALTER TABLE {db}.address_stats ADD COLUMN IF NOT EXISTS addr_key UInt64 \
+             MATERIALIZED reinterpretAsUInt64(substring(address_hash, 1, 8))"
+        ),
+        format!(
+            "ALTER TABLE {db}.scripthash_map ADD COLUMN IF NOT EXISTS sh_key UInt64 \
+             MATERIALIZED reinterpretAsUInt64(substring(scripthash, 1, 8))"
+        ),
+        format!(
+            "ALTER TABLE {db}.scripthash_map ADD INDEX IF NOT EXISTS idx_sh_key sh_key \
+             TYPE bloom_filter(0.01) GRANULARITY 1"
+        ),
+        block_filters(db),
     ]
 }
 
@@ -682,10 +723,12 @@ fn address_history(db: &str) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {db}.address_history \
          (address_hash FixedString(32), height UInt32, tx_index UInt32, \
-          txid FixedString(32), value_sat Int64, kind UInt8) \
+          txid FixedString(32), value_sat Int64, kind UInt8, \
+          addr_key UInt64 MATERIALIZED reinterpretAsUInt64(substring(address_hash, 1, 8)), \
+          INDEX idx_addr_key addr_key TYPE bloom_filter(0.01) GRANULARITY 1) \
          ENGINE = MergeTree \
          PARTITION BY intDiv(height, 10000) \
-         ORDER BY (address_hash, height, tx_index)"
+         ORDER BY (addr_key, address_hash, height, tx_index)"
     )
 }
 
@@ -696,9 +739,11 @@ fn utxos_by_address(db: &str) -> String {
         "CREATE TABLE IF NOT EXISTS {db}.utxos_by_address \
          (address_hash FixedString(32), script_type UInt8, height UInt32, \
           tx_index UInt32, output_index UInt32, txid FixedString(32), \
-          value_sat UInt64, sign Int8) \
+          value_sat UInt64, sign Int8, \
+          addr_key UInt64 MATERIALIZED reinterpretAsUInt64(substring(address_hash, 1, 8)), \
+          INDEX idx_addr_key addr_key TYPE bloom_filter(0.01) GRANULARITY 1) \
          ENGINE = CollapsingMergeTree(sign) \
-         ORDER BY (address_hash, txid, output_index)"
+         ORDER BY (addr_key, address_hash, txid, output_index)"
     )
 }
 
@@ -716,9 +761,10 @@ fn address_stats(db: &str) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {db}.address_stats \
          (address_hash FixedString(32), funded_count UInt64, funded_sum UInt64, \
-          spent_count UInt64, spent_sum UInt64, history_count UInt64) \
+          spent_count UInt64, spent_sum UInt64, history_count UInt64, \
+          addr_key UInt64 MATERIALIZED reinterpretAsUInt64(substring(address_hash, 1, 8))) \
          ENGINE = SummingMergeTree \
-         ORDER BY address_hash"
+         ORDER BY (addr_key, address_hash)"
     )
 }
 
@@ -765,9 +811,23 @@ fn address_prefix(db: &str) -> String {
 fn scripthash_map(db: &str) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {db}.scripthash_map \
-         (scripthash FixedString(32), script_type UInt8, address_hash FixedString(32)) \
+         (scripthash FixedString(32), script_type UInt8, address_hash FixedString(32), \
+          sh_key UInt64 MATERIALIZED reinterpretAsUInt64(substring(scripthash, 1, 8)), \
+          INDEX idx_sh_key sh_key TYPE bloom_filter(0.01) GRANULARITY 1) \
          ENGINE = ReplacingMergeTree \
-         ORDER BY scripthash"
+         ORDER BY (sh_key, scripthash)"
+    )
+}
+
+/// BIP-158 Compact Block Filters (`filter_type = 0x00` Basic Filter) indexed by height and hash (Project 15).
+pub fn block_filters(db: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {db}.block_filters \
+         (height UInt32, block_hash FixedString(32), filter_hash FixedString(32), \
+          filter_header FixedString(32), filter_bytes Array(UInt8)) \
+         ENGINE = ReplacingMergeTree \
+         PARTITION BY intDiv(height, 10000) \
+         ORDER BY height"
     )
 }
 
@@ -1666,9 +1726,10 @@ mod tests {
     #[test]
     fn migrations_are_materialized_per_database() {
         let raw = migrations();
-        assert_eq!(raw.len(), 2, "v2 and v4 migrations");
+        assert_eq!(raw.len(), 3, "v2, v4, and v5 migrations");
         assert_eq!(raw[0].0, 2, "the address_stats rebuild is version 2");
         assert_eq!(raw[1].0, 4, "the blk_pos columns addition is version 4");
+        assert_eq!(raw[2].0, 5, "the compact keys + block_filters migration is version 5");
         for (_, stmts) in &raw {
             assert!(
                 stmts.iter().any(|s| s.contains("__DB__")),
@@ -1677,9 +1738,10 @@ mod tests {
         }
 
         let mat = materialize_migrations("bitcoin");
-        assert_eq!(mat.len(), 2);
+        assert_eq!(mat.len(), 3);
         assert_eq!(mat[0].0, 2);
         assert_eq!(mat[1].0, 4);
+        assert_eq!(mat[2].0, 5);
         for (_, stmts) in &mat {
             assert!(
                 stmts.iter().all(|s| !s.contains("__DB__")),
@@ -1699,6 +1761,10 @@ mod tests {
             .1
             .iter()
             .any(|s| s.contains("ALTER TABLE bitcoin.blocks ADD COLUMN IF NOT EXISTS blk_file_id")));
+        assert!(mat[2]
+            .1
+            .iter()
+            .any(|s| s.contains("CREATE TABLE IF NOT EXISTS bitcoin.block_filters")));
     }
 
     #[test]

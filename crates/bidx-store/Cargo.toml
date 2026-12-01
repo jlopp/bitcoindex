@@ -17,6 +17,7 @@ io-uring = ["rocksdb/io-uring"]
 
 [dependencies]
 bidx-core.workspace = true
+bidx-parser.workspace = true
 thiserror.workspace = true
 rocksdb.workspace = true
 arrow.workspace = true

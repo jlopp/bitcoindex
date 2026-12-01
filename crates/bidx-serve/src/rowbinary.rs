@@ -9,9 +9,10 @@
 //! * Variable-length `String` columns arrive as LEB128 length + UTF-8 bytes.
 
 use crate::store::{
-    to_hex, AddressStatsRow, AddressTxPosRow, BlockRawPosRow, BlockRow, CountRow, HistoryRow,
-    InputDetailRow, OutputDetailRow, OutspendRow, PrefixRow, ScriptHashRow, StoreError, TimeRow,
-    TipRow, TxRawPosRow, TxRow, TxSummaryRow, TxidRow, UtxoRow,
+    to_hex, AddressStatsRow, AddressTxPosRow, BlockFilterRow, BlockRawPosRow, BlockRow,
+    BlockScriptRow, CountRow, HistoryRow, InputDetailRow, OutputDetailRow, OutspendRow, PrefixRow,
+    PrevoutDetailRow, ScriptHashRow, StoreError, TimeRow, TipRow, TxRawPosRow, TxRow, TxSummaryRow,
+    TxidRow, UtxoRow,
 };
 
 /// Trait implemented by row types that can decode directly from a ClickHouse
@@ -119,6 +120,21 @@ impl<'a> RbReader<'a> {
             .to_string();
         self.pos += len;
         Ok(s)
+    }
+
+    /// Read a ClickHouse `Array(UInt8)` column (LEB128 element count + raw bytes).
+    pub fn read_bytes_vec(&mut self) -> Result<Vec<u8>, StoreError> {
+        let len = self.read_leb128()?;
+        if self.pos + len > self.buf.len() {
+            return Err(StoreError::Parse(format!(
+                "RowBinary Array(UInt8) truncated: need {len} bytes at offset {}, len {}",
+                self.pos,
+                self.buf.len()
+            )));
+        }
+        let out = self.buf[self.pos..self.pos + len].to_vec();
+        self.pos += len;
+        Ok(out)
     }
 }
 
@@ -473,6 +489,38 @@ impl RowBinaryDecode for BlockRawPosRow {
     }
 }
 
+impl RowBinaryDecode for BlockFilterRow {
+    fn decode_row(r: &mut RbReader<'_>) -> Result<Self, StoreError> {
+        Ok(BlockFilterRow {
+            height: r.read_u32()?,
+            block_hash: r.read_hash32_hex()?,
+            filter_hash: r.read_hash32_hex()?,
+            filter_header: r.read_hash32_hex()?,
+            filter_bytes: r.read_bytes_vec()?,
+        })
+    }
+}
+
+impl RowBinaryDecode for BlockScriptRow {
+    fn decode_row(r: &mut RbReader<'_>) -> Result<Self, StoreError> {
+        Ok(BlockScriptRow {
+            script_type: r.read_u8()?,
+            address_hash: r.read_hash32_hex()?,
+        })
+    }
+}
+
+impl RowBinaryDecode for PrevoutDetailRow {
+    fn decode_row(r: &mut RbReader<'_>) -> Result<Self, StoreError> {
+        Ok(PrevoutDetailRow {
+            height: r.read_u32()?,
+            value_sat: r.read_u64()?,
+            script_type: r.read_u8()?,
+            address_hash: r.read_hash32_hex()?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,6 +687,34 @@ mod tests {
         let mut w = RbWriter::new();
         w.write_u32(3).write_u64(1024).write_u32(5000);
         assert_eq!(decode_rows::<BlockRawPosRow>(&w.into_vec()).unwrap()[0].size, 5000);
+
+        let mut w = RbWriter::new();
+        w.write_u32(10)
+            .write_hash32(&[0xaa; 32])
+            .write_hash32(&[0xbb; 32])
+            .write_hash32(&[0xcc; 32])
+            .write_leb128(3);
+        let mut raw_bf = w.into_vec();
+        raw_bf.extend_from_slice(&[0x01, 0x02, 0x03]);
+        let bf = decode_rows::<BlockFilterRow>(&raw_bf).unwrap();
+        assert_eq!(bf[0].height, 10);
+        assert_eq!(bf[0].filter_bytes, vec![1, 2, 3]);
+        assert!(decode_rows::<BlockFilterRow>(&raw_bf[..raw_bf.len() - 1]).is_err());
+
+        let mut w = RbWriter::new();
+        w.write_u8(4).write_hash32(&[0xdd; 32]);
+        let bs = decode_rows::<BlockScriptRow>(&w.into_vec()).unwrap();
+        assert_eq!(bs[0].script_type, 4);
+
+        let mut w = RbWriter::new();
+        w.write_u32(42)
+            .write_u64(50_000)
+            .write_u8(4)
+            .write_hash32(&[0xee; 32]);
+        let pd = decode_rows::<PrevoutDetailRow>(&w.into_vec()).unwrap();
+        assert_eq!(pd[0].height, 42);
+        assert_eq!(pd[0].value_sat, 50_000);
+        assert_eq!(pd[0].script_type, 4);
     }
 
     #[test]

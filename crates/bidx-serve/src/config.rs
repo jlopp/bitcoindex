@@ -272,6 +272,9 @@ pub struct NodeConfig {
     pub cookie: Option<String>,
     pub user: Option<String>,
     pub password: Option<String>,
+    /// Optional Bitcoin Core ZMQ endpoint (`tcp://host:port`) for real-time
+    /// `rawtx` / `sequence` / `hashblock` mempool & tip notifications in `bidx serve` (Project 14).
+    pub zmq_endpoint: Option<String>,
 }
 
 impl Default for Config {
@@ -397,12 +400,18 @@ impl Config {
                 cookie: None,
                 user: None,
                 password: None,
+                zmq_endpoint: None,
             });
             node.rpc_url = v;
         }
         if let Some(v) = get("BIDX_NODE__COOKIE") {
             if let Some(n) = self.node.as_mut() {
                 n.cookie = Some(v);
+            }
+        }
+        if let Some(v) = get("BIDX_NODE__ZMQ_ENDPOINT") {
+            if let Some(n) = self.node.as_mut() {
+                n.zmq_endpoint = (!v.trim().is_empty()).then(|| v.trim().to_string());
             }
         }
         if let Some(v) = get("BIDX_CLICKHOUSE__SCHEME") {
@@ -743,6 +752,7 @@ struct FileNode {
     cookie: Option<String>,
     user: Option<String>,
     password: Option<String>,
+    zmq_endpoint: Option<String>,
 }
 
 fn set<T>(slot: &mut T, v: Option<T>) {
@@ -884,6 +894,7 @@ impl FileConfig {
                 cookie: n.cookie,
                 user: n.user,
                 password: n.password,
+                zmq_endpoint: n.zmq_endpoint.filter(|s| !s.trim().is_empty()),
             });
         }
         Ok(())

@@ -20,6 +20,7 @@ pub mod config;
 pub mod electrum;
 pub mod electrum_server;
 pub mod esplora;
+pub mod headers_table;
 pub mod health;
 pub mod limits;
 pub mod metrics;

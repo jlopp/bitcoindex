@@ -3,6 +3,7 @@
 pub mod bitcoin_conf;
 pub mod cursor;
 pub mod disk;
+pub mod filter;
 pub mod hash;
 pub mod mem;
 pub mod script;
@@ -18,6 +19,10 @@ pub use disk::{
     append_checkpoint, blocks_dir_chain_bytes, dir_size_bytes, free_space_bytes, fs_stat,
     projected_total_bytes, read_checkpoints, DiskCheckpoint, FsStat, Network,
     CHECKPOINT_HEIGHT_STEP, MIN_FREE_BYTES,
+};
+pub use filter::{
+    addr_key64, bip158_key_from_block_hash, fast_range64, siphash24, Bip158Filter, FilterError,
+    BIP158_BASIC_M, BIP158_BASIC_P,
 };
 pub use hash::{
     dsha256, dsha256_64_x8, dsha256_80_x8, dsha256_batch, dsha256_split3, hash160,

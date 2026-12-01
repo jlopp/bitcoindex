@@ -284,6 +284,9 @@ pub struct Service {
     pub node: Option<Arc<bidx_live::NodeClient>>,
     pub utxo: Option<Arc<dyn bidx_live::PrevoutLookup>>,
     pub raw_chain: Option<Arc<crate::raw_chain::RawChainReader>>,
+    pub headers: Option<Arc<crate::headers_table::DenseHeaderTable>>,
+    pub txid_cache: Option<Arc<crate::headers_table::BlockTxidCache>>,
+    pub broker: Option<Arc<crate::electrum_server::SubscriptionBroker>>,
     limiter: Limiter,
     cache: Option<ResponseCache>,
 }
@@ -313,9 +316,20 @@ impl Service {
             node: None,
             utxo: None,
             raw_chain,
+            headers: None,
+            txid_cache: None,
+            broker: None,
             limiter,
             cache,
         }
+    }
+
+    pub fn with_broker(
+        mut self,
+        broker: Option<Arc<crate::electrum_server::SubscriptionBroker>>,
+    ) -> Self {
+        self.broker = broker;
+        self
     }
 
     pub fn with_mempool(mut self, mempool: Option<Arc<bidx_live::Mempool>>) -> Self {
@@ -341,6 +355,22 @@ impl Service {
         self
     }
 
+    pub fn with_headers(
+        mut self,
+        headers: Option<Arc<crate::headers_table::DenseHeaderTable>>,
+    ) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    pub fn with_txid_cache(
+        mut self,
+        txid_cache: Option<Arc<crate::headers_table::BlockTxidCache>>,
+    ) -> Self {
+        self.txid_cache = txid_cache;
+        self
+    }
+
     /// Clear all cached HTTP responses immediately (called when a new block
     /// arrives or a chain reorg occurs so tip/address/tx queries never serve
     /// stale cached answers).
@@ -356,6 +386,44 @@ impl Service {
     pub fn invalidate_cache_prefixes(&self, prefixes: &[String]) {
         if let Some(cache) = &self.cache {
             cache.invalidate_prefixes(prefixes);
+        }
+    }
+
+    /// Apply cache invalidation and real-time Electrum `blockchain.scripthash.subscribe`
+    /// push notifications for a [`bidx_live::MempoolUpdate`] (Project 14).
+    pub fn apply_mempool_update(&self, upd: &bidx_live::MempoolUpdate) {
+        if upd.added_txids.is_empty() && upd.removed_txids.is_empty() {
+            return;
+        }
+        let net = self.cfg.network.to_core();
+        let mut prefixes = Vec::with_capacity(
+            2 + upd.added_txids.len()
+                + upd.removed_txids.len()
+                + upd.touched_scripthashes.len()
+                + upd.touched_addresses.len() * 2,
+        );
+        prefixes.push("/mempool".to_string());
+        prefixes.push("/fee-estimates".to_string());
+        for txid in upd.added_txids.iter().chain(upd.removed_txids.iter()) {
+            let mut rev = *txid;
+            rev.reverse();
+            prefixes.push(format!("/tx/{}", crate::store::to_hex(&rev)));
+        }
+        for sh in &upd.touched_scripthashes {
+            prefixes.push(format!("/scripthash/{}", crate::store::to_hex(sh)));
+        }
+        for addr_hash in &upd.touched_addresses {
+            for st in [2u8, 3, 4, 5, 6] {
+                if let Some(addr_str) = crate::address::render_address(net, st, addr_hash) {
+                    prefixes.push(format!("/address/{addr_str}"));
+                }
+            }
+        }
+        self.invalidate_cache_prefixes(&prefixes);
+        if let Some(broker) = &self.broker {
+            if !upd.touched_scripthashes.is_empty() {
+                broker.notify_scripthashes(self, upd.touched_scripthashes.iter());
+            }
         }
     }
 
@@ -457,9 +525,14 @@ impl Service {
                 .with_mempool(self.mempool.as_deref())
                 .with_node(self.node.as_deref())
                 .with_utxo(self.utxo.as_deref())
-                .with_raw_chain(self.raw_chain.as_deref());
-            let r = e.post_tx(&req.body);
+                .with_raw_chain(self.raw_chain.as_deref())
+                .with_headers(self.headers.as_deref())
+                .with_txid_cache(self.txid_cache.as_deref());
+            let (r, upd_opt) = e.post_tx_with_update(&req.body);
             if r.status == 200 {
+                if let Some(upd) = &upd_opt {
+                    self.apply_mempool_update(upd);
+                }
                 self.invalidate_cache_prefixes(&[
                     "/mempool".to_string(),
                     "/fee-estimates".to_string(),
@@ -594,7 +667,9 @@ impl Service {
             .with_mempool(self.mempool.as_deref())
             .with_node(self.node.as_deref())
             .with_utxo(self.utxo.as_deref())
-            .with_raw_chain(self.raw_chain.as_deref());
+            .with_raw_chain(self.raw_chain.as_deref())
+            .with_headers(self.headers.as_deref())
+            .with_txid_cache(self.txid_cache.as_deref());
         let segs: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
         let limit = req
             .query_param("limit")
@@ -624,6 +699,8 @@ impl Service {
             }
             ["block", hash, "header"] => (e.block_header(hash), Freshness::Tip),
             ["block", hash, "raw"] => (e.block_raw(hash), Freshness::Tip),
+            ["block", hash, "filter"] => (e.block_filter(hash), Freshness::Tip),
+            ["block", hash, "filter", "header"] => (e.block_filter_header(hash), Freshness::Tip),
             ["block", hash, "status"] => (e.block_status(hash), Freshness::Tip),
             ["block", hash, "txids"] => (e.block_txids(hash), Freshness::Tip),
             ["block-height", h] => match h.parse::<u32>() {
@@ -704,7 +781,9 @@ impl Service {
             .with_mempool(self.mempool.as_deref())
             .with_node(self.node.as_deref())
             .with_utxo(self.utxo.as_deref())
-            .with_raw_chain(self.raw_chain.as_deref());
+            .with_raw_chain(self.raw_chain.as_deref())
+            .with_headers(self.headers.as_deref())
+            .with_txid_cache(self.txid_cache.as_deref());
         if let Some(batch) = parsed.as_array() {
             if batch.is_empty() {
                 return HttpResponse::json(
@@ -746,6 +825,17 @@ impl Service {
         };
         let empty = serde_json::Value::Null;
         let params = parsed.get("params").unwrap_or(&empty);
+        if method == "blockchain.transaction.broadcast" {
+            return match el.transaction_broadcast_with_update(params) {
+                Ok((result, upd_opt)) => {
+                    if let Some(upd) = &upd_opt {
+                        self.apply_mempool_update(upd);
+                    }
+                    HttpResponse::json(200, json_rpc_result(id, result))
+                }
+                Err(e) => HttpResponse::json(200, json_rpc_error(id, e.code, &e.message)),
+            };
+        }
         match el.handle(method, params) {
             Ok(result) => HttpResponse::json(200, json_rpc_result(id, result)),
             Err(e) => HttpResponse::json(200, json_rpc_error(id, e.code, &e.message)),
@@ -1229,6 +1319,7 @@ mod tests {
             cookie: None,
             user: Some("u".into()),
             password: Some("p".into()),
+            zmq_endpoint: None,
         });
         let svc = Arc::new(Service::new(
             Arc::new(s),
@@ -1275,6 +1366,7 @@ mod tests {
             cookie: None,
             user: None,
             password: None,
+            zmq_endpoint: None,
         });
         let metrics = Arc::new(Metrics::new());
         let svc = Arc::new(Service::new(
@@ -1711,6 +1803,7 @@ mod tests {
             user: None,
             password: None,
             cookie: None,
+            zmq_endpoint: None,
         };
         let height = fetch_node_height_with(
             &node,
@@ -1747,6 +1840,7 @@ mod tests {
             user: None,
             password: None,
             cookie: Some(bad_cookie.to_string_lossy().into_owned()),
+            zmq_endpoint: None,
         };
         assert_eq!(
             fetch_node_height_with(&node2, bidx_core::Network::Mainnet, None, None),
@@ -1760,6 +1854,7 @@ mod tests {
             user: None,
             password: None,
             cookie: Some(dir.to_string_lossy().into_owned()),
+            zmq_endpoint: None,
         };
         assert_eq!(
             fetch_node_height_with(&node3, bidx_core::Network::Mainnet, None, None),
@@ -1786,6 +1881,7 @@ mod tests {
             user: None,
             password: None,
             cookie: None,
+            zmq_endpoint: None,
         };
         assert_eq!(
             fetch_node_height_with(
@@ -1817,5 +1913,136 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(items[0]["result"].is_null());
         assert_eq!(items[1]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn post_tx_and_electrum_broadcast_update_mempool_and_push_scripthash_notifications() {
+        use sha2::Digest as _;
+        let mut spk = vec![0x00, 0x14];
+        spk.extend_from_slice(&[0x33u8; 20]);
+        let sh_fwd: [u8; 32] = sha2::Sha256::digest(&spk).into();
+        let mut sh_disp_bytes = sh_fwd;
+        sh_disp_bytes.reverse();
+        let sh_disp = crate::store::to_hex(&sh_disp_bytes);
+
+        let mut raw_tx = Vec::new();
+        raw_tx.extend_from_slice(&2i32.to_le_bytes());
+        raw_tx.push(1);
+        raw_tx.extend_from_slice(&[0x44u8; 32]);
+        raw_tx.extend_from_slice(&0u32.to_le_bytes());
+        raw_tx.push(0);
+        raw_tx.extend_from_slice(&0xffff_fffdu32.to_le_bytes());
+        raw_tx.push(1);
+        raw_tx.extend_from_slice(&45_000u64.to_le_bytes());
+        raw_tx.push(spk.len() as u8);
+        raw_tx.extend_from_slice(&spk);
+        raw_tx.extend_from_slice(&0u32.to_le_bytes());
+        let raw_hex = crate::store::to_hex(&raw_tx);
+
+        // Mock RPC transport answering `sendrawtransaction`.
+        struct BroadcastTransport;
+        impl bidx_live::RpcTransport for BroadcastTransport {
+            fn roundtrip(
+                &self,
+                body: &serde_json::Value,
+            ) -> Result<serde_json::Value, bidx_live::RpcError> {
+                assert_eq!(body["method"], "sendrawtransaction");
+                Ok(serde_json::json!({
+                    "result": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "error": null
+                }))
+            }
+        }
+        let node = Arc::new(bidx_live::NodeClient::with_transport(Box::new(BroadcastTransport)));
+        let mp = Arc::new(bidx_live::Mempool::new());
+        let broker = Arc::new(crate::electrum_server::SubscriptionBroker::new(16, 16));
+        let (cid, rx) = broker.register_client().unwrap();
+        assert!(broker.subscribe_scripthash(cid, sh_fwd, sh_disp.clone(), None));
+
+        let prevout_json = format!(
+            r#"{{"data":[{{"height":50,"value_sat":50000,"script_type":4,"address_hash":"{}"}}],"rows":1}}"#,
+            "33".repeat(20) + &"00".repeat(12)
+        );
+        let (s, _) = mock_store(&[("FROM bitcoin.outputs", &prevout_json)], r#"{"data":[],"rows":0}"#);
+        let svc = Arc::new(
+            Service::new(
+                Arc::new(s),
+                Arc::new(Config::default()),
+                Arc::new(Metrics::new()),
+                Arc::new(Health::new()),
+            )
+            .with_mempool(Some(mp.clone()))
+            .with_node(Some(node))
+            .with_broker(Some(broker.clone())),
+        );
+
+        // Prime HTTP cache for `/mempool` and `/fee-estimates`.
+        let r_mp0 = svc.handle(&Request::new("GET", "/mempool", ""));
+        assert!(r_mp0.body.contains("\"count\":0"));
+        let _ = svc.handle(&Request::new("GET", "/fee-estimates", ""));
+
+        // 1. Esplora `POST /tx`: broadcasts, resolves prevout via Store, admits to mempool,
+        //    invalidates HTTP cache, and pushes Electrum scripthash notification!
+        let r_post = svc.handle(&Request::new("POST", "/tx", &raw_hex));
+        assert_eq!(r_post.status, 200);
+        let pushed = rx.try_recv().unwrap();
+        assert!(pushed.contains("blockchain.scripthash.subscribe"));
+        assert!(pushed.contains(&sh_disp));
+
+        let r_mp1 = svc.handle(&Request::new("GET", "/mempool", ""));
+        assert!(r_mp1.body.contains("\"count\":1"));
+        assert!(r_mp1.body.contains("\"total_fee\":5000"));
+
+        // Evict tx -> status returns to null -> pushes null notification!
+        let txid = mp.txids()[0];
+        let rm_upd = mp.remove_evicted_tx(&txid);
+        svc.apply_mempool_update(&rm_upd);
+        let pushed_null = rx.try_recv().unwrap();
+        assert!(pushed_null.contains("null"));
+
+        // No-op empty MempoolUpdate returns immediately.
+        svc.apply_mempool_update(&bidx_live::MempoolUpdate::default());
+        assert!(rx.try_recv().is_err());
+
+        // 2. HTTP Electrum `blockchain.transaction.broadcast` also admits & pushes!
+        let bc_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "blockchain.transaction.broadcast",
+            "params": [raw_hex],
+        })
+        .to_string();
+        let r_bc = svc.handle(&Request::new("POST", "/electrum", &bc_body));
+        assert_eq!(r_bc.status, 200);
+        assert!(r_bc.body.contains("aaaa"));
+        let pushed2 = rx.try_recv().unwrap();
+        assert!(pushed2.contains(&sh_disp));
+
+        // 3. Error branch on `blockchain.transaction.broadcast` (bad hex -> JSON-RPC error).
+        let bad_bc = r#"{"jsonrpc":"2.0","id":10,"method":"blockchain.transaction.broadcast","params":["zz"]}"#;
+        let r_bad = svc.handle(&Request::new("POST", "/electrum", bad_bc));
+        assert!(r_bad.body.contains("-32602"));
+
+        // 4. Stateful Electrum session `blockchain.transaction.broadcast` dispatch.
+        let rm2 = mp.remove_evicted_tx(&txid);
+        svc.apply_mempool_update(&rm2);
+        let _ = rx.try_recv();
+        let sess_resp = crate::electrum_server::process_session_message(
+            &bc_body,
+            cid,
+            &svc,
+            &broker,
+        )
+        .unwrap();
+        assert!(sess_resp.contains("aaaa"));
+        assert!(rx.try_recv().is_ok());
+        assert!(crate::electrum_server::process_session_message(
+            bad_bc,
+            cid,
+            &svc,
+            &broker,
+        )
+        .unwrap()
+        .contains("-32602"));
     }
 }

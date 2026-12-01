@@ -73,6 +73,24 @@ const FLAT_META_MAGIC: &[u8; 8] = b"BIDXFLT1";
 /// Default number of recent block undo records retained on disk for reorgs.
 pub const DEFAULT_MAX_UNDO_BLOCKS: u32 = 288;
 
+/// Software prefetch lookahead distance (slots ahead in a shard batch, Project 17).
+/// 16 concurrent L1D/L2 line fills saturate out-of-order memory-level parallelism
+/// (~100 ns DRAM latency / ~6 ns per probe) on random multi-GiB Robin-Hood tables.
+pub const PREFETCH_DISTANCE: usize = 16;
+
+/// Issue a non-faulting L1 temporal data-cache prefetch hint for the 64-byte slot at `ptr`.
+#[inline(always)]
+fn prefetch_slot_line(ptr: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ptr;
+    }
+}
+
 /// Exact 64-byte cache-line-aligned Robin-Hood UTXO slot.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -420,6 +438,15 @@ impl FlatShard {
         }
     }
 
+    /// Prefetch the initial 64-byte Robin-Hood home slot for `(txid, vout)` into L1D cache.
+    #[inline(always)]
+    fn prefetch_home_slot(&self, txid: &[u8; 32], vout: u32) {
+        let pos = (slot_hash(txid, vout) as usize) & self.mask;
+        // SAFETY: `pos < self.cap` and `slots_mmap` maps `cap * 64` bytes; `_mm_prefetch` is non-faulting.
+        let slot_ptr = unsafe { (self.slots_mmap.ptr as *const FlatSlot).add(pos) as *const u8 };
+        prefetch_slot_line(slot_ptr);
+    }
+
     /// Point lookup without mutation.
     #[inline]
     fn get(&self, txid: &[u8; 32], vout: u32) -> Option<UtxoValue> {
@@ -733,6 +760,46 @@ impl FlatUtxoEngine {
         Ok(self.shards[s].lock().get(txid, vout))
     }
 
+    /// Shard-bucketed, software-prefetched batch lookup for multiple outpoints (Project 17).
+    ///
+    /// Acquires each touched shard lock at most once and pipelines `_mm_prefetch` `PREFETCH_DISTANCE`
+    /// items ahead inside each shard so concurrent mempool prevout lookups and multi-input blocks
+    /// overlap DRAM cache-line fills.
+    pub fn get_outpoints_batch(
+        &self,
+        outpoints: &[([u8; 32], u32)],
+    ) -> Result<Vec<Option<UtxoValue>>, UtxoError> {
+        if outpoints.is_empty() {
+            return Ok(Vec::new());
+        }
+        if outpoints.len() == 1 {
+            return Ok(vec![self.get_outpoint(&outpoints[0].0, outpoints[0].1)?]);
+        }
+        let mut buckets: Vec<Vec<(usize, [u8; 32], u32)>> =
+            (0..FLAT_UTXO_SHARDS).map(|_| Vec::new()).collect();
+        for (idx, &(txid, vout)) in outpoints.iter().enumerate() {
+            buckets[shard_index(&txid)].push((idx, txid, vout));
+        }
+        let mut out = vec![None; outpoints.len()];
+        for (s, items) in buckets.into_iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let guard = self.shards[s].lock();
+            let warmup = items.len().min(PREFETCH_DISTANCE);
+            for item in &items[..warmup] {
+                guard.prefetch_home_slot(&item.1, item.2);
+            }
+            for (i, &(orig_idx, ref txid, vout)) in items.iter().enumerate() {
+                if let Some(ahead) = items.get(i + PREFETCH_DISTANCE) {
+                    guard.prefetch_home_slot(&ahead.1, ahead.2);
+                }
+                out[orig_idx] = guard.get(txid, vout);
+            }
+        }
+        Ok(out)
+    }
+
     /// Flush all 64 mmap shards + overflow tables to disk.
     pub fn flush(&self) -> Result<(), UtxoError> {
         let res: Result<Vec<()>, UtxoError> = self
@@ -744,6 +811,54 @@ impl FlatUtxoEngine {
         if let Some(t) = self.tip.lock().clone() {
             self.write_meta(&t)?;
         }
+        Ok(())
+    }
+
+    /// Bulk-insert a slice of unspent outpoints (`(txid, vout, UtxoValue)`),
+    /// partitioning across all 64 Robin-Hood shards in parallel on Rayon with
+    /// software prefetching (`_mm_prefetch`).
+    pub fn insert_batch(&self, items: &[([u8; 32], u32, UtxoValue)]) -> Result<(), UtxoError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut buckets: Vec<Vec<([u8; 32], u32, UtxoValue)>> =
+            (0..FLAT_UTXO_SHARDS).map(|_| Vec::new()).collect();
+        for &(txid, vout, val) in items {
+            if val.script_type == bidx_core::ScriptType::OpReturn as u8 {
+                continue;
+            }
+            buckets[shard_index(&txid)].push((txid, vout, val));
+        }
+        let res: Result<Vec<()>, UtxoError> = buckets
+            .into_par_iter()
+            .enumerate()
+            .map(|(s, shard_items)| {
+                if shard_items.is_empty() {
+                    return Ok(());
+                }
+                let mut guard = self.shards[s].lock();
+                let needed = guard.len + shard_items.len();
+                let mut target_cap = guard.cap;
+                while needed * 4 >= target_cap * 3 {
+                    target_cap *= 2;
+                }
+                if target_cap > guard.cap {
+                    guard.rehash(target_cap)?;
+                }
+                let warmup = shard_items.len().min(PREFETCH_DISTANCE);
+                for w in &shard_items[..warmup] {
+                    guard.prefetch_home_slot(&w.0, w.1);
+                }
+                for (i, (txid, vout, val)) in shard_items.iter().enumerate() {
+                    if let Some(ahead) = shard_items.get(i + PREFETCH_DISTANCE) {
+                        guard.prefetch_home_slot(&ahead.0, ahead.1);
+                    }
+                    guard.insert(txid, *vout, val)?;
+                }
+                Ok(())
+            })
+            .collect();
+        res?;
         Ok(())
     }
 
@@ -772,7 +887,7 @@ impl FlatUtxoEngine {
             let block_base = ord;
             let mut max_tx_idx = 0u32;
             for out in wb.outputs.iter() {
-                if out.value_sat == 0 && out.script_type == bidx_core::ScriptType::OpReturn as u8 {
+                if out.script_type == bidx_core::ScriptType::OpReturn as u8 {
                     continue;
                 }
                 let tx_i = out.tx_index as u32;
@@ -829,7 +944,15 @@ impl FlatUtxoEngine {
                     let mut out_cur = 0usize;
 
                     let mut guard = self.shards[s].lock();
-                    for inp in ins {
+                    // Warm up the L1D software prefetch pipeline for the first `PREFETCH_DISTANCE` spends.
+                    let in_warmup = ins.len().min(PREFETCH_DISTANCE);
+                    for w in &ins[..in_warmup] {
+                        guard.prefetch_home_slot(&w.txid, w.vout);
+                    }
+                    for (in_idx, inp) in ins.iter().enumerate() {
+                        if let Some(ahead) = ins.get(in_idx + PREFETCH_DISTANCE) {
+                            guard.prefetch_home_slot(&ahead.txid, ahead.vout);
+                        }
                         while out_cur < outs.len() && outs[out_cur].ord < inp.ord {
                             let o = &outs[out_cur];
                             pending.insert((o.txid, o.vout), o.val);
@@ -851,8 +974,28 @@ impl FlatUtxoEngine {
                         out_cur += 1;
                     }
                     let inserts = pending.len() as u64;
-                    for ((txid, vout), val) in pending {
-                        guard.insert(&txid, vout, &val)?;
+                    if !pending.is_empty() {
+                        // Pre-grow once before collecting addresses so `slots_mmap.ptr` never moves mid-prefetch!
+                        let needed = guard.len + pending.len();
+                        let mut target_cap = guard.cap;
+                        while needed * 4 >= target_cap * 3 {
+                            target_cap *= 2;
+                        }
+                        if target_cap > guard.cap {
+                            guard.rehash(target_cap)?;
+                        }
+                        let pend_vec: Vec<(([u8; 32], u32), UtxoValue)> =
+                            pending.into_iter().collect();
+                        let out_warmup = pend_vec.len().min(PREFETCH_DISTANCE);
+                        for w in &pend_vec[..out_warmup] {
+                            guard.prefetch_home_slot(&(w.0).0, (w.0).1);
+                        }
+                        for (p_idx, ((txid, vout), val)) in pend_vec.iter().enumerate() {
+                            if let Some(ahead) = pend_vec.get(p_idx + PREFETCH_DISTANCE) {
+                                guard.prefetch_home_slot(&(ahead.0).0, (ahead.0).1);
+                            }
+                            guard.insert(txid, *vout, val)?;
+                        }
                     }
                     Ok((resolved, pending_hits, table_hits, missing, inserts))
                 })
@@ -977,6 +1120,7 @@ impl FlatUtxoEngine {
             let mut in_sum = 0u64;
             let mut unresolved = false;
             let mut is_cb = false;
+            let mut ext_spends: Vec<(usize, [u8; 32], u32)> = Vec::new();
 
             for &inp_idx in &ins_by_tx[txi] {
                 let inp = &mut inputs[inp_idx];
@@ -991,20 +1135,64 @@ impl FlatUtxoEngine {
                     inp.spent_height = v.height;
                     in_sum = in_sum.saturating_add(v.value_sat);
                 } else {
-                    let s = shard_index(&inp.prev_txid);
-                    if let Some(v) = self.shards[s].lock().remove(&inp.prev_txid, inp.prev_vout) {
+                    ext_spends.push((inp_idx, inp.prev_txid, inp.prev_vout));
+                }
+            }
+
+            if !ext_spends.is_empty() {
+                if ext_spends.len() == 1 {
+                    let (inp_idx, prev_txid, prev_vout) = ext_spends[0];
+                    let s = shard_index(&prev_txid);
+                    if let Some(v) = self.shards[s].lock().remove(&prev_txid, prev_vout) {
+                        let inp = &mut inputs[inp_idx];
                         inp.spent_value_sat = v.value_sat;
                         inp.spent_script_type = v.script_type;
                         inp.spent_address_hash = v.address_hash;
                         inp.spent_height = v.height;
                         in_sum = in_sum.saturating_add(v.value_sat);
                         let mut key = [0u8; 36];
-                        key[0..32].copy_from_slice(&inp.prev_txid);
-                        key[32..36].copy_from_slice(&inp.prev_vout.to_le_bytes());
+                        key[0..32].copy_from_slice(&prev_txid);
+                        key[32..36].copy_from_slice(&prev_vout.to_le_bytes());
                         undo.spent.push((key, v));
                     } else {
                         missing += 1;
                         unresolved = true;
+                    }
+                } else {
+                    let mut buckets: Vec<Vec<(usize, [u8; 32], u32)>> =
+                        (0..FLAT_UTXO_SHARDS).map(|_| Vec::new()).collect();
+                    for item in ext_spends {
+                        buckets[shard_index(&item.1)].push(item);
+                    }
+                    for (s, items) in buckets.into_iter().enumerate() {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let mut guard = self.shards[s].lock();
+                        let warmup = items.len().min(PREFETCH_DISTANCE);
+                        for w in &items[..warmup] {
+                            guard.prefetch_home_slot(&w.1, w.2);
+                        }
+                        for (i, &(inp_idx, ref prev_txid, prev_vout)) in items.iter().enumerate() {
+                            if let Some(ahead) = items.get(i + PREFETCH_DISTANCE) {
+                                guard.prefetch_home_slot(&ahead.1, ahead.2);
+                            }
+                            if let Some(v) = guard.remove(prev_txid, prev_vout) {
+                                let inp = &mut inputs[inp_idx];
+                                inp.spent_value_sat = v.value_sat;
+                                inp.spent_script_type = v.script_type;
+                                inp.spent_address_hash = v.address_hash;
+                                inp.spent_height = v.height;
+                                in_sum = in_sum.saturating_add(v.value_sat);
+                                let mut key = [0u8; 36];
+                                key[0..32].copy_from_slice(prev_txid);
+                                key[32..36].copy_from_slice(&prev_vout.to_le_bytes());
+                                undo.spent.push((key, v));
+                            } else {
+                                missing += 1;
+                                unresolved = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1013,7 +1201,7 @@ impl FlatUtxoEngine {
             let txid = txs[txi].txid;
             for out in &outs_by_tx[txi] {
                 out_sum = out_sum.saturating_add(out.value_sat);
-                if out.value_sat == 0 && out.script_type == bidx_core::ScriptType::OpReturn as u8 {
+                if out.script_type == bidx_core::ScriptType::OpReturn as u8 {
                     continue;
                 }
                 same_block.insert(
@@ -1042,13 +1230,38 @@ impl FlatUtxoEngine {
         block_row.total_fee = total_fee;
         block_row.coinbase_value = cb_val;
 
+        let mut out_buckets: Vec<Vec<([u8; 32], u32, UtxoValue)>> =
+            (0..FLAT_UTXO_SHARDS).map(|_| Vec::new()).collect();
         for ((txid, vout), val) in same_block {
             let mut key = [0u8; 36];
             key[0..32].copy_from_slice(&txid);
             key[32..36].copy_from_slice(&vout.to_le_bytes());
             undo.created.push(key);
-            let s = shard_index(&txid);
-            self.shards[s].lock().insert(&txid, vout, &val)?;
+            out_buckets[shard_index(&txid)].push((txid, vout, val));
+        }
+        for (s, items) in out_buckets.into_iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let mut guard = self.shards[s].lock();
+            let needed = guard.len + items.len();
+            let mut target_cap = guard.cap;
+            while needed * 4 >= target_cap * 3 {
+                target_cap *= 2;
+            }
+            if target_cap > guard.cap {
+                guard.rehash(target_cap)?;
+            }
+            let warmup = items.len().min(PREFETCH_DISTANCE);
+            for w in &items[..warmup] {
+                guard.prefetch_home_slot(&w.0, w.1);
+            }
+            for (i, (txid, vout, val)) in items.iter().enumerate() {
+                if let Some(ahead) = items.get(i + PREFETCH_DISTANCE) {
+                    guard.prefetch_home_slot(&ahead.0, ahead.1);
+                }
+                guard.insert(txid, *vout, val)?;
+            }
         }
 
         // Write per-height undo journal file & prune expired undo blocks.
@@ -1375,8 +1588,9 @@ mod tests {
         let mut ins0 = vec![dummy_cb_in(0, 0)];
         let outs0 = vec![
             dummy_out(0, 0, 0, 5_000_000_000, ScriptType::P2PKH, [0x11; 32]),
-            // Zero-value OP_RETURN skipped cleanly.
+            // Zero-value and burned (>0 sat) OP_RETURN outputs skipped cleanly.
             dummy_out(0, 0, 1, 0, ScriptType::OpReturn, [0u8; 32]),
+            dummy_out(0, 0, 2, 12_345, ScriptType::OpReturn, [0u8; 32]),
         ];
 
         let mut b1 = dummy_block_row(1, 0x20);
@@ -1471,6 +1685,120 @@ mod tests {
             engine.disconnect_block(5),
             Err(UtxoError::CorruptUndo(5))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefetched_batch_lookup_and_deep_shard_pipelines_work() {
+        let dir = temp_flat_dir("prefetch_batch");
+        // Small initial shard cap (16) so 40 items in shard 0 (`txid[0] = 0`) exercise BOTH
+        // pre-rehash growth AND `PREFETCH_DISTANCE` (16) lookahead pipelines in window + batch + live!
+        let engine = FlatUtxoEngine::open_with_options(&dir, 16, 4).unwrap();
+        assert_eq!(engine.get_outpoints_batch(&[]).unwrap(), Vec::new());
+
+        // Empty + burned OP_RETURN `insert_batch` branches:
+        engine.insert_batch(&[]).unwrap();
+        engine
+            .insert_batch(&[(
+                [0xAB; 32],
+                0,
+                UtxoValue {
+                    value_sat: 99_999,
+                    script_type: ScriptType::OpReturn as u8,
+                    height: 1,
+                    address_hash: [0u8; 32],
+                },
+            )])
+            .unwrap();
+        assert_eq!(engine.len(), 0);
+
+        let mut b0 = dummy_block_row(0, 0x70);
+        let mut txs0 = Vec::new();
+        let mut ins0 = Vec::new();
+        let mut outs0 = Vec::new();
+        for i in 0..40u16 {
+            let mut tx = dummy_tx_row(0, i, 0x00);
+            tx.txid[0] = 0; // force shard 0 (`> PREFETCH_DISTANCE = 16`)
+            tx.txid[1..3].copy_from_slice(&i.to_le_bytes());
+            tx.txid[12..16].copy_from_slice(&((i as u32) ^ 0xdead_beef).to_le_bytes());
+            txs0.push(tx);
+            if i == 0 {
+                ins0.push(dummy_cb_in(0, 0));
+            }
+            outs0.push(dummy_out(
+                0,
+                i,
+                0,
+                10_000 + i as u64,
+                ScriptType::P2WPKH,
+                [i as u8; 32],
+            ));
+        }
+        {
+            let mut win = [WindowBlock {
+                height: 0,
+                block_row: &mut b0,
+                txs: &mut txs0,
+                inputs: &mut ins0,
+                outputs: &outs0,
+            }];
+            engine.apply_window_parallel(&mut win).unwrap();
+        }
+        assert_eq!(engine.len(), 40);
+
+        // Single-element + 41-element `get_outpoints_batch` (40 hits in shard 0 + 1 miss).
+        let single = engine.get_outpoints_batch(&[(txs0[0].txid, 0)]).unwrap();
+        assert_eq!(single[0].unwrap().value_sat, 10_000);
+        let mut queries: Vec<([u8; 32], u32)> = txs0.iter().map(|t| (t.txid, 0)).collect();
+        queries.push(([0xfe; 32], 7));
+        let batch_got = engine.get_outpoints_batch(&queries).unwrap();
+        assert_eq!(batch_got.len(), 41);
+        for i in 0..40 {
+            assert_eq!(batch_got[i].unwrap().value_sat, 10_000 + i as u64);
+        }
+        assert!(batch_got[40].is_none());
+
+        // Spend 20 of those shard-0 UTXOs in a single multi-input live tx (`ext_spends.len() == 20 > PREFETCH_DISTANCE`)
+        // plus 1 missing input branch, and create 20 new shard-0 outputs (`items.len() == 20 > PREFETCH_DISTANCE`).
+        let mut b1 = dummy_block_row(1, 0x71);
+        let mut txs1 = vec![dummy_tx_row(1, 0, 0x80), dummy_tx_row(1, 1, 0x00)];
+        txs1[1].txid[0] = 0;
+        let mut ins1 = vec![dummy_cb_in(1, 0)];
+        for i in 0..20 {
+            ins1.push(dummy_spend_in(1, 1, txs0[i].txid, 0));
+        }
+        let mut outs1 = vec![dummy_out(1, 0, 0, 5_000_000_000, ScriptType::P2PKH, [1; 32])];
+        for vout in 0..20u16 {
+            outs1.push(dummy_out(1, 1, vout, 500, ScriptType::P2WPKH, [2; 32]));
+        }
+        let miss1 = engine
+            .apply_block_live(1, &mut b1, &mut txs1, &mut ins1, &outs1)
+            .unwrap();
+        assert_eq!(miss1, 0);
+
+        // Also spend remaining 20 shard-0 UTXOs via `apply_window_parallel` (`ins.len() == 20 > PREFETCH_DISTANCE`).
+        let mut b2 = dummy_block_row(2, 0x72);
+        let mut txs2 = vec![dummy_tx_row(2, 0, 0x81), dummy_tx_row(2, 1, 0x82)];
+        let mut ins2 = vec![dummy_cb_in(2, 0)];
+        for i in 20..40 {
+            ins2.push(dummy_spend_in(2, 1, txs0[i].txid, 0));
+        }
+        let outs2 = vec![
+            dummy_out(2, 0, 0, 5_000_000_000, ScriptType::P2PKH, [3; 32]),
+            dummy_out(2, 1, 0, 100_000, ScriptType::P2PKH, [4; 32]),
+        ];
+        {
+            let mut win2 = [WindowBlock {
+                height: 2,
+                block_row: &mut b2,
+                txs: &mut txs2,
+                inputs: &mut ins2,
+                outputs: &outs2,
+            }];
+            let st2 = engine.apply_window_parallel(&mut win2).unwrap();
+            assert_eq!(st2.cache_hits, 20);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

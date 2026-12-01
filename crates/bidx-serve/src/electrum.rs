@@ -65,6 +65,8 @@ pub struct Electrum<'a> {
     pub node: Option<&'a NodeClient>,
     pub utxo: Option<&'a dyn PrevoutLookup>,
     pub raw_chain: Option<&'a crate::raw_chain::RawChainReader>,
+    pub headers: Option<&'a crate::headers_table::DenseHeaderTable>,
+    pub txid_cache: Option<&'a crate::headers_table::BlockTxidCache>,
 }
 
 impl<'a> Electrum<'a> {
@@ -76,6 +78,8 @@ impl<'a> Electrum<'a> {
             node: None,
             utxo: None,
             raw_chain: None,
+            headers: None,
+            txid_cache: None,
         }
     }
 
@@ -99,6 +103,22 @@ impl<'a> Electrum<'a> {
         raw_chain: Option<&'a crate::raw_chain::RawChainReader>,
     ) -> Self {
         self.raw_chain = raw_chain;
+        self
+    }
+
+    pub fn with_headers(
+        mut self,
+        headers: Option<&'a crate::headers_table::DenseHeaderTable>,
+    ) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    pub fn with_txid_cache(
+        mut self,
+        txid_cache: Option<&'a crate::headers_table::BlockTxidCache>,
+    ) -> Self {
+        self.txid_cache = txid_cache;
         self
     }
 
@@ -133,9 +153,16 @@ impl<'a> Electrum<'a> {
     }
 
     fn server_features(&self) -> Result<Value, RpcError> {
-        let genesis_hash = match self.store.block_by_height(0)? {
-            Some(b) => store::reverse_hex(&b.hash)?,
-            None => genesis_display_hex(self.cfg.network.to_core()).to_string(),
+        let genesis_hash = if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            match ht.hash_at(0) {
+                Some(w) => display_hash(&w),
+                None => genesis_display_hex(self.cfg.network.to_core()).to_string(),
+            }
+        } else {
+            match self.store.block_by_height(0)? {
+                Some(b) => store::reverse_hex(&b.hash)?,
+                None => genesis_display_hex(self.cfg.network.to_core()).to_string(),
+            }
         };
         Ok(json!({
             "genesis_hash": genesis_hash,
@@ -506,6 +533,13 @@ impl<'a> Electrum<'a> {
     }
 
     pub fn headers_subscribe(&self) -> Result<Value, RpcError> {
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            if let Some(h) = ht.tip_height() {
+                if let Some(hex) = ht.header_hex(h) {
+                    return Ok(json!({ "height": h, "hex": hex }));
+                }
+            }
+        }
         let h = self
             .store
             .tip_height()?
@@ -523,6 +557,25 @@ impl<'a> Electrum<'a> {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| RpcError::invalid_params("missing height"))? as u32;
         let cp_height = params.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            let hdr_hex = ht
+                .header_hex(height)
+                .ok_or_else(|| RpcError::invalid_params("height out of range"))?;
+            if cp_height == 0 {
+                return Ok(json!(hdr_hex));
+            }
+            if cp_height < height {
+                return Err(RpcError::invalid_params("cp_height < height"));
+            }
+            let (branch, root) = ht
+                .checkpoint_merkle_proof(height, cp_height)
+                .ok_or_else(|| RpcError::invalid_params("cp_height out of range"))?;
+            return Ok(json!({
+                "header": hdr_hex,
+                "root": display_hash(&root),
+                "branch": branch,
+            }));
+        }
         let block = self
             .store
             .block_by_height(height)?
@@ -557,6 +610,26 @@ impl<'a> Electrum<'a> {
         let count = params.get(1).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
         let cp_height = params.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let count = count.min(2016); // Electrum protocol cap
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            let (got, hex) = ht.headers_hex_range(start, count);
+            if cp_height > 0 && got > 0 {
+                let last_h = start + got - 1;
+                if cp_height < last_h {
+                    return Err(RpcError::invalid_params("cp_height < start + count - 1"));
+                }
+                let (branch, root) = ht
+                    .checkpoint_merkle_proof(last_h, cp_height)
+                    .ok_or_else(|| RpcError::invalid_params("cp_height out of range"))?;
+                return Ok(json!({
+                    "count": got,
+                    "max": 2016,
+                    "hex": hex,
+                    "root": display_hash(&root),
+                    "branch": branch,
+                }));
+            }
+            return Ok(json!({ "count": got, "max": 2016, "hex": hex }));
+        }
         let mut hex = String::with_capacity(count as usize * 160);
         let mut got = 0u32;
         for h in start..start.saturating_add(count) {
@@ -776,7 +849,13 @@ impl<'a> Electrum<'a> {
         Ok(Value::Object(obj))
     }
 
-    fn transaction_broadcast(&self, params: &Value) -> Result<Value, RpcError> {
+    /// Broadcast a hex-encoded raw transaction via Bitcoin Core RPC and return
+    /// `(json_txid, Option<MempoolUpdate>)` so callers can trigger instant HTTP
+    /// cache invalidation and Electrum scripthash push notifications (Project 14).
+    pub fn transaction_broadcast_with_update(
+        &self,
+        params: &Value,
+    ) -> Result<(Value, Option<bidx_live::MempoolUpdate>), RpcError> {
         let raw_hex = params
             .get(0)
             .and_then(|v| v.as_str())
@@ -798,16 +877,27 @@ impl<'a> Electrum<'a> {
         };
         match node.send_raw_transaction(trimmed) {
             Ok(txid_disp) => {
-                if let (Some(mp), Some(utxo)) = (self.mempool, self.utxo) {
-                    let _ = mp.insert_raw_tx(&raw_bytes, utxo);
-                }
-                Ok(json!(txid_disp))
+                let upd = if let Some(mp) = self.mempool {
+                    let lookup: &dyn PrevoutLookup = match self.utxo {
+                        Some(u) => u,
+                        None => self.store,
+                    };
+                    mp.insert_raw_tx(&raw_bytes, lookup).ok()
+                } else {
+                    None
+                };
+                Ok((json!(txid_disp), upd))
             }
             Err(bidx_live::RpcError::Rpc { message, .. }) => {
                 Err(RpcError::invalid_params(&message))
             }
             Err(e) => Err(RpcError::internal(&e.to_string())),
         }
+    }
+
+    fn transaction_broadcast(&self, params: &Value) -> Result<Value, RpcError> {
+        self.transaction_broadcast_with_update(params)
+            .map(|(val, _)| val)
     }
 
     fn transaction_get_merkle(&self, params: &Value) -> Result<Value, RpcError> {
@@ -820,6 +910,22 @@ impl<'a> Electrum<'a> {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| RpcError::invalid_params("missing height"))? as u32;
         let target_wire = parse_display_txid(txid_disp)?;
+        if let Some(cache) = self.txid_cache {
+            let leaves = cache.get_or_load(height, self.store)?;
+            if leaves.is_empty() {
+                return Err(RpcError::invalid_params("block height not found"));
+            }
+            let pos = leaves
+                .iter()
+                .position(|w| *w == target_wire)
+                .ok_or_else(|| RpcError::invalid_params("transaction not in block at height"))?;
+            let (branch, _) = merkle_branch_and_root(&leaves, pos);
+            return Ok(json!({
+                "block_height": height,
+                "merkle": branch,
+                "pos": pos,
+            }));
+        }
         let tx_rows = self.store.block_txids(height)?;
         if tx_rows.is_empty() {
             return Err(RpcError::invalid_params("block height not found"));
@@ -856,10 +962,33 @@ impl<'a> Electrum<'a> {
         let merkle = params.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
 
         if !merkle {
+            if let Some(cache) = self.txid_cache {
+                if let Some(leaves) = cache.get(height) {
+                    let Some(w) = leaves.get(tx_pos as usize) else {
+                        return Err(RpcError::invalid_params(
+                            "transaction position out of range",
+                        ));
+                    };
+                    return Ok(json!(display_hash(w)));
+                }
+            }
             let Some(wire_hex) = self.store.txid_at(height, tx_pos)? else {
                 return Err(RpcError::invalid_params("transaction position out of range"));
             };
             return Ok(json!(store::reverse_hex(&wire_hex)?));
+        }
+
+        if let Some(cache) = self.txid_cache {
+            let leaves = cache.get_or_load(height, self.store)?;
+            if (tx_pos as usize) >= leaves.len() {
+                return Err(RpcError::invalid_params("transaction position out of range"));
+            }
+            let tx_hash_disp = display_hash(&leaves[tx_pos as usize]);
+            let (branch, _) = merkle_branch_and_root(&leaves, tx_pos as usize);
+            return Ok(json!({
+                "tx_hash": tx_hash_disp,
+                "merkle": branch,
+            }));
         }
 
         let tx_rows = self.store.block_txids(height)?;
@@ -915,34 +1044,9 @@ fn genesis_display_hex(net: bidx_core::Network) -> &'static str {
 
 /// Compute Bitcoin's double-SHA256 Merkle branch (display-order hex siblings)
 /// and Merkle root (wire-order `[u8; 32]`) for leaf `pos` in `leaves`.
-pub fn merkle_branch_and_root(leaves: &[[u8; 32]], mut pos: usize) -> (Vec<String>, [u8; 32]) {
-    if leaves.is_empty() {
-        return (Vec::new(), [0u8; 32]);
-    }
-    let mut level: Vec<[u8; 32]> = leaves.to_vec();
-    let mut branch = Vec::new();
-    while level.len() > 1 {
-        if level.len() % 2 == 1 {
-            let last = *level.last().unwrap_or(&[0u8; 32]);
-            level.push(last);
-        }
-        let sibling_idx = pos ^ 1;
-        branch.push(display_hash(&level[sibling_idx]));
-        let mut next = Vec::with_capacity(level.len() / 2);
-        for pair in level.chunks_exact(2) {
-            let mut h1 = Sha256::new();
-            h1.update(pair[0]);
-            h1.update(pair[1]);
-            let d1 = h1.finalize();
-            let d2 = Sha256::digest(d1);
-            let mut parent = [0u8; 32];
-            parent.copy_from_slice(&d2);
-            next.push(parent);
-        }
-        level = next;
-        pos /= 2;
-    }
-    (branch, level[0])
+/// Delegates to 8-way AVX2 SIMD `simd_merkle_branch_and_root` (Project 16).
+pub fn merkle_branch_and_root(leaves: &[[u8; 32]], pos: usize) -> (Vec<String>, [u8; 32]) {
+    crate::headers_table::simd_merkle_branch_and_root(leaves, pos)
 }
 
 /// Deduplicate history rows by `txid`, preserving ascending `(height, tx_index)`
@@ -1569,5 +1673,132 @@ mod tests {
 
     fn hex_decode(s: &str) -> Vec<u8> {
         store::hex_to_bytes(s).unwrap()
+    }
+
+    #[test]
+    fn electrum_serves_headers_checkpoints_and_merkle_proofs_with_zero_clickhouse_queries() {
+        use crate::headers_table::{BlockTxidCache, DenseHeaderTable};
+        use std::sync::Arc;
+
+        struct PanicTransport;
+        impl crate::store::Transport for PanicTransport {
+            fn query(&self, sql: &str) -> Result<String, StoreError> {
+                panic!("unexpected ClickHouse query: {sql}");
+            }
+        }
+
+        let s = Store::new(Box::new(PanicTransport), "bitcoin");
+        let ht = DenseHeaderTable::new();
+        let tc = BlockTxidCache::new(16);
+
+        let mut prev = [0u8; 32];
+        for h in 0..4u32 {
+            let merkle = bidx_core::dsha256(&h.to_le_bytes()).0;
+            let hdr = crate::headers_table::encode_raw_header(
+                0x2000_0000,
+                &prev,
+                &merkle,
+                1700000000 + h * 600,
+                0x1d00_ffff,
+                h,
+            );
+            let hash = bidx_core::dsha256(&hdr).0;
+            ht.push_core_block_row(&bidx_core::BlockRow {
+                height: h,
+                hash,
+                prev_hash: prev,
+                merkle_root: merkle,
+                time: 1700000000 + h * 600,
+                version: 0x2000_0000,
+                bits: 0x1d00_ffff,
+                nonce: h,
+                tx_count: 3,
+                size: 500,
+                weight: 2000,
+                coinbase_value: 50_0000_0000,
+                total_fee: 0,
+                blk_file_id: 0,
+                blk_data_offset: 128,
+            });
+            prev = hash;
+        }
+        let txids_h2: Vec<[u8; 32]> = vec![[0x11; 32], [0x22; 32], [0x33; 32]];
+        tc.put(2, Arc::from(txids_h2.clone()));
+
+        let el = Electrum::new(&s, cfg())
+            .with_headers(Some(&ht))
+            .with_txid_cache(Some(&tc));
+
+        // 1. server.features (genesis hash from RAM)
+        let feat = el.handle("server.features", &json!([])).unwrap();
+        assert_eq!(feat["genesis_hash"].as_str().unwrap().len(), 64);
+
+        // 2. blockchain.headers.subscribe (tip from RAM)
+        let sub = el.headers_subscribe().unwrap();
+        assert_eq!(sub["height"], 3);
+        assert_eq!(sub["hex"].as_str().unwrap().len(), 160);
+
+        // 3. blockchain.block.header (plain + checkpoint proof + error bounds)
+        let hdr1 = el.handle("blockchain.block.header", &json!([1])).unwrap();
+        assert_eq!(hdr1.as_str().unwrap().len(), 160);
+        let hdr1_cp = el
+            .handle("blockchain.block.header", &json!([1, 3]))
+            .unwrap();
+        assert_eq!(hdr1_cp["branch"].as_array().unwrap().len(), 2);
+        assert!(el.handle("blockchain.block.header", &json!([99])).is_err());
+        assert!(el
+            .handle("blockchain.block.header", &json!([2, 1]))
+            .is_err());
+        assert!(el
+            .handle("blockchain.block.header", &json!([1, 99]))
+            .is_err());
+
+        // 4. blockchain.block.headers (plain + checkpoint proof + error bounds)
+        let hdrs = el
+            .handle("blockchain.block.headers", &json!([1, 2]))
+            .unwrap();
+        assert_eq!(hdrs["count"], 2);
+        assert_eq!(hdrs["hex"].as_str().unwrap().len(), 320);
+        let hdrs_cp = el
+            .handle("blockchain.block.headers", &json!([1, 2, 3]))
+            .unwrap();
+        assert_eq!(hdrs_cp["count"], 2);
+        assert_eq!(hdrs_cp["branch"].as_array().unwrap().len(), 2);
+        assert!(el
+            .handle("blockchain.block.headers", &json!([1, 3, 2]))
+            .is_err());
+        assert!(el
+            .handle("blockchain.block.headers", &json!([1, 2, 99]))
+            .is_err());
+
+        // 5. blockchain.transaction.get_merkle & id_from_pos (from BlockTxidCache with zero CH!)
+        let disp_tx1 = display_hash(&txids_h2[1]);
+        let merkle = el
+            .handle("blockchain.transaction.get_merkle", &json!([disp_tx1, 2]))
+            .unwrap();
+        assert_eq!(merkle["pos"], 1);
+        assert_eq!(merkle["merkle"].as_array().unwrap().len(), 2);
+        assert!(el
+            .handle(
+                "blockchain.transaction.get_merkle",
+                &json!([display_hash(&[0xff; 32]), 2])
+            )
+            .is_err());
+
+        let id_pos = el
+            .handle("blockchain.transaction.id_from_pos", &json!([2, 1, false]))
+            .unwrap();
+        assert_eq!(id_pos, disp_tx1);
+        assert!(el
+            .handle("blockchain.transaction.id_from_pos", &json!([2, 9, false]))
+            .is_err());
+
+        let id_pos_merkle = el
+            .handle("blockchain.transaction.id_from_pos", &json!([2, 1, true]))
+            .unwrap();
+        assert_eq!(id_pos_merkle["tx_hash"], disp_tx1);
+        assert!(el
+            .handle("blockchain.transaction.id_from_pos", &json!([2, 9, true]))
+            .is_err());
     }
 }

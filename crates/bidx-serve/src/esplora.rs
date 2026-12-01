@@ -127,6 +127,10 @@ pub struct Esplora<'a> {
     pub utxo: Option<&'a dyn PrevoutLookup>,
     /// Optional zero-RPC positional `blkNNNNN.dat` reader for raw txs and blocks.
     pub raw_chain: Option<&'a crate::raw_chain::RawChainReader>,
+    /// Optional in-RAM dense canonical header table (Project 16).
+    pub headers: Option<&'a crate::headers_table::DenseHeaderTable>,
+    /// Optional in-RAM LRU block `txid` cache (Project 16).
+    pub txid_cache: Option<&'a crate::headers_table::BlockTxidCache>,
 }
 
 impl<'a> Esplora<'a> {
@@ -139,6 +143,8 @@ impl<'a> Esplora<'a> {
             node: None,
             utxo: None,
             raw_chain: None,
+            headers: None,
+            txid_cache: None,
         }
     }
 
@@ -152,6 +158,8 @@ impl<'a> Esplora<'a> {
             node: None,
             utxo: None,
             raw_chain: None,
+            headers: None,
+            txid_cache: None,
         }
     }
 
@@ -175,6 +183,22 @@ impl<'a> Esplora<'a> {
         raw_chain: Option<&'a crate::raw_chain::RawChainReader>,
     ) -> Self {
         self.raw_chain = raw_chain;
+        self
+    }
+
+    pub fn with_headers(
+        mut self,
+        headers: Option<&'a crate::headers_table::DenseHeaderTable>,
+    ) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    pub fn with_txid_cache(
+        mut self,
+        txid_cache: Option<&'a crate::headers_table::BlockTxidCache>,
+    ) -> Self {
+        self.txid_cache = txid_cache;
         self
     }
 
@@ -232,6 +256,11 @@ impl<'a> Esplora<'a> {
 
     /// `GET /blocks/tip/height` → the tip height as `text/plain` decimal digits.
     pub fn tip_height(&self) -> Response {
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            if let Some(h) = ht.tip_height() {
+                return Response::ok_text(h.to_string());
+            }
+        }
         match self.store.tip_height() {
             Ok(Some(h)) => Response::ok_text(h.to_string()),
             Ok(None) => Response::not_found("no blocks indexed"),
@@ -241,6 +270,12 @@ impl<'a> Esplora<'a> {
 
     /// `GET /blocks/tip/hash` → the tip block hash (display order) as `text/plain`.
     pub fn tip_hash(&self) -> Response {
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            if let Some((_, mut wire)) = ht.tip() {
+                wire.reverse();
+                return Response::ok_text(store::to_hex(&wire));
+            }
+        }
         let h = match self.store.tip_height() {
             Ok(Some(h)) => h,
             Ok(None) => return Response::not_found("no blocks indexed"),
@@ -259,6 +294,26 @@ impl<'a> Esplora<'a> {
 
     /// `GET /block/:hash` (or by height) → `Blockstream/electrs` `BlockValue` metadata.
     pub fn block(&self, height: Option<u32>, hash: Option<&str>) -> Response {
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            if let Some(h) = height {
+                if let Some(b) = ht.block_row_by_height(h) {
+                    return match self.block_json(&b) {
+                        Ok(v) => Response::ok(v),
+                        Err(e) => Response::from_store_error(e),
+                    };
+                }
+            } else if let Some(h) = hash {
+                let Some(wire) = parse_display_hash32(h) else {
+                    return Response::bad_request("malformed block hash");
+                };
+                if let Some(b) = ht.block_row_by_hash(&wire) {
+                    return match self.block_json(&b) {
+                        Ok(v) => Response::ok(v),
+                        Err(e) => Response::from_store_error(e),
+                    };
+                }
+            }
+        }
         let row = if let Some(h) = height {
             self.store.block_by_height(h)
         } else if let Some(h) = hash {
@@ -282,6 +337,21 @@ impl<'a> Esplora<'a> {
     /// `GET /blocks` or `GET /blocks/:start_height` → up to 10 blocks descending
     /// from `start_height` (or current tip when `start_height` is `None`).
     pub fn blocks(&self, start_height: Option<u32>) -> Response {
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            let start_opt = start_height.or_else(|| ht.tip_height());
+            if let Some(start) = start_opt {
+                if let Some(rows) = ht.blocks_from_height(start, BLOCKS_PER_PAGE) {
+                    let mut out = Vec::with_capacity(rows.len());
+                    for b in &rows {
+                        match self.block_json(b) {
+                            Ok(v) => out.push(v),
+                            Err(e) => return Response::from_store_error(e),
+                        }
+                    }
+                    return Response::ok(json!(out));
+                }
+            }
+        }
         let start = match start_height {
             Some(h) => h,
             None => match self.store.tip_height() {
@@ -305,7 +375,10 @@ impl<'a> Esplora<'a> {
     }
 
     fn block_json(&self, b: &BlockRow) -> Result<Value, StoreError> {
-        let mediantime = self.store.block_mediantime(b.height, b.time)?;
+        let mediantime = match self.headers.and_then(|ht| ht.mediantime(b.height)) {
+            Some(mtp) => mtp,
+            None => self.store.block_mediantime(b.height, b.time)?,
+        };
         let prev_hash = if b.height == 0 {
             Value::Null
         } else {
@@ -334,6 +407,12 @@ impl<'a> Esplora<'a> {
             Some(b) => b,
             None => return Response::bad_request("malformed block hash"),
         };
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            return match ht.height_for_hash(&wire).and_then(|h| ht.header_hex(h)) {
+                Some(hdr) => Response::ok_text(hdr),
+                None => Response::not_found("block not found"),
+            };
+        }
         match self.store.block_by_hash(&wire) {
             Ok(Some(b)) => match b.header_hex() {
                 Ok(hdr) => Response::ok_text(hdr),
@@ -354,6 +433,29 @@ impl<'a> Esplora<'a> {
             Some(b) => b,
             None => return Response::bad_request("malformed block hash"),
         };
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            return match ht.height_for_hash(&wire) {
+                Some(h) => {
+                    let next_best = match ht.hash_at(h.saturating_add(1)) {
+                        Some(mut nw) => {
+                            nw.reverse();
+                            Value::String(store::to_hex(&nw))
+                        }
+                        None => Value::Null,
+                    };
+                    Response::ok(json!({
+                        "in_best_chain": true,
+                        "height": h,
+                        "next_best": next_best,
+                    }))
+                }
+                None => Response::ok(json!({
+                    "in_best_chain": false,
+                    "height": Value::Null,
+                    "next_best": Value::Null,
+                })),
+            };
+        }
         let block = match self.store.block_by_hash(&wire) {
             Ok(Some(b)) => b,
             Ok(None) => {
@@ -386,12 +488,35 @@ impl<'a> Esplora<'a> {
             Some(b) => b,
             None => return Response::bad_request("malformed block hash"),
         };
-        let block = match self.store.block_by_hash(&wire) {
-            Ok(Some(b)) => b,
-            Ok(None) => return Response::not_found("block not found"),
-            Err(e) => return Response::from_store_error(e),
+        let height = if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            match ht.height_for_hash(&wire) {
+                Some(h) => h,
+                None => return Response::not_found("block not found"),
+            }
+        } else {
+            match self.store.block_by_hash(&wire) {
+                Ok(Some(b)) => b.height,
+                Ok(None) => return Response::not_found("block not found"),
+                Err(e) => return Response::from_store_error(e),
+            }
         };
-        let rows = match self.store.block_txids(block.height) {
+        if let Some(cache) = self.txid_cache {
+            match cache.get_or_load(height, self.store) {
+                Ok(leaves) => {
+                    let txids: Vec<String> = leaves
+                        .iter()
+                        .map(|w| {
+                            let mut rev = *w;
+                            rev.reverse();
+                            store::to_hex(&rev)
+                        })
+                        .collect();
+                    return Response::ok(json!(txids));
+                }
+                Err(e) => return Response::from_store_error(e),
+            }
+        }
+        let rows = match self.store.block_txids(height) {
             Ok(r) => r,
             Err(e) => return Response::from_store_error(e),
         };
@@ -404,6 +529,15 @@ impl<'a> Esplora<'a> {
 
     /// `GET /block-height/:height` → the block hash (display order) as `text/plain`.
     pub fn block_hash_at_height(&self, height: u32) -> Response {
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            return match ht.hash_at(height) {
+                Some(mut wire) => {
+                    wire.reverse();
+                    Response::ok_text(store::to_hex(&wire))
+                }
+                None => Response::not_found("block not found"),
+            };
+        }
         match self.store.block_by_height(height) {
             Ok(Some(b)) => match store::reverse_hex(&b.hash) {
                 Ok(disp) => Response::ok_text(disp),
@@ -442,6 +576,65 @@ impl<'a> Esplora<'a> {
             Err(bidx_live::RpcError::Rpc { code: -5, .. }) => Response::not_found("block not found"),
             Err(e) => Response::server_error(&e.to_string()),
         }
+    }
+
+    /// `GET /block/:hash/filter` → raw BIP-158 Basic Compact Block Filter (`application/octet-stream`, Project 15).
+    /// Serves directly from `{db}.block_filters` when materialized, or synthesizes on-the-fly from
+    /// `{db}.outputs` + `{db}.inputs`.
+    pub fn block_filter(&self, hash: &str) -> Response {
+        match self.resolve_block_filter_bytes(hash) {
+            Ok((bytes, _)) => Response::ok_bytes(bytes),
+            Err(resp) => resp,
+        }
+    }
+
+    /// `GET /block/:hash/filter/header` → BIP-157/158 filter header hex (`text/plain`) when materialized
+    /// in `{db}.block_filters`, or `filter_hash` hex (`dsha256(filter)`) when synthesized on-the-fly.
+    pub fn block_filter_header(&self, hash: &str) -> Response {
+        match self.resolve_block_filter_bytes(hash) {
+            Ok((_bytes, hdr_hex)) => Response::ok_text(hdr_hex),
+            Err(resp) => resp,
+        }
+    }
+
+    fn resolve_block_filter_bytes(&self, hash: &str) -> Result<(Vec<u8>, String), Response> {
+        let Some(wire) = parse_display_hash32(hash) else {
+            return Err(Response::bad_request("malformed block hash"));
+        };
+        let block = match self.store.block_by_hash(&wire) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Err(Response::not_found("block not found")),
+            Err(e) => return Err(Response::from_store_error(e)),
+        };
+        if let Ok(Some(row)) = self.store.block_filter_by_height(block.height) {
+            if let Ok(hdr_disp) = store::reverse_hex(&row.filter_header) {
+                return Ok((row.filter_bytes, hdr_disp));
+            }
+        }
+        let rows = self
+            .store
+            .block_filter_scripts(block.height)
+            .map_err(Response::from_store_error)?;
+        let mut spks: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
+        for r in rows {
+            if let Ok(addr_bytes) = store::hex_to_bytes(&r.address_hash) {
+                if addr_bytes.len() == 32 {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&addr_bytes);
+                    if let Some(spk) = address::script_pubkey(r.script_type, &h) {
+                        spks.push(spk);
+                    }
+                }
+            }
+        }
+        let bh = bidx_core::Hash32(wire);
+        let filter = bidx_core::Bip158Filter::build_basic(&bh, spks.iter().map(|v| v.as_slice()));
+        let hdr_hex = if block.height == 0 {
+            filter.filter_header(&bidx_core::Hash32::ZERO).to_hex()
+        } else {
+            filter.filter_hash().to_hex()
+        };
+        Ok((filter.into_bytes(), hdr_hex))
     }
 
     /// `GET /address/:addr` → confirmed stats + mempool stats.
@@ -833,29 +1026,54 @@ impl<'a> Esplora<'a> {
     }
 
     /// `POST /tx` → broadcast a hex-encoded raw transaction via Bitcoin Core RPC
-    /// and return its display-order txid as `text/plain`. If `mempool` and `utxo`
-    /// are attached, optimistically admits the transaction into the mempool immediately.
-    pub fn post_tx(&self, raw_hex_body: &str) -> Response {
+    /// and return its display-order txid as `text/plain` alongside any optimistic
+    /// [`bidx_live::MempoolUpdate`] so callers can trigger instant cache eviction
+    /// and Electrum scripthash push notifications (Project 14).
+    pub fn post_tx_with_update(
+        &self,
+        raw_hex_body: &str,
+    ) -> (Response, Option<bidx_live::MempoolUpdate>) {
         let trimmed = raw_hex_body.trim();
-        if trimmed.is_empty() || trimmed.len() % 2 != 0 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Response::bad_request("invalid raw transaction hex");
+        if trimmed.is_empty()
+            || trimmed.len() % 2 != 0
+            || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return (Response::bad_request("invalid raw transaction hex"), None);
         }
         let Ok(raw_bytes) = store::hex_to_bytes(trimmed) else {
-            return Response::bad_request("invalid raw transaction hex"); // coverage-exempt — guarded by even-len + is_ascii_hexdigit above
+            return (Response::bad_request("invalid raw transaction hex"), None); // coverage-exempt — guarded by even-len + is_ascii_hexdigit above
         };
         let Some(node) = self.node else {
-            return Response::server_error("broadcast unavailable: no Bitcoin Core RPC configured");
+            return (
+                Response::server_error("broadcast unavailable: no Bitcoin Core RPC configured"),
+                None,
+            );
         };
         match node.send_raw_transaction(trimmed) {
             Ok(txid_disp) => {
-                if let (Some(mp), Some(utxo)) = (self.mempool, self.utxo) {
-                    let _ = mp.insert_raw_tx(&raw_bytes, utxo);
-                }
-                Response::ok_text(txid_disp)
+                let upd = if let Some(mp) = self.mempool {
+                    let lookup: &dyn PrevoutLookup = match self.utxo {
+                        Some(u) => u,
+                        None => self.store,
+                    };
+                    mp.insert_raw_tx(&raw_bytes, lookup).ok()
+                } else {
+                    None
+                };
+                (Response::ok_text(txid_disp), upd)
             }
-            Err(bidx_live::RpcError::Rpc { message, .. }) => Response::bad_request(&message),
-            Err(e) => Response::server_error(&e.to_string()),
+            Err(bidx_live::RpcError::Rpc { message, .. }) => {
+                (Response::bad_request(&message), None)
+            }
+            Err(e) => (Response::server_error(&e.to_string()), None),
         }
+    }
+
+    /// `POST /tx` → broadcast a hex-encoded raw transaction via Bitcoin Core RPC
+    /// and return its display-order txid as `text/plain`. If `mempool` is attached,
+    /// optimistically admits the transaction into the mempool immediately.
+    pub fn post_tx(&self, raw_hex_body: &str) -> Response {
+        self.post_tx_with_update(raw_hex_body).0
     }
 
     /// `GET /mempool` → `{ count, vsize, total_fee, fee_histogram }`.
@@ -1974,5 +2192,166 @@ mod tests {
         assert_eq!(p.clone(), Payload::Text("hi".into()));
         assert_ne!(p, Payload::Json(json!(1)));
         let _ = format!("{p:?}");
+    }
+
+    #[test]
+    fn block_filter_and_header_serve_materialized_and_synthesized_filters() {
+        let disp_hash = hex64(0x22);
+        let mut wire = [0u8; 32];
+        hex::decode_to_slice(&disp_hash, &mut wire).unwrap();
+        wire.reverse();
+        let wire_hex = hex::encode(wire);
+        let blk_json = format!(
+            r#"{{"data":[{{"height":0,"hash":"{wire_hex}","prev_hash":"{z}","merkle_root":"{z}","time":1,"version":1,"bits":486604799,"nonce":0,"tx_count":1,"size":285,"weight":1140}}],"rows":1}}"#,
+            z = "00".repeat(32)
+        );
+        // 1. Pre-materialized in `block_filters`
+        let bf_json = format!(
+            r#"{{"data":[{{"height":0,"block_hash":"{wire_hex}","filter_hash":"{z}","filter_header":"{fh}","filter_bytes":[1,127,168,128]}}],"rows":1}}"#,
+            z = "00".repeat(32),
+            fh = "11".repeat(32)
+        );
+        let (s_mat, _) = store(
+            &[
+                ("FROM bitcoin.blocks", &blk_json),
+                ("FROM bitcoin.block_filters", &bf_json),
+            ],
+            r#"{"data":[],"rows":0}"#,
+        );
+        let e_mat = Esplora::new(&s_mat, cfg());
+        let r_f = e_mat.block_filter(&disp_hash);
+        assert_eq!(r_f.status, 200);
+        assert_eq!(r_f.bytes.as_deref(), Some(&[1u8, 127, 168, 128][..]));
+        let r_fh = e_mat.block_filter_header(&disp_hash);
+        assert_eq!(r_fh.status, 200);
+        assert_eq!(r_fh.text.as_deref(), Some("11".repeat(32).as_str()));
+
+        // 2. Synthesized on the fly from `outputs UNION ALL inputs` (height=0 and height=5)
+        let scripts_json = format!(
+            r#"{{"data":[{{"script_type":4,"address_hash":"{ah}"}}],"rows":1}}"#,
+            ah = "aa".repeat(20) + &"00".repeat(12)
+        );
+        let (s_syn0, _) = store(
+            &[
+                ("FROM bitcoin.blocks", &blk_json),
+                ("UNION ALL", &scripts_json),
+            ],
+            r#"{"data":[],"rows":0}"#,
+        );
+        let e_syn0 = Esplora::new(&s_syn0, cfg());
+        assert_eq!(e_syn0.block_filter(&disp_hash).status, 200);
+        assert_eq!(e_syn0.block_filter_header(&disp_hash).status, 200);
+
+        let blk5_json = blk_json.replace(r#""height":0"#, r#""height":5"#);
+        let (s_syn5, _) = store(
+            &[
+                ("FROM bitcoin.blocks", &blk5_json),
+                ("UNION ALL", &scripts_json),
+            ],
+            r#"{"data":[],"rows":0}"#,
+        );
+        assert_eq!(Esplora::new(&s_syn5, cfg()).block_filter_header(&disp_hash).status, 200);
+
+        // 3. Error cases: malformed hash (400), missing block (404)
+        assert_eq!(e_syn0.block_filter("bad").status, 400);
+        assert_eq!(e_syn0.block_filter_header("bad").status, 400);
+        let (s_404, _) = store(&[], r#"{"data":[],"rows":0}"#);
+        assert_eq!(Esplora::new(&s_404, cfg()).block_filter(&disp_hash).status, 404);
+    }
+
+    #[test]
+    fn esplora_serves_blocks_headers_status_and_txids_from_ram_with_zero_clickhouse_queries() {
+        use crate::headers_table::{BlockTxidCache, DenseHeaderTable};
+        use std::sync::Arc;
+
+        struct PanicTransport;
+        impl crate::store::Transport for PanicTransport {
+            fn query(&self, sql: &str) -> Result<String, StoreError> {
+                panic!("unexpected ClickHouse query: {sql}");
+            }
+        }
+
+        let s = Store::new(Box::new(PanicTransport), "bitcoin");
+        let ht = DenseHeaderTable::new();
+        let tc = BlockTxidCache::new(8);
+
+        let mut prev = [0u8; 32];
+        let mut hashes = Vec::new();
+        for h in 0..3u32 {
+            let merkle = bidx_core::dsha256(&h.to_le_bytes()).0;
+            let hdr = crate::headers_table::encode_raw_header(
+                0x2000_0000,
+                &prev,
+                &merkle,
+                1700000000 + h * 600,
+                0x1d00_ffff,
+                h,
+            );
+            let hash = bidx_core::dsha256(&hdr).0;
+            ht.push_core_block_row(&bidx_core::BlockRow {
+                height: h,
+                hash,
+                prev_hash: prev,
+                merkle_root: merkle,
+                time: 1700000000 + h * 600,
+                version: 0x2000_0000,
+                bits: 0x1d00_ffff,
+                nonce: h,
+                tx_count: 2,
+                size: 400,
+                weight: 1600,
+                coinbase_value: 50_0000_0000,
+                total_fee: 0,
+                blk_file_id: 0,
+                blk_data_offset: 128,
+            });
+            prev = hash;
+            hashes.push(hash);
+        }
+        tc.put(1, Arc::from(vec![[0xaa; 32], [0xbb; 32]]));
+
+        let disp_of = |w: [u8; 32]| {
+            let mut r = w;
+            r.reverse();
+            store::to_hex(&r)
+        };
+
+        let e = Esplora::new(&s, cfg())
+            .with_headers(Some(&ht))
+            .with_txid_cache(Some(&tc));
+
+        assert_eq!(e.tip_height().text.as_deref(), Some("2"));
+        assert_eq!(e.tip_hash().text.as_deref(), Some(disp_of(hashes[2]).as_str()));
+        assert_eq!(
+            e.block_hash_at_height(1).text.as_deref(),
+            Some(disp_of(hashes[1]).as_str())
+        );
+        assert_eq!(e.block_hash_at_height(99).status, 404);
+
+        let b1_disp = disp_of(hashes[1]);
+        assert_eq!(e.block_header(&b1_disp).status, 200);
+        assert_eq!(e.block_header(&disp_of([0xff; 32])).status, 404);
+
+        let st1 = e.block_status(&b1_disp);
+        assert_eq!(st1.body["in_best_chain"], true);
+        assert_eq!(st1.body["height"], 1);
+        assert_eq!(st1.body["next_best"], disp_of(hashes[2]));
+        let st2 = e.block_status(&disp_of(hashes[2]));
+        assert!(st2.body["next_best"].is_null());
+        let st_orf = e.block_status(&disp_of([0xee; 32]));
+        assert_eq!(st_orf.body["in_best_chain"], false);
+
+        assert_eq!(e.block(Some(1), None).status, 200);
+        assert_eq!(e.block(None, Some(&b1_disp)).status, 200);
+        assert_eq!(e.block(None, Some("bad")).status, 400);
+
+        let page = e.blocks(None);
+        assert_eq!(page.status, 200);
+        assert_eq!(page.body.as_array().unwrap().len(), 3);
+
+        let txids_r = e.block_txids(&b1_disp);
+        assert_eq!(txids_r.status, 200);
+        assert_eq!(txids_r.body.as_array().unwrap().len(), 2);
+        assert_eq!(e.block_txids(&disp_of([0xdd; 32])).status, 404);
     }
 }

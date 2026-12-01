@@ -80,18 +80,27 @@ pub fn url_encode(input: &str) -> String {
     out
 }
 
-/// Pooled native HTTP/HTTPS ClickHouse transport.
+/// Minimum `RowBinary` payload byte length (`4 KiB`) before applying HTTP Zstd wire compression.
+pub const ZSTD_INSERT_MIN_BYTES: usize = 4096;
+
+/// Pooled native HTTP/HTTPS ClickHouse transport (with optional Zstd HTTP wire compression).
 #[derive(Clone)]
 pub struct NativeHttpDriver {
     base_url: String,
     user: String,
     password: Option<String>,
+    zstd_compression: bool,
     client: reqwest::blocking::Client,
 }
 
 impl NativeHttpDriver {
-    /// Build a pooled HTTP/HTTPS ClickHouse driver from `cfg`.
+    /// Build a pooled HTTP/HTTPS ClickHouse driver from `cfg` with Zstd HTTP compression enabled.
     pub fn new(cfg: &ChConfig) -> Result<Self, LoadError> {
+        Self::new_with_compression(cfg, true)
+    }
+
+    /// Build a pooled HTTP/HTTPS ClickHouse driver with explicit Zstd wire compression toggle.
+    pub fn new_with_compression(cfg: &ChConfig, zstd_compression: bool) -> Result<Self, LoadError> {
         let scheme = if cfg.secure { "https" } else { "http" };
         let port = resolve_http_port(cfg.port, cfg.secure, cfg.http_port);
         let host = cfg.host.trim();
@@ -113,6 +122,7 @@ impl NativeHttpDriver {
             base_url,
             user: cfg.user.clone(),
             password: cfg.password.clone(),
+            zstd_compression,
             client,
         })
     }
@@ -182,28 +192,66 @@ impl ChTransport for NativeHttpDriver {
     }
 
     fn query_stream(&self, sql: &str) -> Result<Box<dyn Read + Send>, LoadError> {
-        let req = self.apply_auth(self.client.post(&self.base_url)).body(sql.to_string());
+        let url = if self.zstd_compression {
+            format!("{}?enable_http_compression=1", self.base_url)
+        } else {
+            self.base_url.clone()
+        };
+        let req = self.apply_auth(self.client.post(&url));
+        let req = if self.zstd_compression {
+            req.header("Accept-Encoding", "zstd")
+        } else {
+            req
+        };
         let resp = req
+            .body(sql.to_string())
             .send()
             .map_err(|e| LoadError::Client(format!("HTTP streaming query failed: {e}")))?;
+        let is_zstd = resp
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|enc| enc.eq_ignore_ascii_case("zstd"));
         let resp = Self::check_response(resp, "ClickHouse streaming query failed")?;
-        Ok(Box::new(resp))
+        if is_zstd {
+            let dec = zstd::stream::read::Decoder::new(resp)
+                .map_err(|e| LoadError::Client(format!("zstd stream decoder init failed: {e}")))?;
+            Ok(Box::new(dec))
+        } else {
+            Ok(Box::new(resp))
+        }
     }
 
     fn insert_bytes(&self, sql: &str, payload: &[u8]) -> Result<(), LoadError> {
         if payload.is_empty() {
             return Ok(());
         }
-        let url = self.url_with_query(
-            sql,
-            &[
-                ("wait_end_of_query", "1"),
-                ("async_insert", "0"),
-            ],
-        );
-        let req = self
-            .apply_auth(self.client.post(&url))
-            .body(payload.to_vec());
+        let compress_body = self.zstd_compression && payload.len() >= ZSTD_INSERT_MIN_BYTES;
+        let url = if compress_body {
+            self.url_with_query(
+                sql,
+                &[
+                    ("wait_end_of_query", "1"),
+                    ("async_insert", "0"),
+                    ("enable_http_compression", "1"),
+                ],
+            )
+        } else {
+            self.url_with_query(
+                sql,
+                &[("wait_end_of_query", "1"), ("async_insert", "0")],
+            )
+        };
+        let mut req = self.apply_auth(self.client.post(&url));
+        if compress_body {
+            let compressed = zstd::stream::encode_all(payload, 1)
+                .map_err(|e| LoadError::Client(format!("zstd insert compression failed: {e}")))?;
+            req = req
+                .header("Content-Encoding", "zstd")
+                .body(compressed);
+        } else {
+            req = req.body(payload.to_vec());
+        }
         let resp = req
             .send()
             .map_err(|e| LoadError::Client(format!("HTTP RowBinary insert failed: {e}")))?;
@@ -387,6 +435,195 @@ impl Drop for ChildStdoutReader {
 
 /// Shared reference-counted transport handle.
 pub type SharedTransport = Arc<dyn ChTransport>;
+
+/// Non-blocking async ClickHouse HTTP/HTTPS driver with Zstd wire compression (Project 13).
+///
+/// Uses `reqwest::Client` (backed by `tokio` + `hyper` + `rustls`) so concurrent tasks
+/// execute ClickHouse DDL, scalar queries, and Zstd-compressed `RowBinary` inserts and
+/// downloads without parking OS threads.
+#[derive(Clone)]
+pub struct AsyncHttpDriver {
+    base_url: String,
+    user: String,
+    password: Option<String>,
+    zstd_compression: bool,
+    client: reqwest::Client,
+}
+
+impl AsyncHttpDriver {
+    pub fn new(cfg: &ChConfig) -> Result<Self, LoadError> {
+        Self::new_with_compression(cfg, true)
+    }
+
+    pub fn new_with_compression(cfg: &ChConfig, zstd_compression: bool) -> Result<Self, LoadError> {
+        let scheme = if cfg.secure { "https" } else { "http" };
+        let port = resolve_http_port(cfg.port, cfg.secure, cfg.http_port);
+        let host = cfg.host.trim();
+        let base_url = if host.contains(':') && !host.starts_with('[') {
+            format!("{scheme}://{host}/")
+        } else {
+            format!("{scheme}://{host}:{port}/")
+        };
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3600))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .build()
+        else {
+            return Err(LoadError::Client("failed to initialize async HTTP client".into()));
+        };
+        Ok(Self {
+            base_url,
+            user: cfg.user.clone(),
+            password: cfg.password.clone(),
+            zstd_compression,
+            client,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn url_with_query(&self, sql: &str, extra_params: &[(&str, &str)]) -> String {
+        let mut url = format!("{}?query={}", self.base_url, url_encode(sql));
+        for (k, v) in extra_params {
+            url.push('&');
+            url.push_str(k);
+            url.push('=');
+            url.push_str(&url_encode(v));
+        }
+        url
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = req.header("X-ClickHouse-User", &self.user);
+        match &self.password {
+            Some(pw) => req.header("X-ClickHouse-Key", pw),
+            None => req,
+        }
+    }
+
+    async fn check_response(
+        resp: reqwest::Response,
+        context: &str,
+    ) -> Result<reqwest::Response, LoadError> {
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LoadError::Client(format!(
+                "{context} (HTTP {}): {}",
+                status.as_u16(),
+                body.trim()
+            )));
+        }
+        Ok(resp)
+    }
+
+    pub async fn execute(&self, sql: &str) -> Result<(), LoadError> {
+        let url = format!("{}?wait_end_of_query=1", self.base_url);
+        let resp = self
+            .apply_auth(self.client.post(&url))
+            .body(sql.to_string())
+            .send()
+            .await
+            .map_err(|e| LoadError::Client(format!("async HTTP query failed: {e}")))?;
+        Self::check_response(resp, "ClickHouse async query failed").await?;
+        Ok(())
+    }
+
+    pub async fn query_scalar(&self, sql: &str) -> Result<String, LoadError> {
+        let resp = self
+            .apply_auth(self.client.post(&self.base_url))
+            .body(sql.to_string())
+            .send()
+            .await
+            .map_err(|e| LoadError::Client(format!("async HTTP scalar query failed: {e}")))?;
+        let resp = Self::check_response(resp, "ClickHouse async scalar query failed").await?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| LoadError::Client(format!("reading async scalar response failed: {e}")))?;
+        Ok(text.trim().to_string())
+    }
+
+    /// Execute a `SELECT ... FORMAT RowBinary` query asynchronously, negotiating Zstd
+    /// wire compression when enabled and transparently decompressing the returned bytes.
+    pub async fn query_bytes(&self, sql: &str) -> Result<Vec<u8>, LoadError> {
+        let url = if self.zstd_compression {
+            format!("{}?enable_http_compression=1", self.base_url)
+        } else {
+            self.base_url.clone()
+        };
+        let req = self.apply_auth(self.client.post(&url));
+        let req = if self.zstd_compression {
+            req.header("Accept-Encoding", "zstd")
+        } else {
+            req
+        };
+        let resp = req
+            .body(sql.to_string())
+            .send()
+            .await
+            .map_err(|e| LoadError::Client(format!("async HTTP binary query failed: {e}")))?;
+        let is_zstd = resp
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|enc| enc.eq_ignore_ascii_case("zstd"));
+        let resp = Self::check_response(resp, "ClickHouse async binary query failed").await?;
+        let raw = resp
+            .bytes()
+            .await
+            .map_err(|e| LoadError::Client(format!("reading async binary response failed: {e}")))?;
+        if is_zstd {
+            zstd::stream::decode_all(&raw[..])
+                .map_err(|e| LoadError::Client(format!("zstd response decode failed: {e}")))
+        } else {
+            Ok(raw.to_vec())
+        }
+    }
+
+    /// Stream an `INSERT INTO ... FORMAT RowBinary` payload asynchronously, automatically
+    /// applying Zstd level-1 wire compression (`Content-Encoding: zstd`) for payloads >= 4 KiB.
+    pub async fn insert_bytes(&self, sql: &str, payload: &[u8]) -> Result<(), LoadError> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let compress_body = self.zstd_compression && payload.len() >= ZSTD_INSERT_MIN_BYTES;
+        let url = if compress_body {
+            self.url_with_query(
+                sql,
+                &[
+                    ("wait_end_of_query", "1"),
+                    ("async_insert", "0"),
+                    ("enable_http_compression", "1"),
+                ],
+            )
+        } else {
+            self.url_with_query(
+                sql,
+                &[("wait_end_of_query", "1"), ("async_insert", "0")],
+            )
+        };
+        let mut req = self.apply_auth(self.client.post(&url));
+        if compress_body {
+            let compressed = zstd::stream::encode_all(payload, 1)
+                .map_err(|e| LoadError::Client(format!("zstd insert compression failed: {e}")))?;
+            req = req
+                .header("Content-Encoding", "zstd")
+                .body(compressed);
+        } else {
+            req = req.body(payload.to_vec());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| LoadError::Client(format!("async HTTP RowBinary insert failed: {e}")))?;
+        Self::check_response(resp, "ClickHouse async insert failed").await?;
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -660,5 +897,194 @@ mod tests {
 
         let _ = std::fs::remove_file(&ok_script);
         let _ = std::fs::remove_file(&fail_script);
+    }
+
+    #[tokio::test]
+    async fn zstd_wire_compression_and_async_http_driver_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            for idx in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let cloned = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(cloned);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                let mut content_enc = String::new();
+                let mut accept_enc = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        let vt = v.trim().to_string();
+                        if kl == "content-length" {
+                            content_len = vt.parse().unwrap_or(0);
+                        } else if kl == "content-encoding" {
+                            content_enc = vt;
+                        } else if kl == "accept-encoding" {
+                            accept_enc = vt;
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+
+                match idx {
+                    0 => {
+                        // Blocking Zstd insert (>= 4 KiB)
+                        assert_eq!(content_enc, "zstd");
+                        assert!(req_line.contains("enable_http_compression=1"));
+                        let decompressed = zstd::stream::decode_all(&body[..]).unwrap();
+                        assert_eq!(decompressed, vec![0x42u8; 8192]);
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                    }
+                    1 => {
+                        // Blocking Zstd query_stream
+                        assert_eq!(accept_enc, "zstd");
+                        let zbody = zstd::stream::encode_all(&b"zstd_stream_payload"[..], 1).unwrap();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            zbody.len()
+                        );
+                        stream.write_all(head.as_bytes()).unwrap();
+                        stream.write_all(&zbody).unwrap();
+                    }
+                    2 => {
+                        // Async execute
+                        assert_eq!(&body, b"CREATE DATABASE IF NOT EXISTS btc");
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                    }
+                    3 => {
+                        // Async query_scalar
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n840000\n")
+                            .unwrap();
+                    }
+                    4 => {
+                        // Async Zstd insert + Zstd query_bytes
+                        assert_eq!(content_enc, "zstd");
+                        let dec = zstd::stream::decode_all(&body[..]).unwrap();
+                        assert_eq!(dec.len(), 6000);
+                        let zresp = zstd::stream::encode_all(&b"async_rowbinary_ok"[..], 1).unwrap();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            zresp.len()
+                        );
+                        stream.write_all(head.as_bytes()).unwrap();
+                        stream.write_all(&zresp).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                stream.flush().unwrap();
+            }
+        });
+
+        let cfg = ChConfig {
+            host: "127.0.0.1".into(),
+            port,
+            http_port: Some(port),
+            user: "default".into(),
+            password: Some("secret".into()),
+            database: "btc".into(),
+            secure: false,
+        };
+
+        // Blocking Zstd roundtrip (`run_blocking` via `spawn_blocking` since we're inside tokio::test)
+        let cfg_b = cfg.clone();
+        tokio::task::spawn_blocking(move || {
+            let bdrv = NativeHttpDriver::new(&cfg_b).unwrap();
+            bdrv.insert_bytes("INSERT INTO btc.blocks FORMAT RowBinary", &vec![0x42u8; 8192])
+                .unwrap();
+            let mut r = bdrv.query_stream("SELECT * FROM btc.blocks FORMAT RowBinary").unwrap();
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+            assert_eq!(out, b"zstd_stream_payload");
+        })
+        .await
+        .unwrap();
+
+        // Async driver roundtrip
+        let adrv = AsyncHttpDriver::new(&cfg).unwrap();
+        assert!(adrv.base_url().contains(&port.to_string()));
+        adrv.execute("CREATE DATABASE IF NOT EXISTS btc").await.unwrap();
+        assert_eq!(adrv.query_scalar("SELECT max(height)").await.unwrap(), "840000");
+        adrv.insert_bytes("INSERT INTO btc.txs FORMAT RowBinary", &[])
+            .await
+            .unwrap();
+
+        // Server req #4 handles a Zstd compressed query or insert; let's send insert_bytes on a separate 1-shot mock for query_bytes too.
+        // Actually req #4 above expects `content_enc == "zstd"`, so call `insert_bytes` with 6000 bytes!
+        adrv.insert_bytes("INSERT INTO btc.txs FORMAT RowBinary", &vec![0x99u8; 6000])
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        // Also exercise `AsyncHttpDriver::query_bytes` (zstd + uncompressed + HTTP 500 error)
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener2.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                match idx {
+                    0 => {
+                        let zb = zstd::stream::encode_all(&[1u8, 2, 3, 4][..], 1).unwrap();
+                        let h = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            zb.len()
+                        );
+                        stream.write_all(h.as_bytes()).unwrap();
+                        stream.write_all(&zb).unwrap();
+                    }
+                    1 => {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nraw")
+                            .unwrap();
+                    }
+                    2 => {
+                        stream
+                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops")
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                stream.flush().unwrap();
+            }
+        });
+        let cfg2 = ChConfig {
+            host: format!("127.0.0.1:{port2}"),
+            port: port2,
+            http_port: Some(port2),
+            user: "default".into(),
+            password: None,
+            database: "btc".into(),
+            secure: false,
+        };
+        let adrv2 = AsyncHttpDriver::new(&cfg2).unwrap();
+        assert_eq!(adrv2.query_bytes("SELECT 1").await.unwrap(), vec![1, 2, 3, 4]);
+        let adrv2_plain = AsyncHttpDriver::new_with_compression(&cfg2, false).unwrap();
+        assert_eq!(adrv2_plain.query_bytes("SELECT 1").await.unwrap(), b"raw");
+        assert!(adrv2_plain.query_bytes("SELECT bad").await.is_err());
+        srv2.join().unwrap();
     }
 }

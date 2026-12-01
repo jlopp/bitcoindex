@@ -275,8 +275,43 @@ enum Cmd {
         #[arg(long)]
         flat_utxo: bool,
 
+        /// Concurrent partition worker count when `--use-rev-files` is set (`> 1` enables
+        /// zero-reorder parallel partition ingestion directly to Parquet or ClickHouse).
+        /// Defaults to `min(num_cpus, 8)` when `--use-rev-files` is active, or `1` to force
+        /// single-consumer ordered mode.
+        #[arg(long)]
+        partition_workers: Option<usize>,
+
         #[command(flatten)]
         ch: ChArgs,
+    },
+
+    /// Import a Bitcoin Core `dumptxoutset` (`UTXO\xff` v2) snapshot directly into
+    /// `UtxoStore` (RocksDB) or `FlatUtxoEngine` (`--flat-utxo`) so `bidx live` can
+    /// start immediately after a `--use-rev-files` bulk sync.
+    LoadUtxoSnapshot {
+        /// Path to the binary snapshot produced by `bitcoin-cli dumptxoutset <path>`.
+        #[arg(long)]
+        snapshot: PathBuf,
+        /// Target UTXO store directory (RocksDB by default, or `FlatUtxoEngine` with `--flat-utxo`).
+        #[arg(long)]
+        utxo: PathBuf,
+        /// Bitcoin Core blocks directory (used to verify `base_blockhash` and resolve its height
+        /// when `--base-height` is omitted).
+        #[arg(long)]
+        blocks_dir: Option<PathBuf>,
+        /// Path to `bitcoin.conf` (defaults to `~/.bitcoin/bitcoin.conf`).
+        #[arg(long)]
+        bitcoin_conf: Option<PathBuf>,
+        /// Optional explicit height of the snapshot's `base_blockhash` (skips scanning `blocks_dir`).
+        #[arg(long)]
+        base_height: Option<u32>,
+        /// Chain network (auto-detected from `blocks_dir` or `bitcoin.conf` if omitted).
+        #[arg(long, value_enum)]
+        network: Option<NetworkArg>,
+        /// Import into `FlatUtxoEngine` (64-shard Robin-Hood mmap table) instead of RocksDB.
+        #[arg(long)]
+        flat_utxo: bool,
     },
 
     /// Create ClickHouse schema (idempotent).
@@ -644,6 +679,7 @@ fn run(cli: Cli) -> Result<()> {
             use_rev_files,
             sharded_utxo,
             flat_utxo,
+            partition_workers,
             ch,
         } => {
             if stream_clickhouse && direct_clickhouse {
@@ -730,7 +766,70 @@ fn run(cli: Cli) -> Result<()> {
                 use_rev_files,
                 sharded_utxo,
                 flat_utxo,
+                partition_workers,
             })?;
+        }
+
+        Cmd::LoadUtxoSnapshot {
+            snapshot,
+            utxo,
+            blocks_dir,
+            bitcoin_conf,
+            base_height,
+            network,
+            flat_utxo,
+        } => {
+            let net_opt: Option<Network> = network.map(Into::into);
+            let params = resolve_bitcoin_params(
+                bitcoin_conf.as_deref(),
+                net_opt,
+                def_dir.as_deref(),
+                home.as_deref(),
+            )?;
+            let resolved_blocks = resolve_blocks_dir(blocks_dir, &params);
+            let detected_net = net_opt
+                .or_else(|| Network::detect_from_blocks_dir(&resolved_blocks))
+                .unwrap_or(params.network);
+            let resolve_height = |hash: &bidx_core::Hash32| -> Result<u32, String> {
+                if let Some(h) = base_height {
+                    return Ok(h);
+                }
+                let cache_path = resolved_blocks.join(".bidx-header-cache.bin");
+                let (idx, _) = bidx_parser::build_chain_index_cached(&resolved_blocks, &cache_path)
+                    .map_err(|e| format!("failed to build chain index from {}: {e}", resolved_blocks.display()))?;
+                idx.hash_to_height
+                    .get(hash)
+                    .copied()
+                    .ok_or_else(|| format!("snapshot base_blockhash {hash} not found in active chain"))
+            };
+            let stats = if flat_utxo {
+                let engine = bidx_store::FlatUtxoEngine::open(&utxo)
+                    .context("open FlatUtxoEngine for snapshot import")?;
+                bidx_store::load_snapshot_into_flat_utxo(
+                    &snapshot,
+                    &engine,
+                    Some(detected_net.magic_bytes()),
+                    resolve_height,
+                )
+                .context("import UTXO snapshot into FlatUtxoEngine")?
+            } else {
+                let planned = bidx_core::plan_memory_for_host();
+                let store = bidx_store::UtxoStore::open_planned_bulk(&utxo, &planned)
+                    .context("open RocksDB UtxoStore for snapshot import")?;
+                let st = bidx_store::load_snapshot_into_utxo_store(
+                    &snapshot,
+                    &store,
+                    Some(detected_net.magic_bytes()),
+                    resolve_height,
+                )
+                .context("import UTXO snapshot into UtxoStore")?;
+                store.finalize_bulk_load()?;
+                st
+            };
+            println!(
+                "imported {} UTXOs across {} txids at height {} ({})",
+                stats.coins_imported, stats.txids_seen, stats.base_height, stats.base_blockhash
+            );
         }
 
         Cmd::InitDb { ch } => {
@@ -1758,5 +1857,63 @@ mod tests {
             "--skip-preflight",
         ]);
         assert!(run(unreachable).is_err());
+    }
+
+    #[test]
+    fn load_utxo_snapshot_cli_subcommand_imports_into_rocksdb_and_flat() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bidx-cli-snap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let snap_path = tmp.join("snap.dat");
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend_from_slice(&[0xaa; 20]);
+        let tip = bidx_core::Hash32([0x55; 32]);
+        let raw = bidx_store::encode_snapshot_v2(
+            bidx_core::Network::Regtest.magic_bytes(),
+            &tip,
+            &[([0x11; 32], vec![(0, 10, true, 5_000_000_000, p2wpkh)])],
+        );
+        std::fs::write(&snap_path, &raw).unwrap();
+
+        let rocks_dir = tmp.join("rocks_utxo");
+        let c_rocks = cli(&[
+            "bidx",
+            "load-utxo-snapshot",
+            "--snapshot",
+            snap_path.to_str().unwrap(),
+            "--utxo",
+            rocks_dir.to_str().unwrap(),
+            "--base-height",
+            "10",
+            "--network",
+            "regtest",
+        ]);
+        run(c_rocks).expect("load-utxo-snapshot rocksdb");
+
+        let flat_dir = tmp.join("flat_utxo");
+        let c_flat = cli(&[
+            "bidx",
+            "load-utxo-snapshot",
+            "--snapshot",
+            snap_path.to_str().unwrap(),
+            "--utxo",
+            flat_dir.to_str().unwrap(),
+            "--base-height",
+            "10",
+            "--network",
+            "regtest",
+            "--flat-utxo",
+        ]);
+        run(c_flat).expect("load-utxo-snapshot flat");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

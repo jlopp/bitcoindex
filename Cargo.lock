@@ -435,7 +435,9 @@ dependencies = [
  "rayon",
  "reqwest",
  "thiserror",
+ "tokio",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
@@ -478,6 +480,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
@@ -486,6 +489,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "bidx-core",
+ "bidx-parser",
  "byteorder",
  "crossbeam-channel",
  "hex",

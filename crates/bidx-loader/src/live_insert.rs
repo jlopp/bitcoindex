@@ -267,6 +267,23 @@ impl LiveChWriter {
         Self::open_with_flush_threshold(cfg, client, capture_witness, BULK_PIPE_FLUSH_BYTES)
     }
 
+    /// Open bulk `RowBinary` insert pipes sharing an existing [`SharedTransport`]
+    /// (used by concurrent partition workers in `--use-rev-files --direct-clickhouse` mode).
+    pub fn open_bulk_transport(
+        cfg: &ChConfig,
+        transport: SharedTransport,
+        capture_witness: bool,
+    ) -> Result<Self, LoadError> {
+        Self::open_inner(
+            cfg,
+            PathBuf::new(),
+            Some(transport),
+            capture_witness,
+            false,
+            BULK_PIPE_FLUSH_BYTES,
+        )
+    }
+
     /// Open `RowBinary` insert pipes with an explicit per-table byte threshold
     /// for [`Self::flush_if_needed`].
     pub fn open_with_flush_threshold(

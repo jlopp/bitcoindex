@@ -284,7 +284,9 @@ impl SubscriptionBroker {
             .with_mempool(svc.mempool.as_deref())
             .with_node(svc.node.as_deref())
             .with_utxo(svc.utxo.as_deref())
-            .with_raw_chain(svc.raw_chain.as_deref());
+            .with_raw_chain(svc.raw_chain.as_deref())
+            .with_headers(svc.headers.as_deref())
+            .with_txid_cache(svc.txid_cache.as_deref());
 
         let computed = match el.batch_statuses(&subscribed_targets) {
             Ok(v) => v,
@@ -375,7 +377,9 @@ pub fn process_session_message(
             .with_mempool(svc.mempool.as_deref())
             .with_node(svc.node.as_deref())
             .with_utxo(svc.utxo.as_deref())
-            .with_raw_chain(svc.raw_chain.as_deref());
+            .with_raw_chain(svc.raw_chain.as_deref())
+            .with_headers(svc.headers.as_deref())
+            .with_txid_cache(svc.txid_cache.as_deref());
         let outcomes = el.handle_batch_items(batch);
         let mut responses = Vec::with_capacity(outcomes.len());
         for (id_opt, res) in outcomes {
@@ -446,7 +450,9 @@ fn dispatch_single(
         .with_mempool(svc.mempool.as_deref())
         .with_node(svc.node.as_deref())
         .with_utxo(svc.utxo.as_deref())
-        .with_raw_chain(svc.raw_chain.as_deref());
+        .with_raw_chain(svc.raw_chain.as_deref())
+        .with_headers(svc.headers.as_deref())
+        .with_txid_cache(svc.txid_cache.as_deref());
 
     let result = match method {
         "blockchain.headers.subscribe" => match el.headers_subscribe() {
@@ -474,6 +480,15 @@ fn dispatch_single(
         },
         "blockchain.scripthash.unsubscribe" => match Electrum::parse_scripthash_param(params) {
             Ok((sh_wire, _)) => Ok(json!(broker.unsubscribe_scripthash(client_id, &sh_wire))),
+            Err(e) => Err(e),
+        },
+        "blockchain.transaction.broadcast" => match el.transaction_broadcast_with_update(params) {
+            Ok((val, upd_opt)) => {
+                if let Some(upd) = &upd_opt {
+                    svc.apply_mempool_update(upd);
+                }
+                Ok(val)
+            }
             Err(e) => Err(e),
         },
         other => el.handle(other, params),

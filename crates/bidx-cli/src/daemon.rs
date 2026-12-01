@@ -306,6 +306,7 @@ where
                         use_rev_files: false,
                         sharded_utxo: true,
                         flat_utxo: false,
+                        partition_workers: None,
                     };
                     run_parse(parse_cfg).context("bulk parse phase failed")?;
 
@@ -354,6 +355,19 @@ where
         .raw_chain
         .clone()
         .or_else(|| Some(Arc::new(bidx_serve::raw_chain::RawChainReader::open(&cfg.blocks_dir))));
+    let headers_table = base_svc
+        .headers
+        .clone()
+        .unwrap_or_else(|| Arc::new(bidx_serve::headers_table::DenseHeaderTable::new()));
+    let _ = headers_table.sync_from_store(&base_svc.store);
+    let txid_cache = base_svc
+        .txid_cache
+        .clone()
+        .unwrap_or_else(|| Arc::new(bidx_serve::headers_table::BlockTxidCache::default()));
+    let broker = Arc::new(SubscriptionBroker::new(
+        cfg.serve_cfg.electrum_server.max_clients,
+        cfg.serve_cfg.electrum_server.max_subs_per_client,
+    ));
     let service = Arc::new(
         Service::new(
             base_svc.store.clone(),
@@ -364,7 +378,10 @@ where
         .with_mempool(Some(mempool.clone()))
         .with_node(Some(serve_node))
         .with_utxo(Some(utxo_lookup))
-        .with_raw_chain(raw_chain),
+        .with_raw_chain(raw_chain)
+        .with_headers(Some(headers_table))
+        .with_txid_cache(Some(txid_cache))
+        .with_broker(Some(broker.clone())),
     );
     service.refresh_health();
 
@@ -409,10 +426,6 @@ where
         }));
     }
 
-    let broker = Arc::new(SubscriptionBroker::new(
-        cfg.serve_cfg.electrum_server.max_clients,
-        cfg.serve_cfg.electrum_server.max_subs_per_client,
-    ));
     let electrum_handle = spawn_electrum_listeners(service.clone(), broker.clone(), stop.clone())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -730,6 +743,7 @@ fn try_apply_raw_block_and_notify(
                 ch_writer,
                 seen_addresses,
                 mempool,
+                service,
                 network,
                 &mut touched_scripthashes,
                 &mut latest_tip_hdr,
@@ -757,6 +771,7 @@ fn persist_applied_block(
     ch_writer: &mut LiveChWriter,
     seen_addresses: &mut rustc_hash::FxHashSet<(u8, [u8; 32])>,
     mempool: &Mempool,
+    service: &Service,
     network: Network,
     touched_scripthashes: &mut rustc_hash::FxHashSet<[u8; 32]>,
     latest_tip_hdr: &mut Option<(u32, String)>,
@@ -785,6 +800,12 @@ fn persist_applied_block(
     loader.record_sync_watermark(height, hash.as_bytes())?;
 
     let confirmed_txids: Vec<[u8; 32]> = b.txs.iter().map(|t| t.txid).collect();
+    if let Some(ht) = &service.headers {
+        ht.push_core_block_row(&b.block_row);
+    }
+    if let Some(tc) = &service.txid_cache {
+        tc.put(height, Arc::from(confirmed_txids.clone()));
+    }
     let mp_upd = mempool.remove_confirmed_block(&confirmed_txids);
     touched_scripthashes.extend(mp_upd.touched_scripthashes);
     for sh in collect_block_scripthashes(b) {
@@ -858,6 +879,7 @@ fn catch_up_blocks_and_notify(
                         ch_writer,
                         seen_addresses,
                         mempool,
+                        service,
                         network,
                         &mut touched_scripthashes,
                         &mut latest_tip_hdr,
@@ -869,6 +891,12 @@ fn catch_up_blocks_and_notify(
             TrackerEvent::Disconnected { height, .. } => {
                 block_mutated = true;
                 seen_addresses.clear();
+                if let Some(ht) = &service.headers {
+                    ht.retract_from(height);
+                }
+                if let Some(tc) = &service.txid_cache {
+                    tc.retract_from(height);
+                }
                 if let Err(e) = loader.retract_from(height) {
                     io_err = Some(e.into());
                 }

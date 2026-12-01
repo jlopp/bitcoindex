@@ -2814,6 +2814,23 @@ impl UtxoStore {
         self.get_raw_key(&key)
     }
 
+    /// Write a batch of UTXO outpoint entries directly into RocksDB (`CF_UTXO`)
+    /// without WAL sync (used for bulk snapshot imports such as `dumptxoutset`).
+    pub fn write_utxo_batch(&self, entries: &[([u8; 36], UtxoValue)]) -> Result<(), UtxoError> {
+        self.sync_bg_writer()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::default();
+        for (key, val) in entries {
+            batch.put(*key, val.encode());
+        }
+        let mut wo = rocksdb::WriteOptions::default();
+        wo.disable_wal(true);
+        self.db.write_opt(batch, &wo)?;
+        Ok(())
+    }
+
     /// Point lookup of a 36-byte outpoint key directly from RocksDB (`CF_UTXO`).
     pub(crate) fn get_raw_key(&self, key: &[u8; 36]) -> Result<Option<UtxoValue>, UtxoError> {
         self.sync_bg_writer()?;

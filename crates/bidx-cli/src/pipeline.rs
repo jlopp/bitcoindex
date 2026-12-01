@@ -192,6 +192,10 @@ pub struct ParseConfig {
     /// Use the custom pure-Rust 64-shard Robin-Hood mmap UTXO engine ([`FlatUtxoEngine`],
     /// Project 10) with zero RocksDB LSM overhead.
     pub flat_utxo: bool,
+    /// Optional concurrent partition worker count for zero-reorder parallel ingestion
+    /// when `--use-rev-files` is enabled (`None` auto-selects `min(num_cpus, 8)`, `Some(1)`
+    /// forces single-consumer ordered mode).
+    pub partition_workers: Option<usize>,
 }
 
 /// Strategy for resolving spent inputs (`spent_*` + `fee`) in `consume_ordered`.
@@ -472,6 +476,37 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         capture_witness: cfg.capture_witness,
         ..SinkConfig::default()
     };
+
+    // Project 12: Zero-reorder parallel partitioned ingestion when `--use-rev-files`
+    // is active and multiple partitions exist (`partition_workers > 1`). Each Rayon
+    // partition worker processes a disjoint `[p_start .. p_end)` height range in order,
+    // resolving spends from `rev*.dat` and writing its own `part-NNNNN.parquet` or
+    // independent `LiveChWriter` stream with zero `BTreeMap` reorder buffer and zero
+    // single-consumer bottleneck!
+    let blocks_per_part = cfg.blocks_per_part.max(1);
+    let first_part = start / blocks_per_part;
+    let last_part = (end - 1) / blocks_per_part;
+    let num_parts = (last_part - first_part + 1) as usize;
+    let resolved_part_workers = cfg.partition_workers.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4)
+    });
+    if cfg.use_rev_files && resolved_part_workers > 1 && num_parts > 1 {
+        return run_parse_parallel_partitions(
+            cfg,
+            index,
+            start,
+            end,
+            total_bytes,
+            network,
+            disk_cfg,
+            planned,
+            sink_cfg,
+            resolved_part_workers.min(num_parts),
+        );
+    }
+
     let start_part = start / cfg.blocks_per_part;
     let (sink_backend, mut ch_part_handle, mut ch_direct_finalize) = match cfg
         .stream_clickhouse
@@ -875,6 +910,324 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     progress.finish_with_message("parse complete");
     println!("parsed {} blocks", parsed.load(Ordering::Relaxed));
     println!("missing utxos: {}", missing_utxos.load(Ordering::Relaxed));
+    let skipped = orphans_skipped.load(Ordering::Relaxed);
+    if skipped > 0 {
+        println!("skipped {} orphaned (stale) blocks", skipped);
+    }
+    Ok(())
+}
+
+/// Parallel partitioned `--use-rev-files` ingestion (Project 12):
+/// eliminates the ordered consumer and reorder buffer completely by assigning
+/// disjoint `[p_start .. p_end)` height partitions (`part_id`) across concurrent
+/// Rayon workers, each writing its own `ParquetSink` or `LiveChWriter` directly.
+#[allow(clippy::too_many_arguments)]
+fn run_parse_parallel_partitions(
+    mut cfg: ParseConfig,
+    index: Arc<bidx_core::ChainIndex>,
+    start: u32,
+    end: u32,
+    total_bytes: u64,
+    network: bidx_core::Network,
+    disk_cfg: DiskGuardConfig,
+    planned: bidx_core::MemoryPlan,
+    sink_cfg: SinkConfig,
+    part_workers: usize,
+) -> Result<()> {
+    let blocks_per_part = cfg.blocks_per_part.max(1);
+    let first_part = start / blocks_per_part;
+    let last_part = (end - 1) / blocks_per_part;
+    let parts: Vec<u32> = (first_part..=last_part).collect();
+
+    let rev_idx = Arc::new(
+        build_rev_height_index(&cfg.blocks_dir, index.as_ref())
+            .context("build rev*.dat height index")?,
+    );
+    let file_cache = ThreadFileCache::with_capacity_and_hints(
+        &cfg.blocks_dir,
+        planned.file_cache_files.max(part_workers * 2),
+        &index.file_data_end,
+    );
+    let rev_cache = ThreadRevCache::new(
+        &cfg.blocks_dir,
+        planned.file_cache_files.max(part_workers * 2),
+    );
+    let watchdog = Arc::new(crate::bench::OomWatchdog::start(planned.ceiling_kb));
+    let recorder = Arc::new(DiskRecorder::new(disk_cfg));
+
+    info!(
+        part_workers,
+        num_parts = parts.len(),
+        blocks_per_part,
+        "starting zero-reorder parallel partition ingestion (--use-rev-files)"
+    );
+
+    enum PartSinkSpec {
+        ParquetOnly,
+        ParquetStream { part_tx: Sender<u32> },
+        DirectCh { loader: bidx_loader::ChLoader },
+    }
+
+    let (part_sink_spec, mut ch_part_handle, mut ch_direct_finalize) =
+        match cfg.stream_clickhouse.take() {
+            Some(stream_ch) => {
+                stream_ch
+                    .loader
+                    .begin_streaming_load()
+                    .context("prepare ClickHouse for parallel partition streaming load")?;
+                match stream_ch.mode {
+                    StreamChMode::DirectRowBinary => {
+                        let loader_clone = stream_ch.loader.clone();
+                        (
+                            PartSinkSpec::DirectCh {
+                                loader: loader_clone,
+                            },
+                            None,
+                            Some((stream_ch.loader, stream_ch.profile)),
+                        )
+                    }
+                    StreamChMode::ParquetServerFile {
+                        unlink_loaded_parts,
+                    }
+                    | StreamChMode::ParquetUpload {
+                        unlink_loaded_parts,
+                    } => {
+                        let load_mode = match stream_ch.mode {
+                            StreamChMode::ParquetUpload { .. } => bidx_loader::LoadMode::Upload,
+                            _ => bidx_loader::LoadMode::ServerFile,
+                        };
+                        let (ptx, prx) = bounded::<u32>(PART_CHANNEL_DEPTH.max(part_workers * 2));
+                        let ch_out = cfg.out.clone();
+                        let ch_wit = cfg.capture_witness;
+                        let handle = std::thread::spawn(
+                            move || -> Result<(bidx_loader::ChLoader, bidx_loader::schema::IndexProfile)> {
+                                while let Ok(done_part) = prx.recv() {
+                                    stream_ch
+                                        .loader
+                                        .load_part(
+                                            &ch_out,
+                                            done_part,
+                                            ch_wit,
+                                            load_mode,
+                                            unlink_loaded_parts,
+                                        )
+                                        .with_context(|| {
+                                            format!(
+                                                "ClickHouse load of part {done_part:05} failed"
+                                            )
+                                        })?;
+                                }
+                                Ok((stream_ch.loader, stream_ch.profile))
+                            },
+                        );
+                        (
+                            PartSinkSpec::ParquetStream { part_tx: ptx },
+                            Some(handle),
+                            None,
+                        )
+                    }
+                }
+            }
+            None => (PartSinkSpec::ParquetOnly, None, None),
+        };
+
+    let progress = ProgressBar::new(total_bytes);
+    progress.set_style(
+        ProgressStyle::with_template(
+            "{spinner} [{elapsed_precise}] {bar:40} {bytes}/{total_bytes} ({binary_bytes_per_sec}, ETA {eta}) {msg}",
+        )
+        .unwrap(),
+    );
+
+    let parsed = AtomicU64::new(0);
+    let orphans_skipped = AtomicU64::new(0);
+    let parse_opts = bidx_parser::ParseOptions {
+        capture_witness: cfg.capture_witness,
+    };
+    let orphan_blocks = cfg.orphan_blocks.clone();
+    let out_dir = cfg.out.clone();
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.threads.unwrap_or(part_workers))
+        .build()?;
+
+    let part_res: Result<()> = pool.install(|| {
+        parts.par_iter().try_for_each(|&part_id| -> Result<()> {
+            let p_start = (part_id * blocks_per_part).max(start);
+            let p_end = ((part_id + 1).saturating_mul(blocks_per_part)).min(end);
+            let mut block = FullBlock::default();
+            let mut part_bytes = 0u64;
+            let mut part_parsed = 0u64;
+
+            enum ActivePartSink {
+                Parquet(ParquetSink, Option<Sender<u32>>),
+                Direct(bidx_loader::live_insert::LiveChWriter),
+            }
+
+            let mut active_sink = match &part_sink_spec {
+                PartSinkSpec::ParquetOnly => {
+                    ActivePartSink::Parquet(ParquetSink::create(&out_dir, part_id, sink_cfg)?, None)
+                }
+                PartSinkSpec::ParquetStream { part_tx } => ActivePartSink::Parquet(
+                    ParquetSink::create(&out_dir, part_id, sink_cfg)?,
+                    Some(part_tx.clone()),
+                ),
+                PartSinkSpec::DirectCh { loader } => {
+                    let client_path = loader.client_path();
+                    let writer = if client_path.as_os_str().is_empty() {
+                        bidx_loader::live_insert::LiveChWriter::open_bulk_transport(
+                            &loader.cfg,
+                            loader.transport(),
+                            cfg.capture_witness,
+                        )
+                        .context("open shared-transport ClickHouse RowBinary bulk pipe")?
+                    } else {
+                        bidx_loader::live_insert::LiveChWriter::open_bulk(
+                            &loader.cfg,
+                            client_path,
+                            cfg.capture_witness,
+                        )
+                        .context("open CLI ClickHouse RowBinary bulk pipe")?
+                    };
+                    ActivePartSink::Direct(writer)
+                }
+            };
+
+            for h in p_start..p_end {
+                if watchdog.is_tripped() {
+                    return Err(watchdog.tripped_error());
+                }
+                let hash = index.block_hashes[h as usize];
+                if let Some(orphans) = &orphan_blocks {
+                    if orphans.contains(&hash) {
+                        orphans_skipped.fetch_add(1, Ordering::Relaxed);
+                        progress.inc(index.block_data_bytes(h));
+                        let _ = recorder.on_block_applied(h)?;
+                        continue;
+                    }
+                }
+
+                let loc = &index.by_height[h as usize];
+                let bytes = file_cache.block_bytes(loc)?;
+                let mut header_raw = [0u8; 80];
+                header_raw.copy_from_slice(&bytes[..80]);
+                let header = bidx_core::BlockHeader::parse(&header_raw);
+                block.clear_keep_capacity();
+                parse_block_full_into(&bytes, h, hash, &header, parse_opts, &mut block)?;
+                block.block_row.blk_file_id = loc.file_id;
+                block.block_row.blk_data_offset = loc.data_offset();
+                drop(bytes);
+
+                resolve_block_from_rev(h, &header.prev_hash, &mut block, &rev_cache, &rev_idx)?;
+
+                if index.is_last_height_in_file(h, loc.file_id) {
+                    file_cache.evict_file(loc.file_id);
+                    rev_cache.evict_file(loc.file_id);
+                }
+
+                part_bytes += block.block_row.size as u64;
+                part_parsed += 1;
+
+                match &mut active_sink {
+                    ActivePartSink::Parquet(sink, _) => {
+                        sink.push_block_rows(
+                            &block.block_row,
+                            &block.txs,
+                            &block.inputs,
+                            &block.outputs,
+                            &block.witnesses,
+                        )?;
+                    }
+                    ActivePartSink::Direct(writer) => {
+                        writer.write_block(&block.block_row);
+                        for r in &block.txs {
+                            writer.write_tx(r);
+                        }
+                        for r in &block.inputs {
+                            writer.write_input(r);
+                        }
+                        for r in &block.outputs {
+                            writer.write_output(r);
+                        }
+                        for r in &block.witnesses {
+                            writer.write_witness(r);
+                        }
+                        writer
+                            .flush_if_needed()
+                            .context("ClickHouse parallel RowBinary write failed")?;
+                    }
+                }
+                let _ = recorder.on_block_applied(h)?;
+            }
+
+            match active_sink {
+                ActivePartSink::Parquet(sink, part_tx) => {
+                    sink.finish()?;
+                    if let Some(tx) = part_tx {
+                        tx.send(part_id).map_err(|_| {
+                            anyhow::anyhow!("ClickHouse streaming loader stopped early")
+                        })?;
+                    }
+                }
+                ActivePartSink::Direct(writer) => {
+                    writer
+                        .finish()
+                        .context("ClickHouse parallel RowBinary finish failed")?;
+                }
+            }
+
+            parsed.fetch_add(part_parsed, Ordering::Relaxed);
+            progress.inc(part_bytes);
+            Ok(())
+        })
+    });
+
+    // Drop `part_sink_spec` so any `part_tx` sender closes before joining `ch_part_handle`.
+    drop(part_sink_spec);
+
+    if let Err(worker_err) = part_res {
+        let mut root = worker_err;
+        if let Some(h) = ch_part_handle.take() {
+            if let Ok(Err(ch_err)) = h.join() {
+                root = ch_err;
+            }
+        }
+        return Err(root);
+    }
+
+    let ch_finalize = if let Some(h) = ch_part_handle.take() {
+        Some(
+            h.join()
+                .map_err(|_| anyhow::anyhow!("ClickHouse streaming loader panicked"))??,
+        )
+    } else {
+        ch_direct_finalize.take()
+    };
+
+    if let Some((loader, profile)) = ch_finalize {
+        loader
+            .finish_streaming_load_with(bidx_loader::BulkLoadOptions {
+                profile,
+                skip_utxos_by_address: false,
+                skip_scripthash_map: true,
+            })
+            .context("finalize ClickHouse derived indexes and views")?;
+        let (addr_n, sh_n) = loader
+            .rebuild_address_and_scripthash_par(
+                |ty, hash| bidx_serve::address::render_address(network, ty, hash),
+                bidx_serve::address::scripthash_of,
+            )
+            .context("rebuild address_prefix and scripthash_map")?;
+        info!(
+            address_prefix_rows = addr_n,
+            scripthash_map_rows = sh_n,
+            "rebuilt address_prefix and scripthash_map in fused binary pass"
+        );
+    }
+
+    progress.finish_with_message("parallel partition parse complete");
+    println!("parsed {} blocks", parsed.load(Ordering::Relaxed));
+    println!("missing utxos: 0");
     let skipped = orphans_skipped.load(Ordering::Relaxed);
     if skipped > 0 {
         println!("skipped {} orphaned (stale) blocks", skipped);
@@ -2274,6 +2627,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .expect("run_parse");
@@ -2356,6 +2710,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .expect("run_parse with witness capture");
@@ -2409,6 +2764,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .expect("run_parse without witness capture");
@@ -2451,6 +2807,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .err()
@@ -2499,6 +2856,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -2532,6 +2890,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .expect("skip_preflight run should succeed");
@@ -3573,6 +3932,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("run_parse with orphan skip");
@@ -3639,6 +3999,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .expect("run_parse without rpc");
@@ -3682,6 +4043,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .err()
@@ -3747,6 +4109,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: Some(Box::new(TipsFailRpc { node_tip: 1 })),
         })
         .expect("orphan fetch failure must be non-fatal");
@@ -3830,6 +4193,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: Some(Box::new(NoTipsRpc)),
         })
         .expect("run_parse with auto-detected network and default checkpoint path");
@@ -3879,6 +4243,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("orphan at final height must finish cleanly");
@@ -3969,6 +4334,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: Some(Box::new(NoOrphanRpc { node_tip: 2 })),
         })
         .expect("run_parse with no orphans");
@@ -4039,6 +4405,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .expect("run_parse with a spend");
@@ -4150,6 +4517,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .expect("streaming parse to ClickHouse");
@@ -4228,6 +4596,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .expect("direct RowBinary parse to ClickHouse");
@@ -4289,6 +4658,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .is_err());
@@ -4333,6 +4703,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4383,6 +4754,7 @@ mod tests {
                 use_rev_files: false,
                 sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
                 rpc_transport: None,
             })
             .unwrap_err();
@@ -4433,6 +4805,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4476,6 +4849,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4519,6 +4893,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4564,6 +4939,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4711,6 +5087,7 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5075,6 +5452,7 @@ mod tests {
             use_rev_files: true,
             sharded_utxo: true,
             flat_utxo: false,
+            partition_workers: None,
         });
         assert!(conflict.is_err());
 
@@ -5128,6 +5506,7 @@ mod tests {
             use_rev_files: true,
             sharded_utxo: false,
             flat_utxo: false,
+            partition_workers: None,
         })
         .expect("use_rev_files direct parse");
 
@@ -5161,8 +5540,90 @@ mod tests {
             use_rev_files: false,
             sharded_utxo: true,
             flat_utxo: false,
+            partition_workers: None,
         })
         .expect("sharded_utxo direct parse");
+
+        // 3b) Project 12: `--use-rev-files` parallel partition workers (`blocks_per_part = 1`,
+        //     `partition_workers = Some(3)` across 3 partitions) for both Parquet & DirectRowBinary!
+        let par_parquet_out = dir.join("out_par_partitions");
+        run_parse(ParseConfig {
+            blocks_dir: blocks_dir.clone(),
+            out: par_parquet_out.clone(),
+            utxo: PathBuf::new(),
+            start: 0,
+            end: None,
+            blocks_per_part: 1, // 3 blocks -> 3 independent parallel partitions (part 0, 1, 2)
+            threads: Some(3),
+            rpc_url: None,
+            rpc_cookie: None,
+            skip_disk_check: true,
+            skip_preflight: true,
+            checkpoint_file: Some(dir.join("ckpts_par_parquet.txt")),
+            network: Some(bidx_core::Network::Mainnet),
+            orphan_blocks: None,
+            rpc_transport: None,
+            capture_witness: true,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
+            stats_interval: 0,
+            stream_clickhouse: None,
+            use_rev_files: true,
+            sharded_utxo: false,
+            flat_utxo: false,
+            partition_workers: Some(3),
+        })
+        .expect("parallel partition parquet parse");
+
+        for part_idx in 0..3 {
+            assert!(
+                par_parquet_out
+                    .join("blocks")
+                    .join(format!("part-{part_idx:05}.parquet"))
+                    .is_file(),
+                "expected part-{part_idx:05}.parquet from parallel partition worker"
+            );
+        }
+
+        // Parallel partition DirectRowBinary mode
+        let ch_loader_par = bidx_loader::ChLoader::with_client(
+            bidx_loader::ChConfig {
+                database: "btc".into(),
+                ..bidx_loader::ChConfig::default()
+            },
+            ch_script.clone(),
+        );
+        run_parse(ParseConfig {
+            blocks_dir: blocks_dir.clone(),
+            out: PathBuf::new(),
+            utxo: PathBuf::new(),
+            start: 0,
+            end: None,
+            blocks_per_part: 1,
+            threads: Some(2),
+            rpc_url: None,
+            rpc_cookie: None,
+            skip_disk_check: true,
+            skip_preflight: true,
+            checkpoint_file: Some(dir.join("ckpts_par_ch.txt")),
+            network: Some(bidx_core::Network::Mainnet),
+            orphan_blocks: None,
+            rpc_transport: None,
+            capture_witness: false,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
+            stats_interval: 0,
+            stream_clickhouse: Some(StreamClickHouseConfig {
+                loader: ch_loader_par,
+                mode: StreamChMode::DirectRowBinary,
+                profile: bidx_loader::schema::IndexProfile::Serving,
+            }),
+            use_rev_files: true,
+            sharded_utxo: false,
+            flat_utxo: false,
+            partition_workers: Some(2),
+        })
+        .expect("parallel partition DirectRowBinary parse");
 
         // 4) Unit-test `resolve_block_from_rev` error branches: missing rev entry & bad checksum.
         let mut fake_blk = synthetic_full_block(1);

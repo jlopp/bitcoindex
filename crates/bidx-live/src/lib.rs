@@ -19,6 +19,7 @@ pub use mempool::{
     MempoolInfo, MempoolInput, MempoolOutput, MempoolPrevout, MempoolSpend, MempoolTx,
     MempoolUpdate, MempoolUtxo, PrevoutLookup, RecentMempoolTx, FEE_TARGETS, MIN_RELAY_FEE_SAT_VB,
 };
+pub use bidx_store::{UtxoError, UtxoValue};
 pub use node::{BlockchainInfo, NodeClient, RpcConfig, RpcError, RpcTransport, ZmqNotification};
 pub use tracker::{LiveTracker, TrackerConfig, TrackerEvent};
 pub use zmqsub::{

@@ -276,8 +276,8 @@ impl ShardedUtxoEngine {
             let block_base = ord;
             let mut max_tx_idx = 0u32;
             for out in wb.outputs.iter() {
-                if out.value_sat == 0 && out.script_type == bidx_core::ScriptType::OpReturn as u8 {
-                    // Provably unspendable OP_RETURN zero-value output: skip UTXO insertion!
+                if out.script_type == bidx_core::ScriptType::OpReturn as u8 {
+                    // Provably unspendable OP_RETURN output (even when burned sats > 0): skip UTXO insertion!
                     continue;
                 }
                 let tx_i = out.tx_index as u32;
@@ -550,12 +550,20 @@ mod tests {
                 address_hash: [0x11; 32],
                 ..OutputRow::default()
             },
-            // Zero-sat OP_RETURN (skipped completely)
+            // Zero-sat and burned (>0 sat) OP_RETURN outputs (both skipped completely)
             OutputRow {
                 height: 0,
                 tx_index: 0,
                 output_index: 1,
                 value_sat: 0,
+                script_type: ScriptType::OpReturn as u8,
+                ..OutputRow::default()
+            },
+            OutputRow {
+                height: 0,
+                tx_index: 0,
+                output_index: 3,
+                value_sat: 777,
                 script_type: ScriptType::OpReturn as u8,
                 ..OutputRow::default()
             },
@@ -661,7 +669,7 @@ mod tests {
         assert_eq!(b1_ins[1].spent_value_sat, 5_000_000_000);
         assert_eq!(b1_txs[1].fee, 200_000_000);
         assert_eq!(b1_row.total_fee, 200_000_000);
-        assert_eq!(b0_row.coinbase_value, 5_000_000_000);
+        assert_eq!(b0_row.coinbase_value, 5_000_000_777);
         assert_eq!(
             engine.get_tip().unwrap(),
             Some(TipState {

@@ -146,12 +146,35 @@ impl ChHttpTransport {
             .client
             .post(url)
             .header("X-ClickHouse-User", &self.user)
-            .query(&[("database", self.database.as_str())])
+            .header("Accept-Encoding", "zstd")
+            .query(&[
+                ("database", self.database.as_str()),
+                ("enable_http_compression", "1"),
+            ])
             .body(format!("{sql} {format_suffix}"));
         if let Some(pw) = &self.password {
             req = req.header("X-ClickHouse-Key", pw);
         }
         req.send()
+    }
+
+    fn decode_response_bytes(resp: reqwest::blocking::Response) -> Result<(u16, Vec<u8>), StoreError> {
+        let status = resp.status().as_u16();
+        let is_zstd = resp
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|enc| enc.eq_ignore_ascii_case("zstd"));
+        let raw = resp
+            .bytes()
+            .map_err(|e| StoreError::Transport(e.to_string()))?;
+        let out = if is_zstd {
+            zstd::stream::decode_all(&raw[..])
+                .map_err(|e| StoreError::Transport(format!("zstd decode failed: {e}")))?
+        } else {
+            raw.to_vec()
+        };
+        Ok((status, out))
     }
 
     fn execute_with_failover(
@@ -244,12 +267,10 @@ fn endpoint_url(scheme: &str, host: &str, default_port: u16) -> String {
 impl Transport for ChHttpTransport {
     fn query(&self, sql: &str) -> Result<String, StoreError> {
         let resp = self.execute_with_failover(sql, "FORMAT JSON")?;
-        let status = resp.status();
-        let body = match resp.text() {
-            Ok(b) => b,
-            Err(e) => return Err(StoreError::Transport(e.to_string())),
-        };
-        if !status.is_success() {
+        let (status, bytes) = Self::decode_response_bytes(resp)?;
+        let body = String::from_utf8(bytes)
+            .map_err(|e| StoreError::Transport(format!("invalid UTF-8 JSON response: {e}")))?;
+        if !(200..300).contains(&status) {
             return Err(StoreError::Transport(format!("HTTP {status}: {body}")));
         }
         Ok(body)
@@ -257,20 +278,260 @@ impl Transport for ChHttpTransport {
 
     fn query_row_binary(&self, sql: &str) -> Result<Vec<u8>, StoreError> {
         let resp = self.execute_with_failover(sql, "FORMAT RowBinary")?;
-        let status = resp.status();
-        let bytes = match resp.bytes() {
-            Ok(b) => b,
-            Err(e) => return Err(StoreError::Transport(e.to_string())),
-        };
-        if !status.is_success() {
+        let (status, bytes) = Self::decode_response_bytes(resp)?;
+        if !(200..300).contains(&status) {
             let msg = String::from_utf8_lossy(&bytes);
             return Err(StoreError::Transport(format!("HTTP {status}: {msg}")));
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     fn supports_row_binary(&self) -> bool {
         true
+    }
+}
+
+/// Default speculative hedge delay (`15 ms`): if the primary ClickHouse replica
+/// has not answered within `hedge_delay`, a speculative read is launched on the
+/// next healthy replica and the fastest response wins (cancelling the slower leg).
+pub const DEFAULT_HEDGE_DELAY_MS: u64 = 15;
+
+/// Non-blocking async ClickHouse HTTP transport with Zstd wire compression,
+/// automatic replica failover, and speculative hedged replica reads (Project 13).
+pub struct AsyncChHttpTransport {
+    endpoints: Vec<Endpoint>,
+    next: AtomicUsize,
+    epoch: Instant,
+    user: String,
+    password: Option<String>,
+    database: String,
+    timeout_secs: u64,
+    hedge_delay: std::time::Duration,
+    client: reqwest::Client,
+    sf_json: crate::singleflight::AsyncSingleflight<String, String, StoreError>,
+    sf_bin: crate::singleflight::AsyncSingleflight<String, Vec<u8>, StoreError>,
+}
+
+impl AsyncChHttpTransport {
+    pub fn with_endpoints(
+        scheme: &str,
+        hosts: &[&str],
+        port: u16,
+        user: &str,
+        password: Option<String>,
+        database: &str,
+        timeout_secs: u64,
+        hedge_delay_ms: u64,
+    ) -> Result<Self, StoreError> {
+        if hosts.is_empty() {
+            return Err(StoreError::Transport("clickhouse.host is empty".into()));
+        }
+        if !matches!(scheme, "http" | "https") {
+            return Err(StoreError::Transport(format!(
+                "unsupported scheme '{scheme}'"
+            )));
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .tcp_nodelay(true)
+            .build()
+        else {
+            return Err(StoreError::Transport("failed to build async HTTP client".into()));
+        };
+        let endpoints = hosts
+            .iter()
+            .map(|h| Endpoint {
+                url: endpoint_url(scheme, h, port),
+                down_until_ms: AtomicU64::new(0),
+            })
+            .collect();
+        Ok(Self {
+            endpoints,
+            next: AtomicUsize::new(0),
+            epoch: Instant::now(),
+            user: user.to_string(),
+            password,
+            database: database.to_string(),
+            timeout_secs,
+            hedge_delay: std::time::Duration::from_millis(hedge_delay_ms),
+            client,
+            sf_json: crate::singleflight::AsyncSingleflight::new(),
+            sf_bin: crate::singleflight::AsyncSingleflight::new(),
+        })
+    }
+
+    pub fn endpoint_urls(&self) -> Vec<&str> {
+        self.endpoints.iter().map(|e| e.url.as_str()).collect()
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    async fn send_once(&self, idx: usize, sql: &str, format_suffix: &str) -> Result<Vec<u8>, StoreError> {
+        let ep = &self.endpoints[idx];
+        let mut req = self
+            .client
+            .post(&ep.url)
+            .header("X-ClickHouse-User", &self.user)
+            .header("Accept-Encoding", "zstd")
+            .query(&[
+                ("database", self.database.as_str()),
+                ("enable_http_compression", "1"),
+            ])
+            .body(format!("{sql} {format_suffix}"));
+        if let Some(pw) = &self.password {
+            req = req.header("X-ClickHouse-Key", pw);
+        }
+        let resp = match req.send().await {
+            Ok(r) => {
+                ep.down_until_ms.store(0, Ordering::Relaxed);
+                r
+            }
+            Err(e) => {
+                ep.down_until_ms
+                    .store(self.now_ms() + ENDPOINT_COOLDOWN_MS, Ordering::Relaxed);
+                return Err(StoreError::Transport(format!(
+                    "{}: {e} (timeout {}s)",
+                    ep.url, self.timeout_secs
+                )));
+            }
+        };
+        let status = resp.status();
+        let is_zstd = resp
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|enc| enc.eq_ignore_ascii_case("zstd"));
+        let raw = resp
+            .bytes()
+            .await
+            .map_err(|e| StoreError::Transport(e.to_string()))?;
+        let decoded = if is_zstd {
+            zstd::stream::decode_all(&raw[..])
+                .map_err(|e| StoreError::Transport(format!("zstd decode failed: {e}")))?
+        } else {
+            raw.to_vec()
+        };
+        if !status.is_success() {
+            let msg = String::from_utf8_lossy(&decoded);
+            return Err(StoreError::Transport(format!("HTTP {status}: {msg}")));
+        }
+        Ok(decoded)
+    }
+
+    fn healthy_order(&self) -> Vec<usize> {
+        let n = self.endpoints.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
+        let now = self.now_ms();
+        (0..n)
+            .map(|i| (start + i) % n)
+            .filter(|&i| self.endpoints[i].down_until_ms.load(Ordering::Relaxed) <= now)
+            .chain(
+                (0..n)
+                    .map(|i| (start + i) % n)
+                    .filter(|&i| self.endpoints[i].down_until_ms.load(Ordering::Relaxed) > now),
+            )
+            .collect()
+    }
+
+    /// Execute `sql` with speculative hedging across replicas:
+    /// starts on replica #0 immediately; if `endpoints.len() >= 2` and `hedge_delay`
+    /// elapses before replica #0 finishes, races replica #0 against replica #1 so tail
+    /// GC/merge latency spikes on one ClickHouse replica never stall p99 reads!
+    async fn execute_hedged(&self, sql: &str, format_suffix: &str) -> Result<Vec<u8>, StoreError> {
+        let order = self.healthy_order();
+        if order.len() == 1 || self.hedge_delay.is_zero() {
+            let mut last_err = String::new();
+            for idx in order {
+                match self.send_once(idx, sql, format_suffix).await {
+                    Ok(b) => return Ok(b),
+                    Err(StoreError::Transport(msg)) if !msg.starts_with("HTTP ") => {
+                        last_err = msg;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(StoreError::Transport(last_err));
+        }
+
+        let primary_idx = order[0];
+        let secondary_idx = order[1];
+
+        let primary_fut = self.send_once(primary_idx, sql, format_suffix);
+        tokio::pin!(primary_fut);
+
+        tokio::select! {
+            biased;
+            res0 = &mut primary_fut => {
+                match res0 {
+                    Ok(b) => return Ok(b),
+                    Err(e @ StoreError::Transport(_)) if e.to_string().contains("HTTP ") => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            _ = tokio::time::sleep(self.hedge_delay) => {
+                // Primary exceeded hedge_delay: launch speculative read on secondary replica and race both!
+                let secondary_fut = self.send_once(secondary_idx, sql, format_suffix);
+                tokio::pin!(secondary_fut);
+                let first_err = tokio::select! {
+                    res0 = &mut primary_fut => match res0 {
+                        Ok(b) => return Ok(b),
+                        Err(e) => {
+                            if let Ok(b2) = secondary_fut.await {
+                                return Ok(b2);
+                            }
+                            e
+                        }
+                    },
+                    res1 = &mut secondary_fut => match res1 {
+                        Ok(b) => return Ok(b),
+                        Err(e) => {
+                            if let Ok(b0) = primary_fut.await {
+                                return Ok(b0);
+                            }
+                            e
+                        }
+                    }
+                };
+                if order.len() <= 2 {
+                    return Err(first_err);
+                }
+            }
+        }
+
+        // Fallback through any remaining replicas if primary (and/or secondary) failed at connection level.
+        let mut last_err = String::new();
+        for &idx in &order[1..] {
+            match self.send_once(idx, sql, format_suffix).await {
+                Ok(b) => return Ok(b),
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        Err(StoreError::Transport(last_err))
+    }
+
+    /// Execute `sql FORMAT JSON` asynchronously, coalescing identical concurrent queries
+    /// through [`AsyncSingleflight`] and racing hedged replicas.
+    pub async fn query_async(&self, sql: &str) -> Result<String, StoreError> {
+        self.sf_json
+            .execute(sql.to_string(), || async {
+                let bytes = self.execute_hedged(sql, "FORMAT JSON").await?;
+                String::from_utf8(bytes)
+                    .map_err(|e| StoreError::Transport(format!("invalid UTF-8 JSON: {e}")))
+            })
+            .await
+    }
+
+    /// Execute `sql FORMAT RowBinary` asynchronously, coalescing identical concurrent queries
+    /// through [`AsyncSingleflight`] and racing hedged replicas with Zstd decompression.
+    pub async fn query_row_binary_async(&self, sql: &str) -> Result<Vec<u8>, StoreError> {
+        self.sf_bin
+            .execute(sql.to_string(), || async {
+                self.execute_hedged(sql, "FORMAT RowBinary").await
+            })
+            .await
     }
 }
 
@@ -301,6 +562,27 @@ impl Sql {
                 let _ = write!(s, "{b:02x}");
             }
             s.push_str("')");
+        }
+        s.push(')');
+        s
+    }
+
+    /// Extract the 64-bit little-endian sorting prefix matching ClickHouse
+    /// `reinterpretAsUInt64(substring(hash, 1, 8))` (Project 15).
+    #[inline]
+    pub fn key64(hash: &[u8; 32]) -> u64 {
+        bidx_core::addr_key64(hash)
+    }
+
+    /// Bind a non-empty slice of 32-byte hashes as an `IN (k1, k2, ...)` list of 64-bit LE prefixes.
+    pub fn key64_in_list(hashes: &[[u8; 32]]) -> String {
+        let mut s = String::with_capacity(hashes.len() * 22 + 2);
+        s.push('(');
+        for (idx, h) in hashes.iter().enumerate() {
+            if idx > 0 {
+                s.push_str(", ");
+            }
+            let _ = write!(s, "{}", bidx_core::addr_key64(h));
         }
         s.push(')');
         s
@@ -615,6 +897,40 @@ pub struct BlockRawPosRow {
     pub size: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BlockFilterRow {
+    #[serde(deserialize_with = "de_u32_str")]
+    pub height: u32,
+    #[serde(rename = "block_hash")]
+    pub block_hash: String,
+    #[serde(rename = "filter_hash")]
+    pub filter_hash: String,
+    #[serde(rename = "filter_header")]
+    pub filter_header: String,
+    #[serde(rename = "filter_bytes")]
+    pub filter_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BlockScriptRow {
+    #[serde(rename = "script_type", deserialize_with = "de_u8_str")]
+    pub script_type: u8,
+    #[serde(rename = "address_hash")]
+    pub address_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PrevoutDetailRow {
+    #[serde(deserialize_with = "de_u32_str")]
+    pub height: u32,
+    #[serde(rename = "value_sat", deserialize_with = "de_u64_str")]
+    pub value_sat: u64,
+    #[serde(rename = "script_type", deserialize_with = "de_u8_str")]
+    pub script_type: u8,
+    #[serde(rename = "address_hash")]
+    pub address_hash: String,
+}
+
 // ClickHouse FORMAT JSON renders integers as JSON numbers, but UInt64 values
 // above 2^53 and some client settings render as strings. Accept both.
 macro_rules! de_num_str {
@@ -815,13 +1131,14 @@ impl Store {
         address_hash: &[u8; 32],
     ) -> Result<Option<AddressStatsRow>, StoreError> {
         self.sf_addr_stats.execute(*address_hash, || {
+            let k = Sql::key64(address_hash);
             let sql = format!(
                 "SELECT toUInt64(sum(funded_count)) AS funded_count, \
                  toUInt64(sum(funded_sum)) AS funded_sum, \
                  toUInt64(sum(spent_count)) AS spent_count, \
                  toUInt64(sum(spent_sum)) AS spent_sum, \
                  toUInt64(sum(history_count)) AS history_count \
-                 FROM {}.address_stats WHERE address_hash = {} HAVING count() > 0",
+                 FROM {}.address_stats WHERE addr_key = {k} AND address_hash = {} HAVING count() > 0",
                 self.db,
                 Sql::hash(address_hash)
             );
@@ -832,8 +1149,9 @@ impl Store {
     /// Distinct transaction count touching `address_hash` (matches `Blockstream/electrs`
     /// `chain_stats.tx_count`, avoiding double-counting self-spends or multi-output txs).
     pub fn address_tx_count(&self, address_hash: &[u8; 32]) -> Result<u64, StoreError> {
+        let k = Sql::key64(address_hash);
         let sql = format!(
-            "SELECT toUInt64(uniqExact(txid)) AS cnt FROM {}.address_history WHERE address_hash = {}",
+            "SELECT toUInt64(uniqExact(txid)) AS cnt FROM {}.address_history WHERE addr_key = {k} AND address_hash = {}",
             self.db,
             Sql::hash(address_hash)
         );
@@ -855,6 +1173,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<UtxoRow>, StoreError> {
         self.sf_addr_utxos.execute((*address_hash, limit), || {
+            let k = Sql::key64(address_hash);
             let addr = Sql::hash(address_hash);
             let rb_sql = format!(
                 "SELECT u.txid, u.output_index, u.value_sat, u.height, \
@@ -866,7 +1185,7 @@ impl Store {
                             anyIf(height, sign = 1) AS height, \
                             anyIf(tx_index, sign = 1) AS tx_index \
                      FROM {db}.utxos_by_address \
-                     WHERE address_hash = {addr} \
+                     WHERE addr_key = {k} AND address_hash = {addr} \
                      GROUP BY txid, output_index \
                      HAVING sum(sign) > 0 \
                  ) AS u \
@@ -886,7 +1205,7 @@ impl Store {
                             anyIf(height, sign = 1) AS height, \
                             anyIf(tx_index, sign = 1) AS tx_index \
                      FROM {db}.utxos_by_address \
-                     WHERE address_hash = {addr} \
+                     WHERE addr_key = {k} AND address_hash = {addr} \
                      GROUP BY txid, output_index \
                      HAVING sum(sign) > 0 \
                  ) AS u \
@@ -907,18 +1226,19 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<HistoryRow>, StoreError> {
         self.sf_addr_history.execute((*address_hash, limit), || {
+            let k = Sql::key64(address_hash);
             let addr = Sql::hash(address_hash);
             let rb_sql = format!(
                 "SELECT txid, height, tx_index, value_sat, kind \
                  FROM {}.address_history \
-                 WHERE address_hash = {} \
+                 WHERE addr_key = {k} AND address_hash = {} \
                  ORDER BY height ASC, tx_index ASC LIMIT {}",
                 self.db, addr, limit
             );
             let json_sql = format!(
                 "SELECT hex(txid) AS txid, height, tx_index, value_sat, kind \
                  FROM {}.address_history \
-                 WHERE address_hash = {} \
+                 WHERE addr_key = {k} AND address_hash = {} \
                  ORDER BY height ASC, tx_index ASC LIMIT {}",
                 self.db, addr, limit
             );
@@ -940,11 +1260,12 @@ impl Store {
             }
             None => String::new(),
         };
+        let k = Sql::key64(address_hash);
         let addr = Sql::hash(address_hash);
         let rb_sql = format!(
             "SELECT toFixedString(any(txid), 32) AS txid, height, tx_index \
              FROM {db}.address_history \
-             WHERE address_hash = {addr}{cursor_clause} \
+             WHERE addr_key = {k} AND address_hash = {addr}{cursor_clause} \
              GROUP BY height, tx_index \
              ORDER BY height DESC, tx_index DESC LIMIT {limit}",
             db = self.db,
@@ -952,7 +1273,7 @@ impl Store {
         let json_sql = format!(
             "SELECT hex(any(txid)) AS txid, height, tx_index \
              FROM {db}.address_history \
-             WHERE address_hash = {addr}{cursor_clause} \
+             WHERE addr_key = {k} AND address_hash = {addr}{cursor_clause} \
              GROUP BY height, tx_index \
              ORDER BY height DESC, tx_index DESC LIMIT {limit}",
             db = self.db,
@@ -1072,6 +1393,33 @@ impl Store {
         self.query_dual(&rb_sql, &json_sql)
     }
 
+    /// Fetch contiguous blocks in `[start_height..=end_height]` ascending (used by `DenseHeaderTable` sync, Project 16).
+    pub fn blocks_range_asc(
+        &self,
+        start_height: u32,
+        end_height: u32,
+    ) -> Result<Vec<BlockRow>, StoreError> {
+        if start_height > end_height {
+            return Ok(Vec::new());
+        }
+        let rb_sql = format!(
+            "SELECT height, hash, prev_hash, merkle_root, time, version, bits, nonce, \
+             tx_count, size, weight \
+             FROM {db}.blocks WHERE height >= {start_height} AND height <= {end_height} \
+             ORDER BY height ASC",
+            db = self.db,
+        );
+        let json_sql = format!(
+            "SELECT height, hex(hash) AS hash, hex(prev_hash) AS prev_hash, \
+             hex(merkle_root) AS merkle_root, time, version, bits, nonce, \
+             tx_count, size, weight \
+             FROM {db}.blocks WHERE height >= {start_height} AND height <= {end_height} \
+             ORDER BY height ASC",
+            db = self.db,
+        );
+        self.query_dual(&rb_sql, &json_sql)
+    }
+
     /// Compute Median Time Past (MTP) for a block at `height` over the 11-header
     /// window `[max(0, height - 10)..=height]`, matching `bitcoind` and `Blockstream/electrs`
     /// (`height == 0` uses the genesis block timestamp).
@@ -1123,15 +1471,16 @@ impl Store {
         scripthash: &[u8; 32],
     ) -> Result<Option<(u8, [u8; 32])>, StoreError> {
         self.sf_scripthash.execute(*scripthash, || {
+            let k = Sql::key64(scripthash);
             let sh = Sql::hash(scripthash);
             let rb_sql = format!(
                 "SELECT script_type, address_hash \
-                 FROM {}.scripthash_map WHERE scripthash = {} LIMIT 1",
+                 FROM {}.scripthash_map WHERE sh_key = {k} AND scripthash = {} LIMIT 1",
                 self.db, sh
             );
             let json_sql = format!(
                 "SELECT script_type, hex(address_hash) AS address_hash \
-                 FROM {}.scripthash_map WHERE scripthash = {} LIMIT 1",
+                 FROM {}.scripthash_map WHERE sh_key = {k} AND scripthash = {} LIMIT 1",
                 self.db, sh
             );
             let row = self
@@ -1160,12 +1509,13 @@ impl Store {
             }
             return Ok(out);
         }
+        let key_list = Sql::key64_in_list(scripthashes);
         let in_list = Sql::hash_in_list(scripthashes);
         if self.use_row_binary {
             let sql = format!(
                 "SELECT scripthash, any(script_type) AS script_type, \
                  toFixedString(any(address_hash), 32) AS address_hash \
-                 FROM {db}.scripthash_map WHERE scripthash IN {in_list} GROUP BY scripthash",
+                 FROM {db}.scripthash_map WHERE sh_key IN {key_list} AND scripthash IN {in_list} GROUP BY scripthash",
                 db = self.db,
             );
             let rows: Vec<BatchScriptHashRow> = decode_rows(&self.transport.query_row_binary(&sql)?)?;
@@ -1176,7 +1526,7 @@ impl Store {
             let sql = format!(
                 "SELECT hex(scripthash) AS scripthash, any(script_type) AS script_type, \
                  hex(any(address_hash)) AS address_hash \
-                 FROM {db}.scripthash_map WHERE {db}.scripthash_map.scripthash IN {in_list} \
+                 FROM {db}.scripthash_map WHERE sh_key IN {key_list} AND {db}.scripthash_map.scripthash IN {in_list} \
                  GROUP BY {db}.scripthash_map.scripthash",
                 db = self.db,
             );
@@ -1205,6 +1555,7 @@ impl Store {
             }
             return Ok(out);
         }
+        let key_list = Sql::key64_in_list(address_hashes);
         let in_list = Sql::hash_in_list(address_hashes);
         if self.use_row_binary {
             let sql = format!(
@@ -1214,7 +1565,7 @@ impl Store {
                  toUInt64(sum(spent_count)) AS spent_count, \
                  toUInt64(sum(spent_sum)) AS spent_sum, \
                  toUInt64(sum(history_count)) AS history_count \
-                 FROM {db}.address_stats WHERE address_hash IN {in_list} \
+                 FROM {db}.address_stats WHERE addr_key IN {key_list} AND address_hash IN {in_list} \
                  GROUP BY address_hash",
                 db = self.db,
             );
@@ -1228,7 +1579,7 @@ impl Store {
                  sum(funded_count) AS funded_count, sum(funded_sum) AS funded_sum, \
                  sum(spent_count) AS spent_count, sum(spent_sum) AS spent_sum, \
                  sum(history_count) AS history_count \
-                 FROM {db}.address_stats WHERE {db}.address_stats.address_hash IN {in_list} \
+                 FROM {db}.address_stats WHERE addr_key IN {key_list} AND {db}.address_stats.address_hash IN {in_list} \
                  GROUP BY {db}.address_stats.address_hash",
                 db = self.db,
             );
@@ -1269,12 +1620,13 @@ impl Store {
             );
             return Ok(out);
         }
+        let key_list = Sql::key64_in_list(address_hashes);
         let in_list = Sql::hash_in_list(address_hashes);
         if self.use_row_binary {
             let sql = format!(
                 "SELECT address_hash, txid, height, tx_index, value_sat, kind \
                  FROM {db}.address_history \
-                 WHERE address_hash IN {in_list} \
+                 WHERE addr_key IN {key_list} AND address_hash IN {in_list} \
                  ORDER BY address_hash ASC, height ASC, tx_index ASC \
                  LIMIT {per_addr_limit} BY address_hash",
                 db = self.db,
@@ -1288,7 +1640,7 @@ impl Store {
                 "SELECT hex(address_hash) AS address_hash, hex(txid) AS txid, \
                  height, tx_index, value_sat, kind \
                  FROM {db}.address_history \
-                 WHERE {db}.address_history.address_hash IN {in_list} \
+                 WHERE addr_key IN {key_list} AND {db}.address_history.address_hash IN {in_list} \
                  ORDER BY {db}.address_history.address_hash ASC, height ASC, tx_index ASC \
                  LIMIT {per_addr_limit} BY {db}.address_history.address_hash",
                 db = self.db,
@@ -1328,6 +1680,7 @@ impl Store {
             );
             return Ok(out);
         }
+        let key_list = Sql::key64_in_list(address_hashes);
         let in_list = Sql::hash_in_list(address_hashes);
         if self.use_row_binary {
             let sql = format!(
@@ -1341,7 +1694,7 @@ impl Store {
                             anyIf(height, sign = 1) AS height, \
                             anyIf(tx_index, sign = 1) AS tx_index \
                      FROM {db}.utxos_by_address \
-                     WHERE address_hash IN {in_list} \
+                     WHERE addr_key IN {key_list} AND address_hash IN {in_list} \
                      GROUP BY address_hash, txid, output_index \
                      HAVING sum(sign) > 0 \
                  ) AS u \
@@ -1367,7 +1720,7 @@ impl Store {
                             anyIf(height, sign = 1) AS height, \
                             anyIf(tx_index, sign = 1) AS tx_index \
                      FROM {db}.utxos_by_address \
-                     WHERE address_hash IN {in_list} \
+                     WHERE addr_key IN {key_list} AND address_hash IN {in_list} \
                      GROUP BY address_hash, txid, output_index \
                      HAVING sum(sign) > 0 \
                  ) AS u \
@@ -1600,6 +1953,106 @@ impl Store {
             .into_iter()
             .next();
         Ok(row.filter(|r| r.blk_data_offset > 0 && r.size > 0))
+    }
+
+    /// Look up a precomputed BIP-158 Compact Block Filter by height (`block_filters` table, Project 15).
+    pub fn block_filter_by_height(
+        &self,
+        height: u32,
+    ) -> Result<Option<BlockFilterRow>, StoreError> {
+        let rb_sql = format!(
+            "SELECT height, block_hash, filter_hash, filter_header, filter_bytes \
+             FROM {db}.block_filters WHERE height = {height} LIMIT 1",
+            db = self.db,
+        );
+        let json_sql = format!(
+            "SELECT height, hex(block_hash) AS block_hash, hex(filter_hash) AS filter_hash, \
+             hex(filter_header) AS filter_header, filter_bytes \
+             FROM {db}.block_filters WHERE height = {height} LIMIT 1",
+            db = self.db,
+        );
+        Ok(self
+            .query_dual::<BlockFilterRow>(&rb_sql, &json_sql)?
+            .into_iter()
+            .next())
+    }
+
+    /// Fetch all reconstructable output + spent-input `(script_type, address_hash)` pairs in a block
+    /// for on-the-fly BIP-158 Basic Filter synthesis when `block_filters` is empty (Project 15).
+    pub fn block_filter_scripts(&self, height: u32) -> Result<Vec<BlockScriptRow>, StoreError> {
+        let rb_sql = format!(
+            "SELECT script_type, address_hash FROM {db}.outputs \
+             WHERE height = {height} AND script_type IN (2, 3, 4, 5, 6) \
+             UNION ALL \
+             SELECT spent_script_type AS script_type, spent_address_hash AS address_hash \
+             FROM {db}.inputs \
+             WHERE height = {height} AND is_coinbase = 0 AND spent_script_type IN (2, 3, 4, 5, 6)",
+            db = self.db,
+        );
+        let json_sql = format!(
+            "SELECT script_type, hex(address_hash) AS address_hash FROM {db}.outputs \
+             WHERE height = {height} AND script_type IN (2, 3, 4, 5, 6) \
+             UNION ALL \
+             SELECT spent_script_type AS script_type, hex(spent_address_hash) AS address_hash \
+             FROM {db}.inputs \
+             WHERE height = {height} AND is_coinbase = 0 AND spent_script_type IN (2, 3, 4, 5, 6)",
+            db = self.db,
+        );
+        self.query_dual(&rb_sql, &json_sql)
+    }
+
+    /// Look up the Confirmed UTXO value of `(txid, vout)` directly from ClickHouse's
+    /// `outputs` table (used as a stateless `PrevoutLookup` in standalone `bidx serve`,
+    /// Project 14).
+    pub fn prevout_from_outputs(
+        &self,
+        txid: &[u8; 32],
+        vout: u32,
+    ) -> Result<Option<bidx_live::UtxoValue>, StoreError> {
+        let h = Sql::hash(txid);
+        let rb_sql = format!(
+            "SELECT height, value_sat, script_type, address_hash \
+             FROM {db}.outputs \
+             WHERE (height, tx_index) IN \
+               (SELECT height, tx_index FROM {db}.transactions_by_txid WHERE txid = {h}) \
+             AND output_index = {vout} \
+             LIMIT 1",
+            db = self.db,
+        );
+        let json_sql = format!(
+            "SELECT height, value_sat, script_type, hex(address_hash) AS address_hash \
+             FROM {db}.outputs \
+             WHERE (height, tx_index) IN \
+               (SELECT height, tx_index FROM {db}.transactions_by_txid WHERE txid = {h}) \
+             AND output_index = {vout} \
+             LIMIT 1",
+            db = self.db,
+        );
+        let Some(row) = self
+            .query_dual::<PrevoutDetailRow>(&rb_sql, &json_sql)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let addr_hash = parse_hex32(&row.address_hash)?;
+        Ok(Some(bidx_live::UtxoValue {
+            value_sat: row.value_sat,
+            script_type: row.script_type,
+            height: row.height,
+            address_hash: addr_hash,
+        }))
+    }
+}
+
+impl bidx_live::PrevoutLookup for Store {
+    fn get_prevout(
+        &self,
+        txid: &[u8; 32],
+        vout: u32,
+    ) -> Result<Option<bidx_live::UtxoValue>, bidx_live::UtxoError> {
+        self.prevout_from_outputs(txid, vout)
+            .map_err(|e| bidx_live::UtxoError::Io(std::io::Error::other(e.to_string())))
     }
 }
 
@@ -2324,6 +2777,11 @@ mod tests {
                         .write_u32(2)
                         .write_u32(500)
                         .write_u32(2000);
+                } else if sql.contains("SELECT height, value_sat, script_type, address_hash") {
+                    w.write_u32(77)
+                        .write_u64(6000)
+                        .write_u8(4)
+                        .write_hash32(&[0xaa; 32]);
                 } else if sql.contains("FROM bitcoin.outputs") {
                     w.write_u32(0)
                         .write_u64(6000)
@@ -2376,6 +2834,14 @@ mod tests {
         assert_eq!(s.address_prefix("bc1q", 5).unwrap()[0].address, "bc1qtest");
         assert_eq!(s.tx_outputs_at(100, 1).unwrap().len(), 1);
         assert_eq!(s.tx_outputs(&[0x01; 32]).unwrap().len(), 1);
+        use bidx_live::PrevoutLookup as _;
+        let prev = s.get_prevout(&[0x01; 32], 0).unwrap().unwrap();
+        assert_eq!(prev.height, 77);
+        assert_eq!(prev.value_sat, 6000);
+        let (s_empty, _) = store_with(r#"{"data":[],"rows":0}"#);
+        assert!(s_empty.get_prevout(&[0x01; 32], 0).unwrap().is_none());
+        let s_err = Store::new(Box::new(MockTransport::failing()), "bitcoin");
+        assert!(s_err.get_prevout(&[0x01; 32], 0).is_err());
         assert_eq!(s.tx_inputs_at(100, 1).unwrap().len(), 1);
         assert_eq!(s.tx_inputs(&[0x01; 32]).unwrap().len(), 1);
         assert_eq!(s.tx_summaries(&[0x01; 32]).unwrap().len(), 1);
@@ -2468,5 +2934,139 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn async_ch_http_transport_hedged_reads_zstd_and_failover_work() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        // Replica 0 stalls for 200 ms; Replica 1 replies immediately with Zstd-compressed payload!
+        // With `hedge_delay_ms = 10`, Replica 1 wins in < 60 ms and cancels Replica 0!
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        let fast_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_port = fast_listener.local_addr().unwrap().port();
+
+        let slow_srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = slow_listener.accept() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow");
+            }
+        });
+        let fast_srv = std::thread::spawn(move || {
+            let (mut s, _) = fast_listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut l = String::new();
+                r.read_line(&mut l).unwrap();
+                if l.trim().is_empty() {
+                    break;
+                }
+            }
+            let z = zstd::stream::encode_all(&b"{\"data\":[{\"h\":840000}],\"rows\":1}"[..], 1).unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                z.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&z).unwrap();
+            s.flush().unwrap();
+        });
+
+        let h0 = format!("127.0.0.1:{slow_port}");
+        let h1 = format!("127.0.0.1:{fast_port}");
+        let tr = AsyncChHttpTransport::with_endpoints(
+            "http",
+            &[h0.as_str(), h1.as_str()],
+            8123,
+            "default",
+            Some("pw".into()),
+            "btc",
+            5,
+            10,
+        )
+        .unwrap();
+        assert_eq!(tr.endpoint_urls().len(), 2);
+
+        let t0 = Instant::now();
+        let json_out = tr.query_async("SELECT max(height) FROM btc.blocks").await.unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(160));
+        assert!(json_out.contains("840000"));
+
+        fast_srv.join().unwrap();
+        slow_srv.join().unwrap();
+
+        // Validation error branches (`hosts.is_empty()` and invalid scheme)
+        assert!(AsyncChHttpTransport::with_endpoints(
+            "http",
+            &[],
+            8123,
+            "default",
+            None,
+            "btc",
+            5,
+            DEFAULT_HEDGE_DELAY_MS
+        )
+        .is_err());
+        assert!(AsyncChHttpTransport::with_endpoints(
+            "ftp",
+            &["127.0.0.1"],
+            8123,
+            "default",
+            None,
+            "btc",
+            5,
+            DEFAULT_HEDGE_DELAY_MS
+        )
+        .is_err());
+
+        // Single-endpoint RowBinary + HTTP 500 error propagation
+        let bin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bin_port = bin_listener.local_addr().unwrap().port();
+        let bin_srv = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut s, _) = bin_listener.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut l = String::new();
+                    r.read_line(&mut l).unwrap();
+                    if l.trim().is_empty() {
+                        break;
+                    }
+                }
+                if i == 0 {
+                    let zb = zstd::stream::encode_all(&[0xde, 0xad, 0xbe, 0xef][..], 1).unwrap();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        zb.len()
+                    );
+                    s.write_all(head.as_bytes()).unwrap();
+                    s.write_all(&zb).unwrap();
+                } else {
+                    s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 9\r\nConnection: close\r\n\r\nsyntaxerr")
+                        .unwrap();
+                }
+                s.flush().unwrap();
+            }
+        });
+        let single_tr = AsyncChHttpTransport::with_endpoints(
+            "http",
+            &["127.0.0.1"],
+            bin_port,
+            "default",
+            None,
+            "btc",
+            5,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            single_tr.query_row_binary_async("SELECT 1").await.unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        let err500 = single_tr.query_row_binary_async("SELECT BAD").await.unwrap_err();
+        assert!(err500.to_string().contains("HTTP 500"));
+        bin_srv.join().unwrap();
     }
 }

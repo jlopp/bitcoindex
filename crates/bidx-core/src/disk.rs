@@ -66,6 +66,20 @@ impl Network {
         }
     }
 
+    pub fn magic_u32(&self) -> u32 {
+        match self {
+            Network::Mainnet => BLOCK_MAGIC,
+            Network::Testnet3 => BLOCK_MAGIC_TESTNET3,
+            Network::Signet => BLOCK_MAGIC_SIGNET,
+            Network::Testnet4 => BLOCK_MAGIC_TESTNET4,
+            Network::Regtest => BLOCK_MAGIC_REGTEST,
+        }
+    }
+
+    pub fn magic_bytes(&self) -> [u8; 4] {
+        self.magic_u32().to_le_bytes()
+    }
+
     pub fn from_magic(magic: u32) -> Option<Self> {
         match magic {
             BLOCK_MAGIC => Some(Network::Mainnet),
@@ -626,5 +640,20 @@ mod tests {
             },
         ];
         assert_eq!(projected_total_bytes(&flat, 50_000), 200);
+    }
+
+    #[test]
+    fn network_magic_roundtrips_all_variants() {
+        for net in [
+            Network::Mainnet,
+            Network::Testnet3,
+            Network::Testnet4,
+            Network::Signet,
+            Network::Regtest,
+        ] {
+            let m = net.magic_u32();
+            assert_eq!(Network::from_magic(m), Some(net));
+            assert_eq!(u32::from_le_bytes(net.magic_bytes()), m);
+        }
     }
 }
