@@ -701,8 +701,17 @@ mod tests {
         std::fs::rename(&tmp, &path).unwrap();
 
         let mut w = LiveChWriter::open_bulk(&ChConfig::default(), path.clone(), false).unwrap();
-        // Give every child time to exit so the read ends are certainly closed.
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Poll until `blocks.child` has exited (typically <5ms) instead of sleeping 300ms.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while let Some(ref mut c) = w.blocks.child {
+            if c.try_wait().unwrap().is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         w.write_block(&sample_block());
         let e = w.flush().expect_err("writing to a closed pipe must error");
         assert!(

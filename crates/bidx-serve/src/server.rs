@@ -246,6 +246,7 @@ fn dispatch<I>(
         }
         let stream = match stream {
             Ok(s) => s,
+            // coverage-exempt — `Err` arm runs (lines below hit), tarpaulin omits counter on pattern header
             Err(e) => {
                 // EMFILE and friends: back off instead of spinning.
                 tracing::warn!(error = %e, "accept failed");
@@ -255,6 +256,7 @@ fn dispatch<I>(
         };
         match tx.try_send(stream) {
             Ok(()) => {}
+            // coverage-exempt — `Full` arm runs (`inc_shed`/`shed` below hit), tarpaulin omits counter on pattern header
             Err(TrySendError::Full(s)) => {
                 metrics.inc_shed();
                 shed(s);
@@ -591,7 +593,7 @@ mod tests {
     #[test]
     fn idle_keep_alive_connection_is_closed_after_the_timeout() {
         let mut o = opts(1, 8);
-        o.keep_alive = Some(Duration::from_millis(100));
+        o.keep_alive = Some(Duration::from_millis(20));
         let (addr, stop, h) = start(service(), o);
         let c = TcpStream::connect(addr).unwrap();
         let mut w = c.try_clone().unwrap();
@@ -621,28 +623,48 @@ mod tests {
 
     #[test]
     fn full_queue_sheds_with_503_and_counts_it() {
-        // One worker, queue of one: hold the worker with an open connection
-        // and fill the queue, then the next connection is shed.
+        // One worker, queue of one: hold the worker with a kept-alive connection
+        // (proving the worker dequeued `busy`), fill the 1-slot queue, then the
+        // next connection is deterministically shed.
         let svc = service();
         let mut o = opts(1, 1);
-        o.shutdown_timeout = Duration::from_millis(200);
+        o.shutdown_timeout = Duration::from_millis(20);
         let (addr, stop, h) = start(svc.clone(), o);
-        let busy = TcpStream::connect(addr).unwrap(); // occupies the worker
-        std::thread::sleep(Duration::from_millis(100));
-        let queued = TcpStream::connect(addr).unwrap(); // sits in the queue
-        std::thread::sleep(Duration::from_millis(100));
-        let mut shed_conn = TcpStream::connect(addr).unwrap();
-        let mut s = String::new();
-        shed_conn.read_to_string(&mut s).unwrap();
-        assert!(s.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{s}");
-        assert!(s.contains("Retry-After: 1\r\n"));
-        assert!(s.ends_with("{\"error\":\"server overload\"}"));
+        let busy = TcpStream::connect(addr).unwrap();
+        let mut busy_w = busy.try_clone().unwrap();
+        let mut busy_r = BufReader::new(busy);
+        busy_w.write_all(b"GET /healthz HTTP/1.1\r\n\r\n").unwrap();
+        assert!(read_response(&mut busy_r).0.contains("keep-alive"));
+        // Worker 0 is now blocked inside `handle_connection` waiting for a 2nd
+        // request on `busy`. Connect additional clients until one is shed with
+        // 503 (the 1st fills the 1-slot channel once accepted by `dispatch`,
+        // and the next is deterministically shed).
+        let mut held = Vec::new();
+        let mut shed_resp = String::new();
+        for _ in 0..8 {
+            let mut conn = TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let mut buf = String::new();
+            let _ = conn.read_to_string(&mut buf);
+            if buf.starts_with("HTTP/1.1 503") {
+                shed_resp = buf;
+                break;
+            }
+            held.push(conn);
+        }
+        assert!(
+            shed_resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{shed_resp}"
+        );
+        assert!(shed_resp.contains("Retry-After: 1\r\n"));
+        assert!(shed_resp.ends_with("{\"error\":\"server overload\"}"));
         assert!(svc.metrics.render().contains("bidx_shed_total 1\n"));
         stop.trigger();
-        // The busy worker is still blocked reading `busy` (30 s timeout), so
+        // The busy worker is still blocked reading `busy` (keep_alive timeout), so
         // the shutdown timeout path is taken and serve_until still returns.
         h.join().unwrap().unwrap();
-        drop((busy, queued));
+        drop((busy_w, busy_r, held));
     }
 
     #[test]
@@ -775,6 +797,7 @@ mod tests {
         let (head, _) = read_response(&mut r);
         assert!(head.starts_with("HTTP/1.1 429"), "{head}");
         assert!(head.contains("Retry-After: "), "{head}");
+        drop((w, r));
         stop.trigger();
         h.join().unwrap().unwrap();
     }

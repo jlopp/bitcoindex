@@ -261,16 +261,48 @@ fn fetch_node_height(
     user: Option<&str>,
     password: Option<&str>,
 ) -> Option<u32> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let def_dir = bidx_core::default_bitcoin_datadir();
+    fetch_node_height_with(
+        rpc_url,
+        cookie,
+        user,
+        password,
+        def_dir.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn fetch_node_height_with(
+    rpc_url: &str,
+    cookie: Option<&PathBuf>,
+    user: Option<&str>,
+    password: Option<&str>,
+    default_datadir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> Option<u32> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .ok()?;
-    // Resolve credentials: explicit user/password, else the cookie file
-    // ("user:password").
+    // Resolve credentials: explicit user/password, else explicit cookie file,
+    // else auto-discovered cookie file (default datadir -> bitcoin.conf datadir).
     let (u, p) = if let (Some(u), Some(p)) = (user, password) {
         (Some(u.to_string()), Some(p.to_string()))
     } else if let Some(path) = cookie {
         let raw = std::fs::read_to_string(path).ok()?;
+        match raw.trim().split_once(':') {
+            Some((a, b)) => (Some(a.to_string()), Some(b.to_string())),
+            None => (None, None),
+        }
+    } else if let Some(discovered) = bidx_core::discover_cookie_path(
+        None,
+        None,
+        None,
+        default_datadir,
+        home_dir,
+    ) {
+        let raw = std::fs::read_to_string(discovered).ok()?;
         match raw.trim().split_once(':') {
             Some((a, b)) => (Some(a.to_string()), Some(b.to_string())),
             None => (None, None),
@@ -640,5 +672,58 @@ mod tests {
             fetch_node_height("http://127.0.0.1:1", None, None, None),
             None
         );
+    }
+
+    #[test]
+    fn fetch_node_height_auto_discovers_cookie_via_bitcoin_conf_datadir() {
+        let def_dir = std::env::temp_dir().join(format!(
+            "bidx-verify-def-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let custom_data = std::env::temp_dir().join(format!(
+            "bidx-verify-cust-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&def_dir).unwrap();
+        std::fs::create_dir_all(&custom_data).unwrap();
+        std::fs::write(
+            def_dir.join("bitcoin.conf"),
+            format!("datadir={}\n", custom_data.display()),
+        )
+        .unwrap();
+        std::fs::write(custom_data.join(".cookie"), "__cookie__:disc\n").unwrap();
+
+        let (url, h) = spawn_rpc(r#"{"result":123}"#);
+        assert_eq!(
+            fetch_node_height_with(&url, None, None, None, Some(&def_dir), Some(&def_dir)),
+            Some(123)
+        );
+        h.join().unwrap();
+
+        // Malformed auto-discovered cookie (no ':') falls back cleanly without auth.
+        std::fs::write(custom_data.join(".cookie"), "nocolon\n").unwrap();
+        let (url2, h2) = spawn_rpc(r#"{"result":456}"#);
+        assert_eq!(
+            fetch_node_height_with(&url2, None, None, None, Some(&def_dir), Some(&def_dir)),
+            Some(456)
+        );
+        h2.join().unwrap();
+
+        // No credentials and no discoverable cookie falls back to `(None, None)`.
+        assert_eq!(
+            fetch_node_height_with("http://127.0.0.1:1", None, None, None, None, None),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&def_dir);
+        let _ = std::fs::remove_dir_all(&custom_data);
     }
 }

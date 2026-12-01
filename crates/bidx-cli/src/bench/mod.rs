@@ -51,9 +51,14 @@ use crate::pipeline::WorkItem;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct BenchConfig {
-    /// Bitcoin Core blocks directory.
+    /// Bitcoin Core blocks directory (auto-resolved from `bitcoin.conf` /
+    /// `~/.bitcoin` if omitted).
     #[arg(long)]
-    pub blocks_dir: PathBuf,
+    pub blocks_dir: Option<PathBuf>,
+
+    /// Path to `bitcoin.conf` (defaults to `~/.bitcoin/bitcoin.conf` or `<datadir>/bitcoin.conf`).
+    #[arg(long)]
+    pub bitcoin_conf: Option<PathBuf>,
 
     /// Bench mode.
     #[arg(long, value_enum, default_value_t = BenchMode::Full)]
@@ -342,14 +347,47 @@ impl Drop for CleanupGuard {
     }
 }
 
-pub fn run_bench(cfg: BenchConfig) -> Result<()> {
+fn resolve_bench_blocks_dir(
+    blocks_dir: Option<PathBuf>,
+    bitcoin_conf: Option<&Path>,
+    default_datadir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(d) = blocks_dir {
+        return Ok(d);
+    }
+    let conf = bidx_core::BitcoinCoreConf::load_or_default(bitcoin_conf, default_datadir)?;
+    if default_datadir.is_none()
+        && conf.get_global_or_net(conf.configured_network(), "datadir").is_none()
+        && conf.get_global_or_net(conf.configured_network(), "blocksdir").is_none()
+    {
+        anyhow::bail!(
+            "could not determine blocks directory (pass --blocks-dir or set blocksdir/datadir in bitcoin.conf)"
+        );
+    }
+    let fallback = default_datadir.unwrap_or_else(|| Path::new(".bitcoin"));
+    let params = conf.resolve(None, fallback, home_dir);
+    Ok(params.blocks_dir)
+}
+
+pub fn run_bench(mut cfg: BenchConfig) -> Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let def_dir = bidx_core::default_bitcoin_datadir();
+    let blocks_dir = resolve_bench_blocks_dir(
+        cfg.blocks_dir.take(),
+        cfg.bitcoin_conf.as_deref(),
+        def_dir.as_deref(),
+        home.as_deref(),
+    )?;
+    cfg.blocks_dir = Some(blocks_dir.clone());
+
     if cfg.skip_preflight {
         info!("--skip-preflight: bypassing all startup pre-flight checks (nofile, disk space)");
     } else {
         crate::preflight::check_and_raise_nofile()?;
     }
-    if cfg.blocks_dir.read_dir()?.next().is_none() {
-        anyhow::bail!("{} has no block files", cfg.blocks_dir.display());
+    if blocks_dir.read_dir()?.next().is_none() {
+        anyhow::bail!("{} has no block files", blocks_dir.display());
     }
 
     // Default UTXO dir: under `--utxo-dir`, which itself defaults to the
@@ -401,7 +439,7 @@ pub fn run_bench(cfg: BenchConfig) -> Result<()> {
             targets.push(("--out-dir", &out_probe));
         }
         if !targets.is_empty() {
-            crate::preflight::check_chain_disk_space(&cfg.blocks_dir, &targets)?;
+            crate::preflight::check_chain_disk_space(&blocks_dir, &targets)?;
         }
     }
 
@@ -594,12 +632,13 @@ fn cold_store_error(
 }
 
 fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialReport> {
+    let blocks_dir = cfg.blocks_dir.as_deref().unwrap_or_else(|| Path::new(""));
     let mut stages: Vec<StageReport> = Vec::new();
 
     // --- Stage 1: header pass ---
     let t = StageTimer::start();
     let (index, stats) =
-        bidx_parser::build_chain_index(&cfg.blocks_dir).context("header pass failed")?;
+        bidx_parser::build_chain_index(blocks_dir).context("header pass failed")?;
     let header_m = t.stop();
     stages.push(report_stage("header_pass", &header_m, cfg.threads));
     if cfg.mode == BenchMode::Headers {
@@ -645,6 +684,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         anyhow::bail!("empty range");
     }
     let total = (end - start) as u64;
+    let total_bytes = index.range_data_bytes(start, end);
     let tuning = Tuning::from_cfg(cfg);
     // One memory plan for the whole trial: caches, memtable cap, file-LRU bound,
     // and the watchdog ceiling all derive from it, so a run cannot be sized past
@@ -703,9 +743,12 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         None
     };
 
-    let progress = ProgressBar::new(total);
+    let progress = ProgressBar::new(total_bytes);
     progress.set_style(
-        ProgressStyle::with_template("{spinner} [{elapsed}] {pos}/{len} ({per_sec})").unwrap(),
+        ProgressStyle::with_template(
+            "{spinner} [{elapsed}] {bytes}/{total_bytes} ({binary_bytes_per_sec}, ETA {eta})",
+        )
+        .unwrap(),
     );
 
     let pipeline_start = std::time::Instant::now();
@@ -724,7 +767,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
     let next_height = Arc::new(AtomicU32::new(start));
     let watchdog = Arc::new(crate::bench::OomWatchdog::start(plan.ceiling_kb));
     let file_cache = ThreadFileCache::with_capacity_and_hints(
-        &cfg.blocks_dir,
+        blocks_dir,
         plan.file_cache_files,
         &index.file_data_end,
     );
@@ -1616,7 +1659,9 @@ fn bench_consume(
                     }
                 }
 
+                let mut window_bytes = 0u64;
                 for (h, mut block) in window.drain(..) {
+                    window_bytes += block.block_row.size as u64;
                     if let Some(ref stx) = sink_tx {
                         if stx.send(Some(block)).is_err() {
                             finish_sink(&mut sink_tx, &mut sink_handle)?;
@@ -1629,7 +1674,6 @@ fn bench_consume(
                     }
 
                     counters.blocks_done.fetch_add(1, Ordering::Relaxed);
-                    progress.inc(1);
                     next = h + 1;
                     // Publish the new target so the worker that produces it
                     // stops being parked (and any worker parked on the old
@@ -1639,6 +1683,7 @@ fn bench_consume(
                         n.store(next, Ordering::Relaxed);
                     }
                 }
+                progress.inc(window_bytes);
                 let cur_sink_ns = counters.sink_wall.load(Ordering::Relaxed);
                 let sink_delta = cur_sink_ns.saturating_sub(prev_sink_ns);
                 prev_sink_ns = cur_sink_ns;
@@ -1966,7 +2011,8 @@ mod tests {
 
     fn test_cfg(mode: BenchMode) -> BenchConfig {
         BenchConfig {
-            blocks_dir: PathBuf::from("/tmp"),
+            blocks_dir: Some(PathBuf::from("/tmp")),
+            bitcoin_conf: None,
             mode,
             start: 0,
             end: None,
@@ -1980,7 +2026,7 @@ mod tests {
             channel_depth: None,
             repeat: 1,
             allow_missing_utxos: false,
-            utxo_cache_mb: None,
+            utxo_cache_mb: Some(4),
             rocksdb_stats: false,
             stats_interval: 0,
             skip_disk_check: false,
@@ -2147,7 +2193,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&never);
         let mut cfg = test_cfg(BenchMode::Parse);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.out_dir = Some(never.clone());
         cfg.threads = Some(1);
         run_bench(cfg).unwrap();
@@ -2196,7 +2242,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&empty);
         std::fs::create_dir_all(&empty).unwrap();
         let mut cfg = test_cfg(BenchMode::Full);
-        cfg.blocks_dir = empty.clone();
+        cfg.blocks_dir = Some(empty.clone());
         let e = run_bench(cfg).unwrap_err();
         assert!(e.to_string().contains("has no block files"), "got {e}");
         let _ = std::fs::remove_dir_all(&empty);
@@ -2205,7 +2251,7 @@ mod tests {
     #[test]
     fn run_bench_rejects_missing_blocks_dir() {
         let mut cfg = test_cfg(BenchMode::Full);
-        cfg.blocks_dir = PathBuf::from("/nonexistent/bidx/blocks");
+        cfg.blocks_dir = Some(PathBuf::from("/nonexistent/bidx/blocks"));
         assert!(run_bench(cfg).is_err());
     }
 
@@ -2213,7 +2259,7 @@ mod tests {
     fn run_bench_headers_mode_reports_tip_and_stages() {
         let (dir, _) = make_chain(3);
         let mut cfg = test_cfg(BenchMode::Headers);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         run_bench(cfg).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2228,7 +2274,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("blk00000.dat"), b"").unwrap();
         let mut cfg = test_cfg(BenchMode::Headers);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         let e = run_bench(cfg).unwrap_err();
         assert!(
             format!("{:#}", e).contains("no block records"),
@@ -2612,6 +2658,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(counters.blocks_done.load(Ordering::Relaxed), 3);
+        // Progress advances by raw block bytes (`synth_block` has size == 100), not height count.
+        assert_eq!(progress.position(), 300);
         // Every inserted block was drained, so the counter must be back at 0.
         assert_eq!(
             reorder.load(Ordering::Relaxed),
@@ -2740,6 +2788,7 @@ mod tests {
         assert_eq!(got.utxo_samples.len(), 1);
         assert!(got.utxo_wall > 0);
 
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(out_dir);
     }
@@ -2787,6 +2836,7 @@ mod tests {
         assert_eq!(got.blocks_done, 3);
         assert_eq!(got.utxo_samples.len(), 3);
 
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(out_dir);
     }
@@ -2803,7 +2853,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
         std::fs::create_dir_all(&utxo).unwrap();
         let mut cfg = test_cfg(BenchMode::Full);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.utxo = Some(utxo.clone());
         cfg.out_dir = Some(out.clone());
         cfg.threads = Some(2);
@@ -2818,7 +2868,7 @@ mod tests {
     fn run_bench_parse_mode_skips_utxo_and_sink() {
         let (dir, _) = make_chain(4);
         let mut cfg = test_cfg(BenchMode::Parse);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.threads = Some(2);
         run_bench(cfg).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2834,7 +2884,7 @@ mod tests {
             std::env::temp_dir().join(format!("bidx-bench-drain-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&report);
         let mut cfg = test_cfg(BenchMode::Drain);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.threads = Some(2);
         cfg.csv = Some(report.clone());
         run_bench(cfg).unwrap();
@@ -2863,7 +2913,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&report);
         let mut cfg = test_cfg(BenchMode::Drain);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.threads = Some(2);
         cfg.csv = Some(report.clone());
         cfg.skip_disk_check = false; // rely solely on the umbrella bypass
@@ -2887,7 +2937,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&utxo);
         std::fs::create_dir_all(&utxo).unwrap();
         let mut cfg = test_cfg(BenchMode::Utxo);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.utxo = Some(utxo.clone());
         cfg.threads = Some(2);
         run_bench(cfg).unwrap();
@@ -2899,7 +2949,7 @@ mod tests {
     fn run_bench_rejects_empty_range() {
         let (dir, _) = make_chain(3);
         let mut cfg = test_cfg(BenchMode::Parse);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         // start clamps to tip=2, end=0 stays → start(2) >= end(0).
         cfg.start = 10;
         cfg.end = Some(0);
@@ -2912,7 +2962,7 @@ mod tests {
     fn run_bench_repeat_aggregates_without_panicking() {
         let (dir, _) = make_chain(3);
         let mut cfg = test_cfg(BenchMode::Parse);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.threads = Some(2);
         cfg.repeat = 2;
         run_bench(cfg).unwrap();
@@ -3154,6 +3204,7 @@ mod tests {
             "must abort before applying"
         );
 
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(out_dir);
     }
@@ -3186,7 +3237,7 @@ mod tests {
             std::env::temp_dir().join(format!("bidx-bench-report-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&report);
         let mut cfg = test_cfg(BenchMode::Headers);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.csv = Some(report.clone());
         run_bench(cfg).unwrap();
         let body = std::fs::read_to_string(&report).unwrap();
@@ -3196,7 +3247,7 @@ mod tests {
 
         // The "-" variant prints to stdout and writes no file.
         let mut cfg = test_cfg(BenchMode::Headers);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.csv = Some(PathBuf::from("-"));
         run_bench(cfg).unwrap();
 
@@ -3215,7 +3266,7 @@ mod tests {
             std::env::temp_dir().join(format!("bidx-bench-partial-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&report);
         let mut cfg = test_cfg(BenchMode::Parse);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.threads = Some(1);
         cfg.csv = Some(report.clone());
 
@@ -3245,7 +3296,7 @@ mod tests {
             std::env::temp_dir().join(format!("bidx-bench-prefix-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&report);
         let mut cfg = test_cfg(BenchMode::Parse);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.threads = Some(1);
         cfg.repeat = 2;
         cfg.csv = Some(report.clone());
@@ -3277,7 +3328,7 @@ mod tests {
             std::env::temp_dir().join(format!("bidx-bench-coldrep-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&report);
         let mut cfg = test_cfg(BenchMode::Utxo);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.utxo = Some(utxo.clone());
         cfg.threads = Some(1);
         cfg.csv = Some(report.clone());
@@ -3436,7 +3487,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut cfg = test_cfg(BenchMode::Utxo);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.utxo_dir = Some(root.clone());
         cfg.threads = Some(1);
         run_bench(cfg).unwrap();
@@ -3460,7 +3511,7 @@ mod tests {
         let report =
             std::env::temp_dir().join(format!("bidx-bench-rdbstats-{}.json", std::process::id()));
         let mut cfg = test_cfg(BenchMode::Full);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.utxo = Some(utxo.clone());
         cfg.threads = Some(1);
         cfg.rocksdb_stats = true;
@@ -3485,7 +3536,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&utxo);
         std::fs::create_dir_all(&utxo).unwrap();
         let mut cfg = test_cfg(BenchMode::Full);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.utxo = Some(utxo.clone());
         cfg.threads = Some(2);
         cfg.reorder_high = Some(2);
@@ -3596,6 +3647,16 @@ mod tests {
         print_trial(&t);
     }
 
+    fn bulk_test_plan_small() -> bidx_core::MemoryPlan {
+        bidx_core::MemoryPlan {
+            ceiling_kb: 2 * 1024 * 1024,
+            block_cache_bytes: 64 << 20,
+            recent_cache_bytes: 4 << 20,
+            memtable_budget_bytes: 64 << 20,
+            file_cache_files: 4,
+        }
+    }
+
     #[test]
     fn open_utxo_for_bench_selects_variant_by_flags() {
         // The (statistics, cache) matrix must pick the matching `open*`
@@ -3615,7 +3676,7 @@ mod tests {
                 mb.map(|m| m as i64).unwrap_or(-1)
             ));
             let _ = std::fs::remove_dir_all(&dir);
-            let plan = bidx_core::plan_memory_for_host();
+            let plan = bulk_test_plan_small();
             let store = open_utxo_for_bench(&dir, stats, mb, &plan).unwrap();
             assert_eq!(store.statistics_enabled(), stats, "stats={stats} mb={mb:?}");
             // `Some(0)` disables the cache; `None` auto-sizes it (non-zero on
@@ -3645,7 +3706,7 @@ mod tests {
                 cache_mb.map(|m| m as i64).unwrap_or(-1)
             ));
             let _ = std::fs::remove_dir_all(&dir);
-            let plan = bidx_core::plan_memory_for_host();
+            let plan = bulk_test_plan_small();
             let store = open_utxo_for_bench(&dir, false, cache_mb, &plan).unwrap();
 
             let txid0 = [0x11u8; 32];
@@ -3859,6 +3920,7 @@ mod tests {
         assert!(got.sink_wall > 0);
         assert!(out_dir.join("inputs").join("part-00000.parquet").exists());
 
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(out_dir);
     }
@@ -4141,7 +4203,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&iso_root);
         std::fs::create_dir_all(&iso_root).unwrap();
         let mut cfg = test_cfg(BenchMode::Sink);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.utxo_dir = Some(iso_root.clone());
         cfg.threads = Some(2);
         cfg.skip_disk_check = true;
@@ -4177,7 +4239,7 @@ mod tests {
         let _ = std::fs::remove_file(&report);
 
         let mut cfg = test_cfg(BenchMode::Sink);
-        cfg.blocks_dir = dir.clone();
+        cfg.blocks_dir = Some(dir.clone());
         cfg.out_dir = Some(out_dir.clone());
         cfg.blocks_per_part = 1;
         cfg.reorder_high = Some(1);
@@ -4296,5 +4358,43 @@ mod tests {
         .unwrap();
         prod_b.join().unwrap();
         let _ = std::fs::remove_dir_all(&out_b);
+    }
+
+    #[test]
+    fn resolve_bench_blocks_dir_uses_explicit_bitcoin_conf_or_errors_when_absent() {
+        let dir = consume_out_dir("resolve-bench");
+        let conf_path = dir.join("bitcoin.conf");
+        std::fs::write(&conf_path, "blocksdir=/mnt/fast/blocks\n").unwrap();
+
+        // Explicit --blocks-dir wins.
+        assert_eq!(
+            resolve_bench_blocks_dir(
+                Some(PathBuf::from("/explicit")),
+                Some(&conf_path),
+                None,
+                None
+            )
+            .unwrap(),
+            PathBuf::from("/explicit")
+        );
+
+        // From bitcoin.conf blocksdir (appends `/blocks` per Bitcoin Core semantics).
+        assert_eq!(
+            resolve_bench_blocks_dir(None, Some(&conf_path), None, None).unwrap(),
+            PathBuf::from("/mnt/fast/blocks/blocks")
+        );
+
+        // No default_datadir and no datadir/blocksdir in empty conf -> error.
+        let empty_conf = dir.join("empty.conf");
+        std::fs::write(&empty_conf, "").unwrap();
+        assert!(resolve_bench_blocks_dir(None, Some(&empty_conf), None, None).is_err());
+
+        // run_bench with blocks_dir = None + bitcoin_conf pointing to non-existent conf fails cleanly.
+        let mut cfg = test_cfg(BenchMode::Headers);
+        cfg.blocks_dir = None;
+        cfg.bitcoin_conf = Some(dir.join("missing.conf"));
+        assert!(run_bench(cfg).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

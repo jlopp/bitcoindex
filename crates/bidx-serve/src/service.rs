@@ -283,7 +283,7 @@ impl Service {
             }
         }
         if let Some(node) = &self.cfg.node {
-            if let Some(h) = fetch_node_height(node) {
+            if let Some(h) = fetch_node_height(node, self.cfg.network.to_core()) {
                 self.health.set_node_height(h);
                 self.metrics.set_node_height(h);
                 self.metrics.set_lag(self.health.lag());
@@ -619,7 +619,18 @@ fn json_rpc_error(id: serde_json::Value, code: i32, message: &str) -> String {
 
 /// Best-effort node tip height via `getblockcount`. Returns `None` on any
 /// error so a node outage never breaks serving.
-fn fetch_node_height(node: &crate::config::NodeConfig) -> Option<u32> {
+fn fetch_node_height(node: &crate::config::NodeConfig, network: bidx_core::Network) -> Option<u32> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let def_dir = bidx_core::default_bitcoin_datadir();
+    fetch_node_height_with(node, network, def_dir.as_deref(), home.as_deref())
+}
+
+fn fetch_node_height_with(
+    node: &crate::config::NodeConfig,
+    network: bidx_core::Network,
+    default_datadir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> Option<u32> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
@@ -630,6 +641,20 @@ fn fetch_node_height(node: &crate::config::NodeConfig) -> Option<u32> {
     let mut req = client.post(&node.rpc_url).json(&body);
     if let Some(user) = &node.user {
         req = req.basic_auth(user, node.password.as_deref());
+    } else {
+        let explicit_cookie = node.cookie.as_deref().map(std::path::Path::new);
+        if let Some(cp) = bidx_core::discover_cookie_path(
+            explicit_cookie,
+            None,
+            Some(network),
+            default_datadir,
+            home_dir,
+        ) {
+            let raw = std::fs::read_to_string(cp).ok()?;
+            if let Some((u, p)) = raw.trim().split_once(':') {
+                req = req.basic_auth(u, Some(p));
+            }
+        }
     }
     let resp = req.send().ok()?;
     let v: serde_json::Value = resp.json().ok()?;
@@ -1455,5 +1480,141 @@ mod tests {
         assert_eq!(status_class(404), "4xx");
         assert_eq!(status_class(500), "5xx");
         assert_eq!(status_class(503), "5xx");
+    }
+
+    #[test]
+    fn fetch_node_height_supports_cookie_discovery_and_malformed_cookie() {
+        let dir = std::env::temp_dir().join(format!(
+            "bidx-serve-cookie-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let empty = std::env::temp_dir().join(format!(
+            "bidx-serve-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let cookie_path = dir.join(".cookie");
+        std::fs::write(&cookie_path, "__cookie__:s3cr3t\n").unwrap();
+
+        // Start a one-shot HTTP RPC stub that checks Authorization header.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = std::io::Read::read(&mut s, &mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"result":42,"error":null,"id":"bidx"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            std::io::Write::write_all(&mut s, resp.as_bytes()).unwrap();
+            req
+        });
+
+        let node = crate::config::NodeConfig {
+            rpc_url: format!("http://{addr}/"),
+            user: None,
+            password: None,
+            cookie: None,
+        };
+        let height = fetch_node_height_with(
+            &node,
+            bidx_core::Network::Mainnet,
+            Some(&dir),
+            Some(&dir),
+        );
+        assert_eq!(height, Some(42));
+        let raw_req = handle.join().unwrap();
+        assert!(
+            raw_req.to_ascii_lowercase().contains("authorization: basic "),
+            "expected basic auth header in request: {raw_req}"
+        );
+
+        // Malformed cookie (no colon) skips basic auth gracefully and does not panic.
+        let bad_cookie = dir.join("bad.cookie");
+        std::fs::write(&bad_cookie, "nocolon\n").unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let handle2 = std::thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = std::io::Read::read(&mut s, &mut buf);
+            let body = r#"{"result":7,"error":null,"id":"bidx"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+        });
+        let node2 = crate::config::NodeConfig {
+            rpc_url: format!("http://{addr2}/"),
+            user: None,
+            password: None,
+            cookie: Some(bad_cookie.to_string_lossy().into_owned()),
+        };
+        assert_eq!(
+            fetch_node_height_with(&node2, bidx_core::Network::Mainnet, None, None),
+            Some(7)
+        );
+        handle2.join().unwrap();
+
+        // Explicit cookie pointing to directory fails fs::read_to_string gracefully.
+        let node3 = crate::config::NodeConfig {
+            rpc_url: "http://127.0.0.1:1/".into(),
+            user: None,
+            password: None,
+            cookie: Some(dir.to_string_lossy().into_owned()),
+        };
+        assert_eq!(
+            fetch_node_height_with(&node3, bidx_core::Network::Mainnet, None, None),
+            None
+        );
+
+        // No cookie anywhere falls through without auth.
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let handle3 = std::thread::spawn(move || {
+            let (mut s, _) = listener3.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = std::io::Read::read(&mut s, &mut buf);
+            let body = r#"{"result":9,"error":null,"id":"bidx"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+        });
+        let node4 = crate::config::NodeConfig {
+            rpc_url: format!("http://{addr3}/"),
+            user: None,
+            password: None,
+            cookie: None,
+        };
+        assert_eq!(
+            fetch_node_height_with(
+                &node4,
+                bidx_core::Network::Mainnet,
+                Some(&empty),
+                Some(&empty),
+            ),
+            Some(9)
+        );
+        handle3.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }

@@ -123,18 +123,82 @@ pub struct NodeClient {
     transport: Box<dyn RpcTransport>,
 }
 
+/// Infer the likely Bitcoin [`bidx_core::Network`] from an RPC URL's port when
+/// it matches one of Bitcoin Core's standard network RPC ports (`18332`,
+/// `48332`, `38332`, `18443`). Returns `None` for `8332` or custom ports so
+/// `bitcoin.conf` `chain=` / `regtest=1` settings can still apply.
+fn infer_network_from_rpc_url(url: &str) -> Option<bidx_core::Network> {
+    let port_str = url.rsplit_once(':')?.1;
+    let port_digits: String = port_str
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    match port_digits.parse::<u16>().ok()? {
+        18332 => Some(bidx_core::Network::Testnet3),
+        48332 => Some(bidx_core::Network::Testnet4),
+        38332 => Some(bidx_core::Network::Signet),
+        18443 => Some(bidx_core::Network::Regtest),
+        _ => None,
+    }
+}
+
+/// Resolve `"user:password"` RPC Basic-Auth credentials from `cfg`, falling
+/// back to Bitcoin Core `.cookie` discovery (default `~/.bitcoin/.cookie`, then
+/// `datadir` in `bitcoin.conf`) and finally `rpcuser`/`rpcpassword` in
+/// `bitcoin.conf`.
+pub fn resolve_rpc_auth(
+    cfg: &RpcConfig,
+    default_datadir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> Result<String, RpcError> {
+    if let (Some(u), Some(p)) = (&cfg.user, &cfg.password) {
+        return Ok(format!("{u}:{p}"));
+    }
+    if let Some(cp) = &cfg.cookie_path {
+        return Ok(std::fs::read_to_string(cp)?.trim().to_string());
+    }
+    let net_hint = infer_network_from_rpc_url(&cfg.url);
+    if let Some(discovered_cookie) =
+        bidx_core::discover_cookie_path(None, None, net_hint, default_datadir, home_dir)
+    {
+        return Ok(std::fs::read_to_string(discovered_cookie)?
+            .trim()
+            .to_string());
+    }
+    if let Some(def_dir) = default_datadir {
+        if let Ok(conf) = bidx_core::BitcoinCoreConf::load_or_default(None, Some(def_dir)) {
+            let params = conf.resolve(net_hint, def_dir, home_dir);
+            if let (Some(u), Some(p)) = (params.rpc_user, params.rpc_password) {
+                return Ok(format!("{u}:{p}"));
+            }
+        }
+    }
+    Err(RpcError::BadResponse(
+        "no rpc credentials: provide user/password, cookie_path, or a readable Bitcoin Core .cookie / bitcoin.conf".into(),
+    ))
+}
+
 impl NodeClient {
     /// Build a client using HTTP transport against `cfg`.
+    ///
+    /// When neither `user`/`password` nor `cookie_path` are explicitly supplied,
+    /// falls back to auto-discovering Bitcoin Core's `.cookie` file (checking
+    /// `~/.bitcoin/.cookie` first, then inspecting `datadir` / `rpccookiefile`
+    /// in `~/.bitcoin/bitcoin.conf`) or `rpcuser`/`rpcpassword` in `bitcoin.conf`.
     pub fn new(cfg: RpcConfig) -> Result<Self, RpcError> {
-        let auth = if let (Some(u), Some(p)) = (&cfg.user, &cfg.password) {
-            format!("{}:{}", u, p)
-        } else if let Some(cp) = &cfg.cookie_path {
-            std::fs::read_to_string(cp)?.trim().to_string()
-        } else {
-            return Err(RpcError::BadResponse(
-                "no rpc credentials: provide user/password or cookie_path".into(),
-            ));
-        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let def_datadir = bidx_core::default_bitcoin_datadir();
+        Self::new_with_discovery(cfg, def_datadir.as_deref(), home.as_deref())
+    }
+
+    /// Like [`NodeClient::new`], with injectable `default_datadir` and `home_dir`
+    /// so unit tests stay hermetic regardless of the developer's `~/.bitcoin`.
+    pub fn new_with_discovery(
+        cfg: RpcConfig,
+        default_datadir: Option<&std::path::Path>,
+        home_dir: Option<&std::path::Path>,
+    ) -> Result<Self, RpcError> {
+        let auth = resolve_rpc_auth(&cfg, default_datadir, home_dir)?;
         let auth_header = format!(
             "Basic {}",
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, auth,)
@@ -493,16 +557,24 @@ mod tests {
 
     #[test]
     fn node_client_new_requires_credentials_and_accepts_both_forms() {
-        // No credentials at all → BadResponse before any network use.
-        let e = NodeClient::new(RpcConfig {
-            url: "http://127.0.0.1:1".into(),
-            cookie_path: None,
-            user: None,
-            password: None,
-        })
+        // No credentials at all (with empty default_datadir) → BadResponse before any network use.
+        let empty_dd = std::env::temp_dir().join(format!("bidx-empty-dd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_dd);
+        std::fs::create_dir_all(&empty_dd).unwrap();
+        let e = NodeClient::new_with_discovery(
+            RpcConfig {
+                url: "http://127.0.0.1:1".into(),
+                cookie_path: None,
+                user: None,
+                password: None,
+            },
+            Some(&empty_dd),
+            None,
+        )
         .err()
         .unwrap();
         assert!(matches!(e, RpcError::BadResponse(_)), "{e:?}");
+        let _ = std::fs::remove_dir_all(&empty_dd);
 
         // user/password form → Ok (no request is made at construction).
         let c = NodeClient::new(RpcConfig {
@@ -534,6 +606,72 @@ mod tests {
         .err()
         .unwrap();
         assert!(matches!(e, RpcError::Io(_)), "{e:?}");
+
+        // Auto-discovery from `bitcoin.conf` `datadir` (plus port-inferred network)
+        // and fallback to `rpcuser`/`rpcpassword` in `bitcoin.conf`.
+        assert_eq!(
+            infer_network_from_rpc_url("http://127.0.0.1:18332"),
+            Some(bidx_core::Network::Testnet3)
+        );
+        assert_eq!(
+            infer_network_from_rpc_url("http://127.0.0.1:48332/"),
+            Some(bidx_core::Network::Testnet4)
+        );
+        assert_eq!(
+            infer_network_from_rpc_url("http://127.0.0.1:38332"),
+            Some(bidx_core::Network::Signet)
+        );
+        assert_eq!(
+            infer_network_from_rpc_url("http://127.0.0.1:18443"),
+            Some(bidx_core::Network::Regtest)
+        );
+        assert_eq!(infer_network_from_rpc_url("http://127.0.0.1:8332"), None);
+        assert_eq!(infer_network_from_rpc_url("http://localhost"), None);
+
+        let dd = std::env::temp_dir().join(format!("bidx-disc-dd-{}", std::process::id()));
+        let alt_data = std::env::temp_dir().join(format!("bidx-disc-alt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dd);
+        let _ = std::fs::remove_dir_all(&alt_data);
+        std::fs::create_dir_all(&dd).unwrap();
+        std::fs::create_dir_all(alt_data.join("regtest")).unwrap();
+        std::fs::write(alt_data.join("regtest/.cookie"), "__cookie__:regsecret\n").unwrap();
+        std::fs::write(
+            dd.join("bitcoin.conf"),
+            format!("datadir={}\n", alt_data.display()),
+        )
+        .unwrap();
+
+        let auth = resolve_rpc_auth(
+            &RpcConfig {
+                url: "http://127.0.0.1:18443".into(),
+                cookie_path: None,
+                user: None,
+                password: None,
+            },
+            Some(&dd),
+            None,
+        )
+        .unwrap();
+        assert_eq!(auth, "__cookie__:regsecret");
+
+        // Remove the cookie and verify `rpcuser`/`rpcpassword` in `bitcoin.conf` works.
+        std::fs::remove_file(alt_data.join("regtest/.cookie")).unwrap();
+        std::fs::write(dd.join("bitcoin.conf"), "rpcuser=alice\nrpcpassword=bob\n").unwrap();
+        let auth_up = resolve_rpc_auth(
+            &RpcConfig {
+                url: "http://127.0.0.1:8332".into(),
+                cookie_path: None,
+                user: None,
+                password: None,
+            },
+            Some(&dd),
+            None,
+        )
+        .unwrap();
+        assert_eq!(auth_up, "alice:bob");
+
+        let _ = std::fs::remove_dir_all(&dd);
+        let _ = std::fs::remove_dir_all(&alt_data);
     }
 
     #[test]

@@ -127,15 +127,27 @@ struct Cli {
 enum Cmd {
     /// Header pass only: scan blk files, reconstruct the main chain, print stats.
     Headers {
-        /// Bitcoin Core blocks directory (contains blkNNNNN.dat).
+        /// Bitcoin Core blocks directory (contains blkNNNNN.dat; auto-resolved
+        /// from `bitcoin.conf` / `~/.bitcoin` if omitted).
         #[arg(long)]
-        blocks_dir: PathBuf,
+        blocks_dir: Option<PathBuf>,
+        /// Path to `bitcoin.conf` (defaults to `~/.bitcoin/bitcoin.conf`).
+        #[arg(long)]
+        bitcoin_conf: Option<PathBuf>,
+        /// Chain network hint when resolving `bitcoin.conf` sections/subdirectories.
+        #[arg(long, value_enum)]
+        network: Option<NetworkArg>,
     },
 
     /// Full ingest: parse blocks, link spends via UTXO store, write Parquet (or stream directly to ClickHouse).
     Parse {
+        /// Bitcoin Core blocks directory (auto-resolved from `bitcoin.conf` /
+        /// `~/.bitcoin` if omitted).
         #[arg(long)]
-        blocks_dir: PathBuf,
+        blocks_dir: Option<PathBuf>,
+        /// Path to `bitcoin.conf` (defaults to `~/.bitcoin/bitcoin.conf`).
+        #[arg(long)]
+        bitcoin_conf: Option<PathBuf>,
         /// Output directory for Parquet part files (optional when `--direct-clickhouse` is set).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -279,13 +291,13 @@ enum Cmd {
     /// Track the chain tip live: reconcile with the node, apply new blocks,
     /// and handle reorgs via the UTXO undo log. Optionally appends to Parquet.
     Live {
-        /// Bitcoin Core RPC URL.
-        #[arg(
-            long,
-            env = "BIDX_NODE__RPC_URL",
-            default_value = "http://127.0.0.1:8332"
-        )]
-        rpc_url: String,
+        /// Bitcoin Core RPC URL (auto-resolved from `bitcoin.conf` `rpcport` /
+        /// `rpcconnect` if omitted; falls back to `http://127.0.0.1:<port>`).
+        #[arg(long, env = "BIDX_NODE__RPC_URL")]
+        rpc_url: Option<String>,
+        /// Path to `bitcoin.conf` (defaults to `~/.bitcoin/bitcoin.conf`).
+        #[arg(long)]
+        bitcoin_conf: Option<PathBuf>,
         /// Path to the node's .cookie file (used if user/password not given).
         #[arg(long, env = "BIDX_NODE__COOKIE")]
         cookie: Option<PathBuf>,
@@ -353,8 +365,16 @@ enum Cmd {
 
     /// Parse a single block at a height and print it as JSON (debug).
     Inspect {
+        /// Bitcoin Core blocks directory (auto-resolved from `bitcoin.conf` /
+        /// `~/.bitcoin` if omitted).
         #[arg(long)]
-        blocks_dir: PathBuf,
+        blocks_dir: Option<PathBuf>,
+        /// Path to `bitcoin.conf` (defaults to `~/.bitcoin/bitcoin.conf`).
+        #[arg(long)]
+        bitcoin_conf: Option<PathBuf>,
+        /// Chain network hint when resolving `bitcoin.conf`.
+        #[arg(long, value_enum)]
+        network: Option<NetworkArg>,
         #[arg(long)]
         height: u32,
     },
@@ -393,9 +413,13 @@ enum Cmd {
     Verify {
         #[command(flatten)]
         ch: ChArgs,
-        /// Bitcoin Core RPC URL for the node-agreement check.
+        /// Bitcoin Core RPC URL for the node-agreement check (auto-resolved
+        /// from `bitcoin.conf` when `--bitcoin-conf` is given).
         #[arg(long)]
         rpc_url: Option<String>,
+        /// Path to `bitcoin.conf` (defaults to `~/.bitcoin/bitcoin.conf`).
+        #[arg(long)]
+        bitcoin_conf: Option<PathBuf>,
         /// Node `.cookie` file (used when --rpc-user/--rpc-password are absent).
         #[arg(long)]
         rpc_cookie: Option<PathBuf>,
@@ -453,12 +477,47 @@ fn main() -> Result<()> {
     run(cli)
 }
 
+/// Load and resolve `bitcoin.conf` parameters for CLI commands.
+fn resolve_bitcoin_params(
+    bitcoin_conf: Option<&std::path::Path>,
+    network: Option<Network>,
+    default_datadir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> Result<bidx_core::ResolvedBitcoinParams> {
+    let conf = bidx_core::BitcoinCoreConf::load_or_default(bitcoin_conf, default_datadir)?;
+    let fallback = default_datadir.unwrap_or_else(|| std::path::Path::new(".bitcoin"));
+    Ok(conf.resolve(network, fallback, home_dir))
+}
+
+/// Resolve `--blocks-dir` from an explicit flag or `bitcoin.conf` / default datadir.
+fn resolve_blocks_dir(
+    explicit: Option<PathBuf>,
+    params: &bidx_core::ResolvedBitcoinParams,
+) -> PathBuf {
+    explicit.unwrap_or_else(|| params.blocks_dir.clone())
+}
+
 /// Dispatch one parsed CLI invocation. Split from `main` so the command arms
 /// are reachable from unit tests (which cannot call `main`, since it parses the
 /// process argv and installs a global tracing subscriber).
 fn run(cli: Cli) -> Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let def_dir = bidx_core::default_bitcoin_datadir();
+
     match cli.cmd {
-        Cmd::Headers { blocks_dir } => {
+        Cmd::Headers {
+            blocks_dir,
+            bitcoin_conf,
+            network,
+        } => {
+            let net = network.map(Into::into);
+            let params = resolve_bitcoin_params(
+                bitcoin_conf.as_deref(),
+                net,
+                def_dir.as_deref(),
+                home.as_deref(),
+            )?;
+            let blocks_dir = resolve_blocks_dir(blocks_dir, &params);
             let (index, stats) =
                 bidx_parser::build_chain_index(&blocks_dir).context("header pass failed")?;
             println!(
@@ -475,6 +534,7 @@ fn run(cli: Cli) -> Result<()> {
 
         Cmd::Parse {
             blocks_dir,
+            bitcoin_conf,
             out,
             utxo,
             start,
@@ -507,6 +567,23 @@ fn run(cli: Cli) -> Result<()> {
             if !direct_clickhouse && out.is_none() {
                 anyhow::bail!("--out is required unless --direct-clickhouse is set");
             }
+            let net: Option<Network> = network.map(Into::into);
+            let params = resolve_bitcoin_params(
+                bitcoin_conf.as_deref(),
+                net,
+                def_dir.as_deref(),
+                home.as_deref(),
+            )?;
+            let blocks_dir = resolve_blocks_dir(blocks_dir, &params);
+            let rpc_cookie = rpc_cookie.or_else(|| {
+                bidx_core::discover_cookie_path(
+                    None,
+                    bitcoin_conf.as_deref(),
+                    net,
+                    def_dir.as_deref(),
+                    home.as_deref(),
+                )
+            });
             let out = out.unwrap_or_default();
             let stream_ch = if direct_clickhouse {
                 let loader = bidx_loader::ChLoader::new(ch.into())?;
@@ -546,7 +623,7 @@ fn run(cli: Cli) -> Result<()> {
                 rpc_cookie,
                 skip_disk_check,
                 skip_preflight,
-                network: network.map(Into::into),
+                network: net.or(Some(params.network)),
                 checkpoint_file,
                 orphan_blocks: None,
                 rpc_transport: None,
@@ -605,7 +682,20 @@ fn run(cli: Cli) -> Result<()> {
             println!("load complete ({addr_n} addresses, {sh_n} scripthashes indexed)");
         }
 
-        Cmd::Inspect { blocks_dir, height } => {
+        Cmd::Inspect {
+            blocks_dir,
+            bitcoin_conf,
+            network,
+            height,
+        } => {
+            let net = network.map(Into::into);
+            let params = resolve_bitcoin_params(
+                bitcoin_conf.as_deref(),
+                net,
+                def_dir.as_deref(),
+                home.as_deref(),
+            )?;
+            let blocks_dir = resolve_blocks_dir(blocks_dir, &params);
             pipeline::inspect_block(&blocks_dir, height)?;
         }
 
@@ -650,16 +740,39 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Verify {
             ch,
             rpc_url,
+            bitcoin_conf,
             rpc_cookie,
             rpc_user,
             rpc_password,
         } => {
+            let params = resolve_bitcoin_params(
+                bitcoin_conf.as_deref(),
+                None,
+                def_dir.as_deref(),
+                home.as_deref(),
+            )?;
+            let rpc_url = rpc_url.or_else(|| {
+                if bitcoin_conf.is_some() {
+                    Some(params.rpc_url.clone())
+                } else {
+                    None
+                }
+            });
+            let rpc_cookie = rpc_cookie.or_else(|| {
+                bidx_core::discover_cookie_path(
+                    None,
+                    bitcoin_conf.as_deref(),
+                    Some(params.network),
+                    def_dir.as_deref(),
+                    home.as_deref(),
+                )
+            });
             verify::run_verify(verify::VerifyArgs {
                 ch: ch.into(),
                 rpc_url,
                 rpc_cookie,
-                rpc_user,
-                rpc_password,
+                rpc_user: rpc_user.or(params.rpc_user),
+                rpc_password: rpc_password.or(params.rpc_password),
             })?;
         }
 
@@ -678,6 +791,7 @@ fn run(cli: Cli) -> Result<()> {
 
         Cmd::Live {
             rpc_url,
+            bitcoin_conf,
             cookie,
             rpc_user,
             rpc_password,
@@ -699,17 +813,33 @@ fn run(cli: Cli) -> Result<()> {
             ch_database,
             ch_secure,
         } => {
+            let net: Option<Network> = network.map(Into::into);
+            let params = resolve_bitcoin_params(
+                bitcoin_conf.as_deref(),
+                net,
+                def_dir.as_deref(),
+                home.as_deref(),
+            )?;
+            let cookie = cookie.or_else(|| {
+                bidx_core::discover_cookie_path(
+                    None,
+                    bitcoin_conf.as_deref(),
+                    net.or(Some(params.network)),
+                    def_dir.as_deref(),
+                    home.as_deref(),
+                )
+            });
             live::run_live(live::LiveConfig {
-                rpc_url,
+                rpc_url: rpc_url.unwrap_or(params.rpc_url),
                 cookie,
-                rpc_user,
-                rpc_password,
-                zmq,
+                rpc_user: rpc_user.or(params.rpc_user),
+                rpc_password: rpc_password.or(params.rpc_password),
+                zmq: zmq.or(params.zmq_hashblock),
                 utxo,
                 out,
                 max_reorg_depth,
-                blocks_dir,
-                network: network.map(Into::into),
+                blocks_dir: blocks_dir.or_else(|| Some(params.blocks_dir.clone())),
+                network: net.or(Some(params.network)),
                 // `--skip-preflight` is the umbrella bypass: it also disables
                 // the growth-projection disk check that otherwise runs after
                 // the live-node suite (both are pre-flight work).
@@ -1342,5 +1472,81 @@ mod tests {
             "--skip-preflight",
         ]);
         assert!(run(c).is_err());
+    }
+
+    #[test]
+    fn cli_resolves_parameters_from_bitcoin_conf() {
+        let dir = std::env::temp_dir().join(format!("bidx-cli-bconf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocks_base = dir.join("custom-blocks");
+        let blocks_dir = blocks_base.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+
+        // Write a valid synthetic blk00000.dat into blocks_dir.
+        let mut data = Vec::new();
+        data.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+        data.extend_from_slice(&80u32.to_le_bytes());
+        let mut hdr = [0u8; 80];
+        hdr[0] = 1;
+        hdr[79] = 1;
+        data.extend_from_slice(&hdr);
+        std::fs::write(blocks_dir.join("blk00000.dat"), &data).unwrap();
+
+        let conf_path = dir.join("bitcoin.conf");
+        std::fs::write(
+            &conf_path,
+            format!(
+                "datadir={}\nblocksdir={}\nrpcport=18443\nrpcuser=u\nrpcpassword=p\nzmqpubhashblock=tcp://127.0.0.1:28335\n",
+                dir.display(),
+                blocks_base.display()
+            ),
+        )
+        .unwrap();
+
+        // `bidx headers --bitcoin-conf <path>` resolves blocks_dir without --blocks-dir!
+        let c = cli(&[
+            "bidx",
+            "headers",
+            "--bitcoin-conf",
+            conf_path.to_str().unwrap(),
+        ]);
+        assert!(run(c).is_ok());
+
+        // `bidx inspect --bitcoin-conf <path> --height 99` resolves blocks_dir and fails on missing height.
+        let c = cli(&[
+            "bidx",
+            "inspect",
+            "--bitcoin-conf",
+            conf_path.to_str().unwrap(),
+            "--height",
+            "99",
+        ]);
+        assert!(run(c).is_err());
+
+        // `bidx verify --bitcoin-conf <path>` resolves rpc_url from bitcoin.conf.
+        with_fake_client("verify-bconf", || {
+            let c = cli(&[
+                "bidx",
+                "verify",
+                "--bitcoin-conf",
+                conf_path.to_str().unwrap(),
+            ]);
+            assert!(run(c).is_ok());
+        });
+
+        // `resolve_blocks_dir` falls back to `.bitcoin/blocks` when default_datadir is None and conf is empty.
+        let empty_conf = dir.join("empty.conf");
+        std::fs::write(&empty_conf, "").unwrap();
+        let empty_params = resolve_bitcoin_params(Some(&empty_conf), None, None, None).unwrap();
+        assert_eq!(
+            resolve_blocks_dir(None, &empty_params),
+            std::path::PathBuf::from(".bitcoin/blocks")
+        );
+        assert_eq!(
+            resolve_blocks_dir(Some(std::path::PathBuf::from("/explicit")), &empty_params),
+            std::path::PathBuf::from("/explicit")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

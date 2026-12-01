@@ -135,6 +135,31 @@ impl ChainIndex {
     pub fn is_last_height_in_file(&self, height: u32, file_id: u32) -> bool {
         self.file_max_height.get(file_id as usize).copied() == Some(height)
     }
+
+    /// Raw block payload byte size (excluding the 8-byte `blk*.dat` magic+len
+    /// prefix) for `height`, or `0` if `height` is out of range.
+    #[inline]
+    pub fn block_data_bytes(&self, height: u32) -> u64 {
+        self.by_height
+            .get(height as usize)
+            .map_or(0, |loc| loc.record_len.saturating_sub(8) as u64)
+    }
+
+    /// Total raw blockchain data bytes across `[start, end)` (clamped to the
+    /// indexed chain length). Used so sync progress and ETA reflect actual
+    /// blockchain data volume parsed rather than raw block height.
+    pub fn range_data_bytes(&self, start: u32, end: u32) -> u64 {
+        let len = self.by_height.len();
+        let s = (start as usize).min(len);
+        let e = (end as usize).min(len);
+        if s >= e {
+            return 0;
+        }
+        self.by_height[s..e]
+            .iter()
+            .map(|loc| loc.record_len.saturating_sub(8) as u64)
+            .sum()
+    }
 }
 
 /// Canonical transaction identifier: (height, tx_index) is unique even where
@@ -327,6 +352,12 @@ mod tests {
         assert!(idx.is_last_height_in_file(0, 1));
         assert!(!idx.is_last_height_in_file(1, 1));
         assert!(!idx.is_last_height_in_file(0, 99));
+        assert_eq!(idx.block_data_bytes(0), 80);
+        assert_eq!(idx.block_data_bytes(99), 0);
+        assert_eq!(idx.range_data_bytes(0, 1), 80);
+        assert_eq!(idx.range_data_bytes(0, 99), 80);
+        assert_eq!(idx.range_data_bytes(1, 1), 0);
+        assert_eq!(idx.range_data_bytes(5, 2), 0);
 
         idx.drop_hash_index();
         assert!(idx.hash_to_height.is_empty());

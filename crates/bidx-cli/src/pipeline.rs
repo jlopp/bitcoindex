@@ -233,7 +233,8 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         anyhow::bail!("empty range: start {start} >= end {end}");
     }
     let total = (end - start) as u64;
-    info!(start, end, total, "starting parse");
+    let total_bytes = index.range_data_bytes(start, end);
+    info!(start, end, total, total_bytes, "starting parse");
 
     // ---- disk-space pre-flight (only meaningful with --rpc-url) ----
     let network = cfg
@@ -450,10 +451,13 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     let (tx, rx) = bounded::<WorkItem>(CHANNEL_DEPTH);
     let (block_recycle_tx, block_recycle_rx) = bounded::<FullBlock>(RECYCLE_POOL_DEPTH);
 
-    let progress = ProgressBar::new(total);
+    // Progress and ETA are driven by raw blockchain bytes parsed rather than
+    // block height so early empty blocks do not wildly underestimate remaining
+    // sync time once full SegWit/Taproot blocks arrive.
+    let progress = ProgressBar::new(total_bytes);
     progress.set_style(
         ProgressStyle::with_template(
-            "{spinner} [{elapsed_precise}] {bar:40} {pos}/{len} blocks ({per_sec}, ETA {eta})",
+            "{spinner} [{elapsed_precise}] {bar:40} {bytes}/{total_bytes} ({binary_bytes_per_sec}, ETA {eta}) {msg}",
         )
         .unwrap(),
     );
@@ -1405,7 +1409,8 @@ fn consume_ordered(
         loop {
             while skipped_queue.remove(&next) {
                 tracing::info!(height = next, "skipping orphan block");
-                progress.inc(1);
+                let skipped_bytes = chain_index.map_or(0, |idx| idx.block_data_bytes(next));
+                progress.inc(skipped_bytes);
                 let _ = recorder.on_block_applied(next)?;
                 next += 1;
                 next_height.store(next, Ordering::Relaxed);
@@ -1494,15 +1499,18 @@ fn consume_ordered(
                 p.fetch_add(drained_n as u64, Ordering::Relaxed);
             }
 
+            let mut window_bytes = 0u64;
             for (h, block) in window.drain(..) {
+                window_bytes += block.block_row.size as u64;
                 if sink_tx.send(SinkMsg::Block { block }).is_err() {
                     return Err(reap_dead_sink(sink_handle));
                 }
-                progress.inc(1);
                 let _ = recorder.on_block_applied(h)?;
                 next = h + 1;
                 next_height.store(next, Ordering::Relaxed);
             }
+            progress.inc(window_bytes);
+            progress.set_message(format!("h={}/{end}", next.saturating_sub(1)));
             let cur_sink_ns = sink_nanos.load(Ordering::Relaxed);
             let sink_delta = cur_sink_ns.saturating_sub(prev_sink_nanos);
             prev_sink_nanos = cur_sink_ns;
@@ -2051,8 +2059,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: true,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
@@ -2101,8 +2109,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("ckpts2.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
@@ -2140,8 +2148,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("c")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
@@ -2185,8 +2193,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("c1")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
@@ -2215,8 +2223,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("c2")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
@@ -3025,6 +3033,94 @@ mod tests {
         )
         .unwrap_err();
         assert!(e2.to_string().contains("watchdog"), "got {e2}");
+
+        // 3. Progress bar tracks cumulative raw blockchain bytes (applied + skipped).
+        let byte_progress = ProgressBar::hidden();
+        let idx = bidx_core::ChainIndex {
+            by_height: vec![
+                BlockLocation {
+                    file_id: 0,
+                    offset: 0,
+                    record_len: 108, // 100 data bytes
+                },
+                BlockLocation {
+                    file_id: 0,
+                    offset: 108,
+                    record_len: 258, // 250 data bytes (skipped orphan)
+                },
+                BlockLocation {
+                    file_id: 0,
+                    offset: 366,
+                    record_len: 408, // 400 data bytes
+                },
+            ],
+            block_hashes: vec![bidx_core::Hash32::ZERO; 3],
+            hash_to_height: rustc_hash::FxHashMap::default(),
+            file_data_end: vec![774],
+            file_max_height: vec![2],
+        };
+        assert_eq!(idx.range_data_bytes(0, 3), 750);
+        byte_progress.set_length(idx.range_data_bytes(0, 3));
+        let (tx3, rx3) = bounded::<WorkItem>(4);
+        let mk_blk = |h: u32, sz: u32| FullBlock {
+            block_row: bidx_core::BlockRow {
+                height: h,
+                size: sz,
+                weight: sz * 4,
+                ..Default::default()
+            },
+            txs: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            witnesses: Vec::new(),
+        };
+        tx3.send(WorkItem::Block {
+            height: 0,
+            block: mk_blk(0, 100),
+        })
+        .unwrap();
+        tx3.send(WorkItem::Skipped { height: 1 }).unwrap();
+        tx3.send(WorkItem::Block {
+            height: 2,
+            block: mk_blk(2, 400),
+        })
+        .unwrap();
+        drop(tx3);
+        let next_h3 = AtomicU32::new(0);
+        let reorder3 = AtomicUsize::new(0);
+        consume_ordered(
+            rx3,
+            0,
+            3,
+            SinkBackend::Parquet {
+                out_dir: out_dir.clone(),
+                blocks_per_part: 10,
+                start_part: 0,
+                sink_cfg: SinkConfig::default(),
+                part_tx: None,
+            },
+            &store,
+            &byte_progress,
+            None,
+            &missing,
+            &recorder,
+            &reorder3,
+            &next_h3,
+            None,
+            &file_cache,
+            2,
+            Some(&idx),
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            byte_progress.position(),
+            750,
+            "progress position must equal total blockchain bytes parsed + skipped"
+        );
+        assert_eq!(byte_progress.length(), Some(750));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3156,8 +3252,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(transport)),
@@ -3219,8 +3315,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
@@ -3252,15 +3348,15 @@ mod tests {
             blocks_per_part: 10,
             threads: Some(1),
             rpc_url: Some("http://127.0.0.1:1".into()),
-            rpc_cookie: None, // no credentials → NodeClient::new errors
+            rpc_cookie: Some(utxo.join("nonexistent.cookie")), // missing cookie → NodeClient::new errors
             skip_disk_check: false,
             skip_preflight: false,
             network: Some(bidx_core::Network::Mainnet),
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
@@ -3321,8 +3417,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(TipsFailRpc { node_tip: 1 })),
@@ -3401,8 +3497,8 @@ mod tests {
             checkpoint_file: None, // exercise the default-path fallback
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(NoTipsRpc)),
@@ -3447,8 +3543,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(transport)),
@@ -3534,8 +3630,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: Some(Box::new(NoOrphanRpc { node_tip: 2 })),
@@ -3601,8 +3697,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
@@ -3703,8 +3799,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader,
@@ -3780,8 +3876,8 @@ mod tests {
             checkpoint_file: Some(utxo_direct.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: true,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: direct_loader,
@@ -3842,8 +3938,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("c1")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,
@@ -3874,8 +3970,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("c2")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
@@ -3921,8 +4017,8 @@ mod tests {
                 checkpoint_file: Some(utxo.join(format!("c-{tag}"))),
                 orphan_blocks: None,
                 capture_witness: false,
-                block_cache_mb: None,
-                utxo_cache_mb: None,
+                block_cache_mb: Some(16),
+                utxo_cache_mb: Some(4),
                 stats_interval: 0,
                 stream_clickhouse: Some(StreamClickHouseConfig {
                     loader: bidx_loader::ChLoader::with_client(
@@ -3968,8 +4064,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("c4")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
@@ -4010,8 +4106,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("c5")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
@@ -4050,8 +4146,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("c6")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
@@ -4092,8 +4188,8 @@ mod tests {
             checkpoint_file: Some(utxo.join("c7")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: Some(StreamClickHouseConfig {
                 loader: bidx_loader::ChLoader::with_client(
@@ -4243,8 +4339,8 @@ mod tests {
             checkpoint_file: Some(bad_utxo.join("ckpts.txt")),
             orphan_blocks: None,
             capture_witness: false,
-            block_cache_mb: None,
-            utxo_cache_mb: None,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
             rpc_transport: None,

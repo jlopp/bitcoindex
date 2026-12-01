@@ -3708,8 +3708,7 @@ mod tests {
             .unwrap();
         assert_eq!(restored.value_sat, 50_000);
         // Created outpoint in block 1 should be gone.
-        let gone = db.db.get_pinned(make_key(&spend_txid, 0)).unwrap();
-        assert!(gone.is_none());
+        assert!(db.db.get_pinned(make_key(&spend_txid, 0)).unwrap().is_none());
         // Undo record must be consumed: disconnecting again is an error.
         assert!(matches!(db.disconnect_block(1), Err(UtxoError::NoUndo(1))));
         // But live-mode set_tip still works after disconnect.
@@ -3722,6 +3721,7 @@ mod tests {
         let _ = db.approx_size_on_disk();
         let sz = db.disk_size_bytes();
         assert!(sz > 0, "expected non-zero on-disk size after apply+flush");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3735,6 +3735,7 @@ mod tests {
         let r = apply_test(&db, 0, &[tx_row(0, 0, [0x33u8; 32])], &inputs, &[]);
         assert_eq!(r.missing, 1);
         assert_eq!(r.inputs[0].spent_value_sat, 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3764,6 +3765,7 @@ mod tests {
         assert_eq!(r.fees[0], 100);
         // No undo logged; disconnect must fail.
         assert!(matches!(db.disconnect_block(1), Err(UtxoError::NoUndo(1))));
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3789,6 +3791,7 @@ mod tests {
         assert_eq!(r.inputs[0].spent_value_sat, 1000);
         // Now disconnect: the undo should handle the same-block spend cleanly.
         db.disconnect_block(0).unwrap();
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3842,6 +3845,7 @@ mod tests {
         // Disconnect must be a clean no-op on the set (nothing to restore,
         // nothing to delete that still exists).
         db.disconnect_block(0).unwrap();
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3877,6 +3881,7 @@ mod tests {
             DEFAULT_BLOCK_CACHE_BYTES >= 512 << 20,
             "cache must dominate the write buffer for the read path"
         );
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3900,6 +3905,7 @@ mod tests {
         assert_eq!(cache, want, "explicit block-cache size must reach the CF");
         // No recent cache requested → none enabled.
         assert!(db.cache_stats().is_none());
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3934,6 +3940,7 @@ mod tests {
             plan.recent_cache_bytes,
             "plan recent cache must reach the store"
         );
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
 
         // A zero recent cache in the plan disables it.
@@ -3947,6 +3954,7 @@ mod tests {
             db2.cache_stats().is_none(),
             "zero recent cache must disable it"
         );
+        drop(db2);
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
@@ -3985,6 +3993,7 @@ mod tests {
             plan.recent_cache_bytes,
             "bulk entry point must route the plan's recent cache"
         );
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4018,6 +4027,7 @@ mod tests {
         assert_eq!(r.inputs.len(), 1);
         assert_eq!(r.inputs[0].spent_value_sat, 5_000);
         assert_eq!(r.missing, 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4033,6 +4043,7 @@ mod tests {
             !live.finalize_bulk_load().unwrap(),
             "a live store must not compact on finalize"
         );
+        drop(live);
         let _ = std::fs::remove_dir_all(&dir);
 
         let dir2 = tmp_path("plainfinalize");
@@ -4041,6 +4052,7 @@ mod tests {
             !plain.finalize_bulk_load().unwrap(),
             "a bulk store that never deferred must be a finalize no-op"
         );
+        drop(plain);
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
@@ -4071,6 +4083,7 @@ mod tests {
         );
         assert_eq!(r.cache_hits, 1, "recent spend must hit the cache");
         assert_eq!(r.db_lookups, 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4141,6 +4154,7 @@ mod tests {
             "a real database read must take measurable time"
         );
         assert_eq!(r.missing, 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4160,6 +4174,7 @@ mod tests {
         assert_eq!(r.db_lookups, 0);
         assert_eq!(r.pending_hits, 1);
         assert_eq!(r.db_nanos, 0, "no database read means no database time");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4177,6 +4192,7 @@ mod tests {
         assert_eq!(r.db_lookups, 0);
         assert_eq!(r.pending_hits, 0);
         assert_eq!(r.inputs[0].spent_value_sat, 0, "coinbase produces no spend");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4221,6 +4237,7 @@ mod tests {
         assert_eq!(r.inputs[0].spent_height, 0);
         assert_eq!(r.inputs[0].spent_address_hash, [0xEEu8; 32]);
         assert_eq!(r.fees[0], 4_242, "fee comes from the cached input value");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4244,6 +4261,7 @@ mod tests {
         assert_eq!(r.db_lookups, 1, "no cache means the database must be read");
         assert_eq!(r.inputs[0].spent_value_sat, 100);
         assert!(db.cache_stats().is_none(), "cache is disabled");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4288,6 +4306,7 @@ mod tests {
         assert_eq!(r.missing, 0, "eviction must not lose data");
         assert_eq!(r.inputs[0].spent_value_sat, 999);
         assert_eq!(r.inputs[0].spent_height, 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4347,6 +4366,7 @@ mod tests {
         assert_eq!(r.db_lookups, 2);
         assert_eq!(r.cache_hits, 0);
         assert_eq!(r.missing, 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4393,6 +4413,7 @@ mod tests {
         assert!(stats.misses >= 1, "second spend of a spent outpoint missed");
         let rate = stats.hit_rate().expect("lookups happened");
         assert!((0.0..=1.0).contains(&rate));
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4442,6 +4463,7 @@ mod tests {
                 "unspent outpoint missing from undo.created"
             );
         }
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4463,6 +4485,7 @@ mod tests {
         assert_eq!(db.tip().unwrap().unwrap(), a);
         db.set_tip(&b).unwrap();
         assert_eq!(db.tip().unwrap().unwrap(), b);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4734,7 +4757,7 @@ mod tests {
     #[test]
     fn relieve_pressure_shrinks_and_reclaim_headroom_restores_both_caches() {
         let dir = tmp_path("relieve");
-        let db = UtxoStore::open_tuned(&dir, 256 << 20, 64 << 20).unwrap();
+        let db = UtxoStore::open_tuned(&dir, 256 << 20, 4 << 20).unwrap();
         // Fill the recent cache to capacity so a 25% trim forces real eviction.
         let val = UtxoValue {
             value_sat: 1,
@@ -4742,7 +4765,7 @@ mod tests {
             height: 0,
             address_hash: [0; 32],
         };
-        let budget_entries = (64 << 20) / CACHE_ENTRY_COST;
+        let budget_entries = (4 << 20) / CACHE_ENTRY_COST;
         let filled = budget_entries * 3 / 2;
         {
             let mut c = db.recent.as_ref().unwrap().lock();
@@ -4759,39 +4782,40 @@ mod tests {
         assert_eq!(db.reclaim_headroom(1 << 30), 0);
 
         let freed = db.relieve_pressure().unwrap();
-        // Recent cache trimmed 25% (64 MiB -> 48 MiB) plus block cache trimmed
-        // 25% (256 MiB -> 192 MiB) = 80 MiB.
-        assert_eq!(freed, (16 << 20) + (64 << 20));
+        // Recent cache trimmed 25% (4 MiB -> 3 MiB) plus block cache trimmed
+        // 25% (256 MiB -> 192 MiB) = 65 MiB.
+        assert_eq!(freed, (1 << 20) + (64 << 20));
         assert_eq!(db.block_cache_capacity(), 192 << 20);
         let after = db.cache_stats().unwrap();
-        assert_eq!(after.budget_bytes, 48 << 20);
+        assert_eq!(after.budget_bytes, 3 << 20);
         assert!(after.entries < before.entries, "relief must evict entries");
         assert!(after.bytes <= after.budget_bytes);
 
-        // A second call trims another 25%: recent 48->36 MiB, block 192->144 MiB.
+        // A second call trims another 25%: recent 3->2.25 MiB, block 192->144 MiB.
         let freed2 = db.relieve_pressure().unwrap();
-        assert_eq!(freed2, (12 << 20) + (48 << 20));
+        assert_eq!(freed2, (768 << 10) + (48 << 20));
         assert_eq!(db.block_cache_capacity(), 144 << 20);
-        assert_eq!(db.cache_stats().unwrap().budget_bytes, 36 << 20);
+        assert_eq!(db.cache_stats().unwrap().budget_bytes, 2304 << 10);
 
-        // Reclaim with ample headroom grows each by +25% (`36 -> 45 MiB`, `144 -> 180 MiB`)
-        // and subsequent steps converge cleanly and clamp at `(64 MiB, 256 MiB)`.
+        // Reclaim with ample headroom grows each by +25% (`2.25 -> 2.8125 MiB`, `144 -> 180 MiB`)
+        // and subsequent steps converge cleanly and clamp at `(4 MiB, 256 MiB)`.
         let grown1 = db.reclaim_headroom(1 << 30);
-        assert_eq!(grown1, (9 << 20) + (36 << 20));
-        assert_eq!(db.cache_stats().unwrap().budget_bytes, 45 << 20);
+        assert_eq!(grown1, (576 << 10) + (36 << 20));
+        assert_eq!(db.cache_stats().unwrap().budget_bytes, 2880 << 10);
         assert_eq!(db.block_cache_capacity(), 180 << 20);
 
         // Bounded `max_add_bytes` caps the step strictly below `max_add_bytes`.
-        let grown_small = db.reclaim_headroom(4 << 20);
-        assert!(grown_small > 0 && grown_small <= (4 << 20));
+        let grown_small = db.reclaim_headroom(512 << 10);
+        assert!(grown_small > 0 && grown_small <= (512 << 10));
 
         // Converge all the way back to the exact initial caps.
         for _ in 0..8 {
             db.reclaim_headroom(1 << 30);
         }
-        assert_eq!(db.cache_stats().unwrap().budget_bytes, 64 << 20);
+        assert_eq!(db.cache_stats().unwrap().budget_bytes, 4 << 20);
         assert_eq!(db.block_cache_capacity(), 256 << 20);
         assert_eq!(db.reclaim_headroom(1 << 30), 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4809,6 +4833,7 @@ mod tests {
             0,
             "already at both cache floors"
         );
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4840,6 +4865,7 @@ mod tests {
         let db2 = UtxoStore::open(&dir2).unwrap();
         assert!(!db2.statistics_enabled());
         assert!(db2.cache_stats().is_none());
+        drop((db, db2));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
@@ -4858,6 +4884,7 @@ mod tests {
         let r = apply_test(&db, 0, &[tx_row(0, 0, [0x88u8; 32])], &inputs, &[]);
         assert_eq!(r.missing, 1);
         assert_eq!(r.inputs[0].spent_value_sat, 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4875,12 +4902,14 @@ mod tests {
         assert!(with_stats
             .iter()
             .all(|l| l.contains("stall") || l.contains("Stall")));
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
 
         let dir2 = tmp_path("stalloff");
         let db2 = UtxoStore::open(&dir2).unwrap();
         assert!(!db2.statistics_enabled());
         assert!(db2.stall_report().is_empty());
+        drop(db2);
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
@@ -4953,6 +4982,7 @@ mod tests {
         assert_eq!(res.inputs[1].prev_txid, tx_low);
         assert_eq!(res.inputs[1].spent_value_sat, 20_000);
 
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5069,6 +5099,7 @@ mod tests {
         assert_eq!(r.missing, 0);
         assert_eq!(r.fees, vec![330]);
         assert_eq!(db.cache_stats().unwrap().entries, 1);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5146,6 +5177,7 @@ mod tests {
         assert_eq!(r.missing, 0);
         assert_eq!(r.fees, vec![1_000]);
         live.disconnect_block(2).unwrap();
+        drop(live);
         let _ = std::fs::remove_dir_all(&dir_reopen);
     }
 
@@ -5459,6 +5491,7 @@ mod tests {
         assert_eq!(ls.missing, 2);
         live_s.disconnect_block(1).unwrap();
 
+        drop((win_db, seq_db, nocache, live_s));
         let _ = std::fs::remove_dir_all(&dir_win);
         let _ = std::fs::remove_dir_all(&dir_seq);
         let _ = std::fs::remove_dir_all(&dir_nocache);
@@ -5507,6 +5540,7 @@ mod tests {
                 || tiny.db.get_pinned(make_key(&t4, 1)).unwrap().is_some()
         );
         assert!(tiny.db.get_pinned(make_key(&t4, 2)).unwrap().is_some());
+        drop(tiny);
         let _ = std::fs::remove_dir_all(&dir_evict);
     }
 
@@ -5515,6 +5549,7 @@ mod tests {
         let dir_off = tmp_path("stats_off");
         let off = UtxoStore::open(&dir_off).unwrap();
         assert!(off.statistics_counters().is_empty());
+        drop(off);
         let _ = std::fs::remove_dir_all(&dir_off);
 
         let dir_on = tmp_path("stats_on");
@@ -5551,6 +5586,7 @@ mod tests {
         assert!(counters
             .iter()
             .any(|(k, _)| k == "stat_bloom_filter_useful"));
+        drop(on);
         let _ = std::fs::remove_dir_all(&dir_on);
 
         // Exercise synthetic edge lines in `parse_options_statistics` (missing
@@ -5737,6 +5773,7 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
             .unwrap();
         assert_eq!(s3.cache_hits, 20);
         assert_eq!(s3.db_lookups, 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
 
         // 3. Multi-block window on a no-cache store with a non-coinbase miss
@@ -5785,6 +5822,7 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
         let g_nc = nc.quick_gauge();
         assert_eq!(g_nc.recent_cache_budget_bytes, 0);
         assert_eq!(g_nc.recent_cache_entries, 0);
+        drop(nc);
         let _ = std::fs::remove_dir_all(&dir_nc);
 
         let dir_g = tmp_path("quick_gauge_cached");
@@ -5792,6 +5830,7 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
         let g_c = cached.quick_gauge();
         assert!(g_c.recent_cache_budget_bytes >= 4 * 1024 * 1024);
         assert!(g_c.block_cache_capacity > 0);
+        drop(cached);
         let _ = std::fs::remove_dir_all(&dir_g);
     }
 
@@ -5869,6 +5908,7 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
             assert_eq!(b1.2[i].spent_value_sat, 10_000 + i as u64);
         }
         assert_eq!(b1.2[n as usize].spent_value_sat, 0);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,5 +1,6 @@
 //! Core types and primitives shared across the Bitcoin indexer.
 
+pub mod bitcoin_conf;
 pub mod cursor;
 pub mod disk;
 pub mod hash;
@@ -8,6 +9,10 @@ pub mod script;
 pub mod sys;
 pub mod types;
 
+pub use bitcoin_conf::{
+    default_bitcoin_conf_path, default_bitcoin_datadir, default_rpc_port, discover_cookie_path,
+    expand_tilde, network_subdir, BitcoinCoreConf, ResolvedBitcoinParams,
+};
 pub use cursor::Cursor;
 pub use disk::{
     append_checkpoint, blocks_dir_chain_bytes, dir_size_bytes, free_space_bytes, fs_stat,
