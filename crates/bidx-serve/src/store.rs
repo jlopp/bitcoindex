@@ -973,6 +973,16 @@ impl Store {
         );
         self.query(&sql)
     }
+
+    /// Look up the transaction id at `(height, tx_index)` (for `blockchain.transaction.id_from_pos`).
+    pub fn txid_at(&self, height: u32, tx_index: u32) -> Result<Option<String>, StoreError> {
+        let sql = format!(
+            "SELECT hex(txid) AS txid FROM {}.transactions \
+             WHERE height = {} AND tx_index = {} LIMIT 1",
+            self.db, height, tx_index
+        );
+        Ok(self.query::<TxidRow>(&sql)?.into_iter().next().map(|r| r.txid))
+    }
 }
 
 /// Parse a 64-char hex string into 32 bytes.
@@ -1561,5 +1571,16 @@ mod tests {
         assert!(req.contains("database=default"), "request was: {req}");
         // No password → no key header.
         assert!(!req.to_ascii_lowercase().contains("x-clickhouse-key"));
+    }
+
+    #[test]
+    fn txid_at_returns_some_or_none() {
+        let t = MockTransport::ok(r#"{"data":[{"txid":"aabb"}],"rows":1}"#);
+        let s = Store::new(Box::new(t), "bitcoin");
+        assert_eq!(s.txid_at(10, 2).unwrap().as_deref(), Some("aabb"));
+
+        let t_empty = MockTransport::ok(r#"{"data":[],"rows":0}"#);
+        let s_empty = Store::new(Box::new(t_empty), "bitcoin");
+        assert!(s_empty.txid_at(10, 99).unwrap().is_none());
     }
 }

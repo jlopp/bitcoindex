@@ -187,7 +187,7 @@ pub struct BlockRow {
     pub coinbase_value: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TxRow {
     pub height: u32,
     pub tx_index: u16,
@@ -203,7 +203,7 @@ pub struct TxRow {
     pub has_witness: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InputRow {
     pub height: u32,
     pub tx_index: u16,
@@ -230,7 +230,7 @@ pub struct InputRow {
     pub spent_height: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputRow {
     pub height: u32,
     pub tx_index: u16,
@@ -365,5 +365,8 @@ mod tests {
         idx.by_height.clear();
         assert_eq!(idx.tip_height(), None);
         assert_eq!(BlockRow::default().height, 0);
+        assert_eq!(TxRow::default().height, 0);
+        assert_eq!(InputRow::default().height, 0);
+        assert_eq!(OutputRow::default().height, 0);
     }
 }

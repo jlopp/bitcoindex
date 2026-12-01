@@ -115,8 +115,22 @@ where
         }
     }
 
+    // Stateful Electrum 1.4 TCP / TLS / WebSocket listeners (optional).
+    let broker = Arc::new(bidx_serve::electrum_server::SubscriptionBroker::new(
+        service.cfg.electrum_server.max_clients,
+        service.cfg.electrum_server.max_subs_per_client,
+    ));
+    let electrum_handle = bidx_serve::electrum_server::spawn_electrum_listeners(
+        service.clone(),
+        broker,
+        stop.clone(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
     // Main API listener (blocks until drained).
-    serve_fn(&api_addr, service, stop).context("serve failed")?;
+    serve_fn(&api_addr, service, stop.clone()).context("serve failed")?;
+    stop.trigger();
+    electrum_handle.join();
     tracing::info!("bidx serve stopped");
     Ok(())
 }

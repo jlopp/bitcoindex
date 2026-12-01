@@ -1,17 +1,21 @@
-//! Electrum JSON-RPC method handling aligned with `spesmilo/electrumx` and `electrs`.
+//! Electrum 1.4 JSON-RPC method handling aligned with `spesmilo/electrumx` and
+//! `Blockstream/electrs`.
 //!
-//! Implements the subset of the Electrum protocol that Fulcrum/electrs/electrumx
-//! clients (and wallets built on them) use for confirmed-chain queries. Mempool
-//! methods return empty results, because this index serves confirmed history
-//! only — that is honest and keeps `get_mempool`/fee methods well-defined.
+//! Supports both confirmed ClickHouse chain queries and real-time in-memory
+//! mempool queries (`blockchain.scripthash.get_mempool`, `get_balance` unconfirmed
+//! delta, `get_history`, `listunspent`, `subscribe`, `mempool.get_fee_histogram`,
+//! `blockchain.estimatefee`, `blockchain.transaction.get`, `broadcast`,
+//! `get_merkle`, and `id_from_pos`).
 //!
 //! Scripthashes arrive in Electrum *display* order (reversed sha256) and are
-//! resolved through the `scripthash_map` table. Valid 64-hex scripthashes that
-//! have never appeared on chain resolve cleanly to zero balance, empty history /
-//! UTXO lists, and `null` subscription status, matching `electrumx` and `electrs`.
+//! resolved through `scripthash_map` (with fallback to live mempool outputs for
+//! brand-new addresses that have not yet confirmed on chain). Valid 64-hex
+//! scripthashes that have never appeared resolve cleanly to zero balance, empty
+//! history / UTXO lists, and `null` subscription status.
 
 use crate::config::Config;
 use crate::store::{self, Store, StoreError};
+use bidx_live::{Mempool, NodeClient, PrevoutLookup};
 use rustc_hash::FxHashSet;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -57,11 +61,35 @@ impl From<StoreError> for RpcError {
 pub struct Electrum<'a> {
     pub store: &'a Store,
     pub cfg: &'a Config,
+    pub mempool: Option<&'a Mempool>,
+    pub node: Option<&'a NodeClient>,
+    pub utxo: Option<&'a dyn PrevoutLookup>,
 }
 
 impl<'a> Electrum<'a> {
     pub fn new(store: &'a Store, cfg: &'a Config) -> Self {
-        Electrum { store, cfg }
+        Electrum {
+            store,
+            cfg,
+            mempool: None,
+            node: None,
+            utxo: None,
+        }
+    }
+
+    pub fn with_mempool(mut self, mempool: Option<&'a Mempool>) -> Self {
+        self.mempool = mempool;
+        self
+    }
+
+    pub fn with_node(mut self, node: Option<&'a NodeClient>) -> Self {
+        self.node = node;
+        self
+    }
+
+    pub fn with_utxo(mut self, utxo: Option<&'a dyn PrevoutLookup>) -> Self {
+        self.utxo = utxo;
+        self
     }
 
     /// Dispatch a JSON-RPC call. `params` is the JSON-RPC params value (array
@@ -70,6 +98,9 @@ impl<'a> Electrum<'a> {
         match method {
             "server.version" => Ok(json!(["bidx", "1.4"])),
             "server.banner" => Ok(json!("bitcoindex serving layer")),
+            "server.features" => self.server_features(),
+            "server.peers.subscribe" => Ok(json!([])),
+            "server.donation_address" => Ok(json!("")),
             "server.ping" => Ok(Value::Null),
             "blockchain.headers.subscribe" => self.headers_subscribe(),
             "blockchain.block.header" => self.block_header(params),
@@ -79,29 +110,72 @@ impl<'a> Electrum<'a> {
             "blockchain.scripthash.get_mempool" => self.get_mempool(params),
             "blockchain.scripthash.listunspent" => self.list_unspent(params),
             "blockchain.scripthash.subscribe" => self.subscribe(params),
-            "blockchain.estimatefee" => Ok(json!(-1)),
+            "blockchain.scripthash.unsubscribe" => self.unsubscribe(params),
+            "blockchain.transaction.get" => self.transaction_get(params),
+            "blockchain.transaction.broadcast" => self.transaction_broadcast(params),
+            "blockchain.transaction.get_merkle" => self.transaction_get_merkle(params),
+            "blockchain.transaction.id_from_pos" => self.transaction_id_from_pos(params),
+            "blockchain.estimatefee" => self.estimate_fee(params),
             "blockchain.relayfee" => Ok(json!(0.00001)),
-            "mempool.get_fee_histogram" => Ok(json!([])),
+            "mempool.get_fee_histogram" => self.fee_histogram(),
             other => Err(RpcError::method_not_found(other)),
         }
     }
 
+    fn server_features(&self) -> Result<Value, RpcError> {
+        let genesis_hash = match self.store.block_by_height(0)? {
+            Some(b) => store::reverse_hex(&b.hash)?,
+            None => genesis_display_hex(self.cfg.network.to_core()).to_string(),
+        };
+        Ok(json!({
+            "genesis_hash": genesis_hash,
+            "hash_function": "sha256",
+            "protocol_min": "1.4",
+            "protocol_max": "1.4",
+            "server_version": "bidx",
+            "pruning": Value::Null,
+        }))
+    }
+
     /// Validate an Electrum scripthash param (display order, 64 hex chars) and
-    /// resolve it via `scripthash_map`. Returns `Ok(None)` when the scripthash
-    /// is valid 32-byte hex that has never appeared on chain.
-    fn resolve(&self, params: &Value) -> Result<Option<(u8, [u8; 32])>, RpcError> {
+    /// resolve it via `scripthash_map` (falling back to live mempool outputs).
+    /// Returns `Ok(None)` when the scripthash is valid 32-byte hex that has
+    /// never appeared on chain or in the mempool.
+    pub fn resolve(&self, params: &Value) -> Result<Option<(u8, [u8; 32])>, RpcError> {
         let sh = params
             .get(0)
             .and_then(|v| v.as_str())
             .ok_or_else(|| RpcError::invalid_params("missing scripthash"))?;
         let lower = sh.to_ascii_lowercase();
-        let raw = store::parse_hex32(&lower).map_err(|_| RpcError::invalid_params("bad scripthash"))?;
+        let raw =
+            store::parse_hex32(&lower).map_err(|_| RpcError::invalid_params("bad scripthash"))?;
         let mut bytes = raw;
         bytes.reverse();
-        Ok(self.store.resolve_scripthash(&bytes)?)
+        if let Some(found) = self.store.resolve_scripthash(&bytes)? {
+            return Ok(Some(found));
+        }
+        if let Some(mp) = self.mempool {
+            if let Some(found) = mp.resolve_scripthash(&bytes) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
 
-    fn headers_subscribe(&self) -> Result<Value, RpcError> {
+    /// Parse and reverse a display-order scripthash string into forward wire `SHA256(scriptPubKey)`.
+    pub fn parse_scripthash_param(params: &Value) -> Result<([u8; 32], String), RpcError> {
+        let sh = params
+            .get(0)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::invalid_params("missing scripthash"))?;
+        let lower = sh.to_ascii_lowercase();
+        let mut bytes =
+            store::parse_hex32(&lower).map_err(|_| RpcError::invalid_params("bad scripthash"))?;
+        bytes.reverse();
+        Ok((bytes, lower))
+    }
+
+    pub fn headers_subscribe(&self) -> Result<Value, RpcError> {
         let h = self
             .store
             .tip_height()?
@@ -118,16 +192,40 @@ impl<'a> Electrum<'a> {
             .get(0)
             .and_then(|v| v.as_u64())
             .ok_or_else(|| RpcError::invalid_params("missing height"))? as u32;
+        let cp_height = params.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let block = self
             .store
             .block_by_height(height)?
             .ok_or_else(|| RpcError::invalid_params("height out of range"))?;
-        Ok(json!(block.header_hex()?))
+        let hdr_hex = block.header_hex()?;
+        if cp_height == 0 {
+            return Ok(json!(hdr_hex));
+        }
+        if cp_height < height {
+            return Err(RpcError::invalid_params("cp_height < height"));
+        }
+        // Build header merkle proof over `[0..=cp_height]` when `cp_height > 0`.
+        let mut leaf_hashes: Vec<[u8; 32]> = Vec::with_capacity((cp_height + 1) as usize);
+        for h in 0..=cp_height {
+            let b = self
+                .store
+                .block_by_height(h)?
+                .ok_or_else(|| RpcError::invalid_params("cp_height out of range"))?;
+            let wire = store::parse_hex32(&b.hash)?;
+            leaf_hashes.push(wire);
+        }
+        let (branch, root) = merkle_branch_and_root(&leaf_hashes, height as usize);
+        Ok(json!({
+            "header": hdr_hex,
+            "root": display_hash(&root),
+            "branch": branch,
+        }))
     }
 
     fn block_headers(&self, params: &Value) -> Result<Value, RpcError> {
         let start = params.get(0).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let count = params.get(1).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+        let cp_height = params.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let count = count.min(2016); // Electrum protocol cap
         let mut hex = String::with_capacity(count as usize * 160);
         let mut got = 0u32;
@@ -137,6 +235,28 @@ impl<'a> Electrum<'a> {
             };
             hex.push_str(&b.header_hex()?);
             got += 1;
+        }
+        if cp_height > 0 && got > 0 {
+            let last_h = start + got - 1;
+            if cp_height < last_h {
+                return Err(RpcError::invalid_params("cp_height < start + count - 1"));
+            }
+            let mut leaf_hashes: Vec<[u8; 32]> = Vec::with_capacity((cp_height + 1) as usize);
+            for h in 0..=cp_height {
+                let b = self
+                    .store
+                    .block_by_height(h)?
+                    .ok_or_else(|| RpcError::invalid_params("cp_height out of range"))?;
+                leaf_hashes.push(store::parse_hex32(&b.hash)?);
+            }
+            let (branch, root) = merkle_branch_and_root(&leaf_hashes, last_h as usize);
+            return Ok(json!({
+                "count": got,
+                "max": 2016,
+                "hex": hex,
+                "root": display_hash(&root),
+                "branch": branch,
+            }));
         }
         Ok(json!({ "count": got, "max": 2016, "hex": hex }))
     }
@@ -149,7 +269,11 @@ impl<'a> Electrum<'a> {
             Some(s) => s.funded_sum.saturating_sub(s.spent_sum),
             None => 0,
         };
-        Ok(json!({ "confirmed": confirmed, "unconfirmed": 0 }))
+        let unconfirmed = self
+            .mempool
+            .map(|mp| mp.address_unconfirmed_delta(&hash))
+            .unwrap_or(0);
+        Ok(json!({ "confirmed": confirmed, "unconfirmed": unconfirmed }))
     }
 
     fn get_history(&self, params: &Value) -> Result<Value, RpcError> {
@@ -157,17 +281,41 @@ impl<'a> Electrum<'a> {
             return Ok(json!([]));
         };
         let rows = self.store.address_history(&hash, ELECTRUM_ROW_CAP)?;
-        let out: Vec<Value> = dedup_history(&rows)
+        let mut out: Vec<Value> = dedup_history(&rows)
             .into_iter()
             .map(|(disp, height)| json!({ "tx_hash": disp, "height": height }))
             .collect();
+        if let Some(mp) = self.mempool {
+            for item in mp.electrum_mempool(&hash) {
+                out.push(json!({
+                    "tx_hash": display_hash(&item.txid),
+                    "height": item.height,
+                    "fee": item.fee,
+                }));
+            }
+        }
         Ok(json!(out))
     }
 
     fn get_mempool(&self, params: &Value) -> Result<Value, RpcError> {
-        // Validate scripthash parameter like electrumx / electrs, then return empty mempool.
-        let _ = self.resolve(params)?;
-        Ok(json!([]))
+        let Some((_, hash)) = self.resolve(params)? else {
+            return Ok(json!([]));
+        };
+        let Some(mp) = self.mempool else {
+            return Ok(json!([]));
+        };
+        let out: Vec<Value> = mp
+            .electrum_mempool(&hash)
+            .into_iter()
+            .map(|item| {
+                json!({
+                    "tx_hash": display_hash(&item.txid),
+                    "height": item.height,
+                    "fee": item.fee,
+                })
+            })
+            .collect();
+        Ok(json!(out))
     }
 
     fn list_unspent(&self, params: &Value) -> Result<Value, RpcError> {
@@ -175,35 +323,318 @@ impl<'a> Electrum<'a> {
             return Ok(json!([]));
         };
         let rows = self.store.address_utxos(&hash, ELECTRUM_ROW_CAP)?;
-        let out: Vec<Value> = rows
-            .iter()
-            .map(|u| {
-                json!({
-                    "tx_hash": store::reverse_hex(&u.txid).unwrap_or_else(|_| u.txid.clone()),
-                    "tx_pos": u.output_index,
-                    "height": u.height,
-                    "value": u.value_sat,
-                })
-            })
-            .collect();
+        let mut out: Vec<Value> = Vec::with_capacity(rows.len());
+        for u in &rows {
+            if let Some(mp) = self.mempool {
+                if let Ok(txid_wire) = store::parse_hex32(&u.txid) {
+                    if mp.outpoint_spend(&txid_wire, u.output_index).is_some() {
+                        continue;
+                    }
+                }
+            }
+            out.push(json!({
+                "tx_hash": store::reverse_hex(&u.txid).unwrap_or_else(|_| u.txid.clone()),
+                "tx_pos": u.output_index,
+                "height": u.height,
+                "value": u.value_sat,
+            }));
+        }
+        if let Some(mp) = self.mempool {
+            for mu in mp.address_unspent_outputs(&hash) {
+                out.push(json!({
+                    "tx_hash": display_hash(&mu.txid),
+                    "tx_pos": mu.vout,
+                    "height": 0,
+                    "value": mu.value_sat,
+                }));
+            }
+        }
         Ok(json!(out))
     }
 
     /// `blockchain.scripthash.subscribe` returns the current status hash (or
-    /// `null` when the scripthash has no history). Without a mempool the status
-    /// is a pure function of deduplicated confirmed history, computed the
-    /// Electrum way: `sha256(concat("{tx_hash}:{height}:" for each unique tx,
-    /// in ascending (height, tx_index) order))`.
-    fn subscribe(&self, params: &Value) -> Result<Value, RpcError> {
+    /// `null` when the scripthash has no confirmed or mempool history).
+    /// Computed per Electrum 1.4: `sha256(concat("{tx_hash}:{height}:" for each
+    /// confirmed tx in ascending `(height, tx_index)` order followed by mempool
+    /// entries `{tx_hash}:{0|-1}:"))`.
+    pub fn subscribe(&self, params: &Value) -> Result<Value, RpcError> {
         let Some((_, hash)) = self.resolve(params)? else {
             return Ok(Value::Null);
         };
-        let rows = self.store.address_history(&hash, ELECTRUM_ROW_CAP)?;
-        Ok(match scripthash_status(&rows) {
+        self.status_for_address_hash(&hash)
+    }
+
+    pub fn status_for_address_hash(&self, hash: &[u8; 32]) -> Result<Value, RpcError> {
+        let rows = self.store.address_history(hash, ELECTRUM_ROW_CAP)?;
+        let mp_items = self
+            .mempool
+            .map(|mp| mp.electrum_mempool(hash))
+            .unwrap_or_default();
+        Ok(match scripthash_status_with_mempool(&rows, &mp_items) {
             Some(s) => json!(s),
             None => Value::Null,
         })
     }
+
+    fn unsubscribe(&self, params: &Value) -> Result<Value, RpcError> {
+        let _ = Self::parse_scripthash_param(params)?;
+        Ok(json!(true))
+    }
+
+    fn estimate_fee(&self, params: &Value) -> Result<Value, RpcError> {
+        let target = params
+            .get(0)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| RpcError::invalid_params("missing confirmation target"))?
+            as u32;
+        if target == 0 {
+            return Err(RpcError::invalid_params("target must be >= 1"));
+        }
+        let Some(mp) = self.mempool else {
+            return Ok(json!(-1));
+        };
+        let sat_vb = mp.estimate_fee_sat_vb(target);
+        // Convert `sat/vB` to `BTC/kvB` (`sat/vB * 1000 / 100_000_000 = sat/vB / 100_000`).
+        let btc_kvb = ((sat_vb / 100_000.0) * 1e8).round() / 1e8;
+        Ok(json!(btc_kvb))
+    }
+
+    fn fee_histogram(&self) -> Result<Value, RpcError> {
+        let Some(mp) = self.mempool else {
+            return Ok(json!([]));
+        };
+        let hist: Vec<Value> = mp
+            .fee_histogram()
+            .into_iter()
+            .map(|(rate, vsize)| json!([rate, vsize]))
+            .collect();
+        Ok(json!(hist))
+    }
+
+    fn transaction_get(&self, params: &Value) -> Result<Value, RpcError> {
+        let txid_disp = params
+            .get(0)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::invalid_params("missing tx_hash"))?;
+        let verbose = params.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+        let wire = parse_display_txid(txid_disp)?;
+
+        let raw_opt = if let Some(mp) = self.mempool.and_then(|m| m.get_tx(&wire)) {
+            Some(mp.raw)
+        } else if let Some(node) = self.node {
+            match node.get_raw_transaction(&bidx_core::Hash32(wire)) {
+                Ok(raw) => Some(raw),
+                Err(bidx_live::RpcError::Rpc { code: -5, .. }) => None,
+                Err(e) => return Err(RpcError::internal(&e.to_string())),
+            }
+        } else {
+            None
+        };
+
+        let Some(raw) = raw_opt else {
+            return Err(RpcError::invalid_params("unknown transaction"));
+        };
+        let raw_hex = store::to_hex(&raw);
+        if !verbose {
+            return Ok(json!(raw_hex));
+        }
+
+        // Verbose response: enrich with confirmation metadata if mined.
+        let mut obj = serde_json::Map::new();
+        obj.insert("txid".into(), json!(txid_disp.to_ascii_lowercase()));
+        obj.insert("hex".into(), json!(raw_hex));
+        if let Some(tx_row) = self.store.tx(&wire)? {
+            obj.insert("version".into(), json!(tx_row.version));
+            obj.insert("locktime".into(), json!(tx_row.locktime));
+            obj.insert("size".into(), json!(tx_row.size));
+            obj.insert("vsize".into(), json!(tx_row.weight.div_ceil(4)));
+            obj.insert("weight".into(), json!(tx_row.weight));
+            if let Some(b) = self.store.block_by_height(tx_row.height)? {
+                let tip = self.store.tip_height()?.unwrap_or(tx_row.height);
+                let confs = tip.saturating_sub(tx_row.height) + 1;
+                obj.insert("blockhash".into(), json!(store::reverse_hex(&b.hash)?));
+                obj.insert("confirmations".into(), json!(confs));
+                obj.insert("time".into(), json!(b.time));
+                obj.insert("blocktime".into(), json!(b.time));
+            }
+        } else if let Some(mtx) = self.mempool.and_then(|m| m.get_tx(&wire)) {
+            obj.insert("version".into(), json!(mtx.version));
+            obj.insert("locktime".into(), json!(mtx.locktime));
+            obj.insert("size".into(), json!(mtx.size));
+            obj.insert("vsize".into(), json!(mtx.vsize));
+            obj.insert("weight".into(), json!(mtx.weight));
+            obj.insert("confirmations".into(), json!(0));
+        }
+        Ok(Value::Object(obj))
+    }
+
+    fn transaction_broadcast(&self, params: &Value) -> Result<Value, RpcError> {
+        let raw_hex = params
+            .get(0)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::invalid_params("missing raw_tx hex"))?;
+        let trimmed = raw_hex.trim();
+        if trimmed.is_empty()
+            || trimmed.len() % 2 != 0
+            || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(RpcError::invalid_params("invalid raw_tx hex"));
+        }
+        let Ok(raw_bytes) = store::hex_to_bytes(trimmed) else {
+            return Err(RpcError::invalid_params("invalid raw_tx hex")); // coverage-exempt — guarded by even-len + is_ascii_hexdigit above
+        };
+        let Some(node) = self.node else {
+            return Err(RpcError::internal(
+                "broadcast unavailable: no Bitcoin Core RPC configured",
+            ));
+        };
+        match node.send_raw_transaction(trimmed) {
+            Ok(txid_disp) => {
+                if let (Some(mp), Some(utxo)) = (self.mempool, self.utxo) {
+                    let _ = mp.insert_raw_tx(&raw_bytes, utxo);
+                }
+                Ok(json!(txid_disp))
+            }
+            Err(bidx_live::RpcError::Rpc { message, .. }) => {
+                Err(RpcError::invalid_params(&message))
+            }
+            Err(e) => Err(RpcError::internal(&e.to_string())),
+        }
+    }
+
+    fn transaction_get_merkle(&self, params: &Value) -> Result<Value, RpcError> {
+        let txid_disp = params
+            .get(0)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::invalid_params("missing tx_hash"))?;
+        let height = params
+            .get(1)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| RpcError::invalid_params("missing height"))? as u32;
+        let target_wire = parse_display_txid(txid_disp)?;
+        let tx_rows = self.store.block_txids(height)?;
+        if tx_rows.is_empty() {
+            return Err(RpcError::invalid_params("block height not found"));
+        }
+        let mut leaves = Vec::with_capacity(tx_rows.len());
+        let mut pos_opt = None;
+        for (idx, r) in tx_rows.iter().enumerate() {
+            let w = store::parse_hex32(&r.txid)?;
+            if w == target_wire {
+                pos_opt = Some(idx);
+            }
+            leaves.push(w);
+        }
+        let Some(pos) = pos_opt else {
+            return Err(RpcError::invalid_params("transaction not in block at height"));
+        };
+        let (branch, _) = merkle_branch_and_root(&leaves, pos);
+        Ok(json!({
+            "block_height": height,
+            "merkle": branch,
+            "pos": pos,
+        }))
+    }
+
+    fn transaction_id_from_pos(&self, params: &Value) -> Result<Value, RpcError> {
+        let height = params
+            .get(0)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| RpcError::invalid_params("missing height"))? as u32;
+        let tx_pos = params
+            .get(1)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| RpcError::invalid_params("missing tx_pos"))? as u32;
+        let merkle = params.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+
+        if !merkle {
+            let Some(wire_hex) = self.store.txid_at(height, tx_pos)? else {
+                return Err(RpcError::invalid_params("transaction position out of range"));
+            };
+            return Ok(json!(store::reverse_hex(&wire_hex)?));
+        }
+
+        let tx_rows = self.store.block_txids(height)?;
+        if (tx_pos as usize) >= tx_rows.len() {
+            return Err(RpcError::invalid_params("transaction position out of range"));
+        }
+        let mut leaves = Vec::with_capacity(tx_rows.len());
+        for r in &tx_rows {
+            leaves.push(store::parse_hex32(&r.txid)?);
+        }
+        let tx_hash_disp = display_hash(&leaves[tx_pos as usize]);
+        let (branch, _) = merkle_branch_and_root(&leaves, tx_pos as usize);
+        Ok(json!({
+            "tx_hash": tx_hash_disp,
+            "merkle": branch,
+        }))
+    }
+}
+
+fn parse_display_txid(txid_disp: &str) -> Result<[u8; 32], RpcError> {
+    let lower = txid_disp.to_ascii_lowercase();
+    let mut raw =
+        store::parse_hex32(&lower).map_err(|_| RpcError::invalid_params("bad tx_hash"))?;
+    raw.reverse();
+    Ok(raw)
+}
+
+fn display_hash(wire: &[u8; 32]) -> String {
+    let mut rev = *wire;
+    rev.reverse();
+    store::to_hex(&rev)
+}
+
+fn genesis_display_hex(net: bidx_core::Network) -> &'static str {
+    match net {
+        bidx_core::Network::Mainnet => {
+            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+        }
+        bidx_core::Network::Testnet3 => {
+            "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943"
+        }
+        bidx_core::Network::Testnet4 => {
+            "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043"
+        }
+        bidx_core::Network::Signet => {
+            "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6"
+        }
+        bidx_core::Network::Regtest => {
+            "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"
+        }
+    }
+}
+
+/// Compute Bitcoin's double-SHA256 Merkle branch (display-order hex siblings)
+/// and Merkle root (wire-order `[u8; 32]`) for leaf `pos` in `leaves`.
+pub fn merkle_branch_and_root(leaves: &[[u8; 32]], mut pos: usize) -> (Vec<String>, [u8; 32]) {
+    if leaves.is_empty() {
+        return (Vec::new(), [0u8; 32]);
+    }
+    let mut level: Vec<[u8; 32]> = leaves.to_vec();
+    let mut branch = Vec::new();
+    while level.len() > 1 {
+        if level.len() % 2 == 1 {
+            let last = *level.last().unwrap_or(&[0u8; 32]);
+            level.push(last);
+        }
+        let sibling_idx = pos ^ 1;
+        branch.push(display_hash(&level[sibling_idx]));
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks_exact(2) {
+            let mut h1 = Sha256::new();
+            h1.update(pair[0]);
+            h1.update(pair[1]);
+            let d1 = h1.finalize();
+            let d2 = Sha256::digest(d1);
+            let mut parent = [0u8; 32];
+            parent.copy_from_slice(&d2);
+            next.push(parent);
+        }
+        level = next;
+        pos /= 2;
+    }
+    (branch, level[0])
 }
 
 /// Deduplicate history rows by `txid`, preserving ascending `(height, tx_index)`
@@ -220,12 +651,14 @@ fn dedup_history(rows: &[store::HistoryRow]) -> Vec<(String, u32)> {
     out
 }
 
-/// Compute the Electrum status hash over history rows (already `(height, tx_index)`-ordered
-/// by the query), deduplicating repeated `txid`s (e.g. self-spends or multi-output
-/// transactions to the same address). Returns `None` for empty history.
-fn scripthash_status(rows: &[store::HistoryRow]) -> Option<String> {
+/// Compute the Electrum status hash over confirmed history rows + unconfirmed
+/// mempool items. Returns `None` when both are empty.
+pub fn scripthash_status_with_mempool(
+    rows: &[store::HistoryRow],
+    mempool_items: &[bidx_live::ElectrumMempoolItem],
+) -> Option<String> {
     let deduped = dedup_history(rows);
-    if deduped.is_empty() {
+    if deduped.is_empty() && mempool_items.is_empty() {
         return None;
     }
     let mut hasher = Sha256::new();
@@ -236,7 +669,19 @@ fn scripthash_status(rows: &[store::HistoryRow]) -> Option<String> {
         let _ = write!(&mut line, "{disp}:{height}:");
         hasher.update(line.as_bytes());
     }
+    for item in mempool_items {
+        line.clear();
+        let disp = display_hash(&item.txid);
+        use std::fmt::Write as _;
+        let _ = write!(&mut line, "{disp}:{}:", item.height);
+        hasher.update(line.as_bytes());
+    }
     Some(store::to_hex(&hasher.finalize()))
+}
+
+#[cfg(test)]
+fn scripthash_status(rows: &[store::HistoryRow]) -> Option<String> {
+    scripthash_status_with_mempool(rows, &[])
 }
 
 #[cfg(test)]

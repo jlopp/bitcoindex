@@ -132,6 +132,31 @@ impl ResponseCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Clear every cached response across all shards (called immediately on
+    /// new block or mempool updates in `bidx run`).
+    pub fn clear(&self) {
+        for s in &self.shards {
+            let mut g = s.lock();
+            g.young.clear();
+            g.old.clear();
+        }
+    }
+
+    /// Evict cached entries whose request path starts with any of `prefixes`
+    /// (for surgical invalidation of touched addresses/scripthashes/mempool).
+    pub fn invalidate_prefixes(&self, prefixes: &[String]) {
+        if prefixes.is_empty() {
+            return;
+        }
+        for s in &self.shards {
+            let mut g = s.lock();
+            g.young
+                .retain(|k, _| !prefixes.iter().any(|p| k.starts_with(p.as_str())));
+            g.old
+                .retain(|k, _| !prefixes.iter().any(|p| k.starts_with(p.as_str())));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -255,5 +280,25 @@ mod tests {
         ); // same[0] → old
         assert!(c.get(same[0], t0 + Duration::from_secs(1)).is_none());
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn clear_and_invalidate_prefixes_evict_matching_entries() {
+        let c = ResponseCache::new(SHARDS * 2);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        c.put("/address/bc1qabc", Cached::new(200, "t", body("1"), ttl, 60, now), now);
+        c.put("/address/bc1qxyz", Cached::new(200, "t", body("2"), ttl, 60, now), now);
+        c.put("/mempool", Cached::new(200, "t", body("3"), ttl, 60, now), now);
+        // Empty prefixes is a no-op.
+        c.invalidate_prefixes(&[]);
+        assert_eq!(c.len(), 3);
+        c.invalidate_prefixes(&["/address/bc1qabc".to_string(), "/mempool".to_string()]);
+        assert!(c.get("/address/bc1qabc", now).is_none());
+        assert!(c.get("/mempool", now).is_none());
+        assert!(c.get("/address/bc1qxyz", now).is_some());
+
+        c.clear();
+        assert!(c.is_empty());
     }
 }

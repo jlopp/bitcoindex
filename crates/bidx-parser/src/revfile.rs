@@ -1,0 +1,1272 @@
+//! Bitcoin Core `revNNNNN.dat` undo-file parser and parallel spend resolver.
+//!
+//! Bitcoin Core writes a sibling `revNNNNN.dat` file alongside every `blkNNNNN.dat`
+//! containing the `CBlockUndo` records of each block in identical file-record order.
+//! Every `rev*.dat` record has the wire layout:
+//! * `4 B` network magic (`0xD9B4BEF9` on mainnet, XOR-obfuscated if `xor.dat` is set);
+//! * `4 B` little-endian `payload_len` (`CBlockUndo` serialized byte length);
+//! * `payload_len B` `CBlockUndo` (`CompactSize(n_non_coinbase_txs)` followed by one
+//!   `CTxUndo` per non-coinbase transaction, each `CompactSize(n_inputs)` of `Coin`s);
+//! * `32 B` trailing `CHashWriter` (`SHA256d(prev_block_hash || CBlockUndo_bytes)`) checksum.
+//!
+//! Each `Coin` uses Bitcoin Core's `TxInUndoFormatter` + `CTxOutCompressor`:
+//! * `nCode = VARINT(nHeight * 2 + fCoinBase)` (MSB base-128 big-endian varint with `+1` continuation);
+//! * if `nHeight > 0`, a legacy dummy `u8` version byte (`0x00`);
+//! * `VARINT(CompressAmount(nValue))` satoshi amount;
+//! * `CompressedScript`:
+//!   - `0x00`: P2PKH (`20 B` hash160 -> `76 a9 14 <20B> 88 ac`)
+//!   - `0x01`: P2SH (`20 B` hash160 -> `a9 14 <20B> 87`)
+//!   - `0x02 | 0x03`: compressed P2PK (`33 B` pubkey `02/03 || <32B>` -> `21 <33B> ac`)
+//!   - `0x04 | 0x05`: uncompressed P2PK (`x: 32 B` decompressed on secp256k1 \(y^2 = x^3 + 7 \pmod p\),
+//!     parity `(nSize - 2) & 1`, `41 04 <x:32B> <y:32B> ac`)
+//!   - `>= 0x06`: raw `scriptPubKey` of length `nSize - 6`.
+//!
+//! Decoding `revNNNNN.dat` in parallel on Rayon worker threads resolves every input's
+//! `spent_value_sat`, `spent_script_type`, `spent_address_hash`, and `spent_height` +
+//! transaction/block fees at parse time with **zero sequential RocksDB UTXO point-reads**.
+
+use crate::blkfile::{read_xor_key_from_dir, BlkError};
+use crate::tx::FullBlock;
+use bidx_core::cursor::{Cursor, ParseError};
+use bidx_core::script::{classify_script, AddressHash, ScriptType};
+use bidx_core::{dsha256, is_known_network_magic, Hash32};
+use memmap2::Mmap;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+/// Maximum Bitcoin money supply in satoshis (`21,000,000 BTC`).
+const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
+
+/// Errors returned when reading or decoding `revNNNNN.dat` undo records.
+#[derive(Debug, Error)]
+pub enum RevError {
+    #[error(transparent)]
+    Blk(#[from] BlkError),
+    #[error(transparent)]
+    Cursor(#[from] ParseError),
+    #[error("corrupt rev{file_id:05}.dat at offset {offset}: {reason}")]
+    Corrupt {
+        file_id: u32,
+        offset: u64,
+        reason: String,
+    },
+    #[error("varint overflow in rev undo stream")]
+    VarIntOverflow,
+    #[error("invalid compressed secp256k1 x-coordinate in rev undo stream")]
+    InvalidPubkeyX,
+    #[error("undo count mismatch at height {height}: expected {expected}, got {actual}")]
+    CountMismatch {
+        height: u32,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("undo input sum {input_sum} < output sum {output_sum} at height {height} tx {tx_index}")]
+    NegativeFee {
+        height: u32,
+        tx_index: u32,
+        input_sum: u64,
+        output_sum: u64,
+    },
+}
+
+/// Decoded spent prevout metadata from a `CTxUndo` `Coin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevCoin {
+    pub height: u32,
+    pub is_coinbase: bool,
+    pub value_sat: u64,
+    pub script_type: ScriptType,
+    pub address_hash: AddressHash,
+}
+
+/// Byte offset and payload length of one `CBlockUndo` record inside `rev{file_id:05}.dat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevRecordLoc {
+    pub file_id: u32,
+    /// Offset of the `CBlockUndo` payload (immediately after the 8-byte `magic + len` header).
+    pub data_offset: u64,
+    /// Byte length of the `CBlockUndo` payload (excluding the 8-byte header and 32-byte trailing checksum).
+    pub data_len: u32,
+}
+
+enum RevData {
+    Mmap { mmap: Mmap, data_end: usize },
+    Decoded(Vec<u8>),
+}
+
+/// View over a single `revNNNNN.dat` file (plain `mmap` or XOR-decoded buffer).
+pub struct RevFile {
+    pub file_id: u32,
+    pub path: PathBuf,
+    backing: RevData,
+}
+
+impl RevFile {
+    /// Open `rev{file_id:05}.dat` under `blocks_dir`, applying `xor_key` when present.
+    pub fn open_in_dir(
+        blocks_dir: &Path,
+        file_id: u32,
+        xor_key: Option<[u8; 8]>,
+    ) -> Result<Self, RevError> {
+        let path = blocks_dir.join(format!("rev{file_id:05}.dat"));
+        Self::open_with_key(&path, file_id, xor_key)
+    }
+
+    /// Open `path` as `rev{file_id:05}.dat` with an optional 8-byte `xor.dat` key.
+    pub fn open_with_key(
+        path: &Path,
+        file_id: u32,
+        xor_key: Option<[u8; 8]>,
+    ) -> Result<Self, RevError> {
+        let backing = match xor_key {
+            Some(key) => {
+                let mut raw = std::fs::read(path).map_err(|source| BlkError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                xor_decode_slice(&mut raw, &key);
+                let end = walk_rev_records_end(&raw);
+                raw.truncate(end);
+                RevData::Decoded(raw)
+            }
+            None => {
+                let file = File::open(path).map_err(|source| BlkError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                // coverage-exempt — `Mmap::map` on an open file only fails on kernel VM exhaustion.
+                let mmap = unsafe { Mmap::map(&file) }.map_err(|source| BlkError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                #[cfg(unix)]
+                let _ = mmap.advise(memmap2::Advice::Sequential);
+                let data_end = walk_rev_records_end(&mmap);
+                RevData::Mmap { mmap, data_end }
+            }
+        };
+        Ok(RevFile {
+            file_id,
+            path: path.to_path_buf(),
+            backing,
+        })
+    }
+
+    /// Trimmed meaningful bytes of this `rev*.dat` file.
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        match &self.backing {
+            RevData::Decoded(v) => v.as_slice(),
+            RevData::Mmap { mmap, data_end } => &mmap[..*data_end],
+        }
+    }
+
+    /// Scan all `CBlockUndo` record locations in file order.
+    pub fn record_locations(&self) -> Result<Vec<RevRecordLoc>, RevError> {
+        let data = self.data();
+        let mut pos = 0usize;
+        let mut out = Vec::new();
+        while pos < data.len() {
+            if pos + 8 > data.len() {
+                return Err(RevError::Corrupt {
+                    file_id: self.file_id,
+                    offset: pos as u64,
+                    reason: "truncated 8-byte rev record header".into(),
+                });
+            }
+            let magic = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+            if !is_known_network_magic(magic) {
+                return Err(RevError::Corrupt {
+                    file_id: self.file_id,
+                    offset: pos as u64,
+                    reason: format!("unknown network magic 0x{magic:08x}"),
+                });
+            }
+            let len =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
+            let next = (pos + 8)
+                .checked_add(len as usize)
+                .and_then(|p| p.checked_add(32));
+            let Some(next_pos) = next.filter(|&n| n <= data.len()) else {
+                return Err(RevError::Corrupt {
+                    file_id: self.file_id,
+                    offset: pos as u64,
+                    reason: format!("rev record payload ({len} B + 32 B checksum) overruns file"),
+                });
+            };
+            out.push(RevRecordLoc {
+                file_id: self.file_id,
+                data_offset: (pos + 8) as u64,
+                data_len: len,
+            });
+            pos = next_pos;
+        }
+        Ok(out)
+    }
+
+    /// Return the raw `CBlockUndo` slice and trailing 32-byte checksum for `loc`.
+    pub fn undo_slice(&self, loc: &RevRecordLoc) -> Result<(&[u8], [u8; 32]), RevError> {
+        let start = loc.data_offset as usize;
+        let end = start
+            .checked_add(loc.data_len as usize)
+            .filter(|&e| e + 32 <= self.data().len())
+            .ok_or_else(|| RevError::Corrupt {
+                file_id: self.file_id,
+                offset: loc.data_offset,
+                reason: "rev record slice out of bounds".into(),
+            })?;
+        let d = self.data();
+        let mut checksum = [0u8; 32];
+        checksum.copy_from_slice(&d[end..end + 32]);
+        Ok((&d[start..end], checksum))
+    }
+
+    /// Verify Bitcoin Core's `SHA256d(prev_block_hash || undo_bytes)` checksum.
+    pub fn verify_checksum(prev_block_hash: &Hash32, undo_bytes: &[u8], expected: &[u8; 32]) -> bool {
+        let mut h = Sha256::new();
+        h.update(prev_block_hash.0);
+        h.update(undo_bytes);
+        let first = h.finalize();
+        let second: [u8; 32] = Sha256::digest(first).into();
+        second == *expected
+    }
+}
+
+fn xor_decode_slice(buf: &mut [u8], key: &[u8; 8]) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b ^= key[i & 7];
+    }
+}
+
+fn walk_rev_records_end(data: &[u8]) -> usize {
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let magic = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        let len = u32::from_le_bytes([data[pos + 4], data[pos + 4 + 1], data[pos + 6], data[pos + 7]])
+            as usize;
+        if magic == 0 && len == 0 {
+            break;
+        }
+        if !is_known_network_magic(magic) {
+            // Preserve non-zero corrupt byte so `record_locations()` surfaces `Corrupt`.
+            return data.len();
+        }
+        match (pos + 8).checked_add(len).and_then(|p| p.checked_add(32)) {
+            Some(next) if next <= data.len() => pos = next,
+            _ => return data.len(),
+        }
+    }
+    if pos < data.len() && data[pos..].iter().any(|&b| b != 0) {
+        return data.len();
+    }
+    pos
+}
+
+/// Discover all `revNNNNN.dat` files in `blocks_dir`, sorted by `file_id`.
+pub fn discover_rev_files(blocks_dir: &Path) -> Result<Vec<(u32, PathBuf)>, BlkError> {
+    let rd = std::fs::read_dir(blocks_dir).map_err(|source| BlkError::Io {
+        path: blocks_dir.to_path_buf(),
+        source,
+    })?;
+    let mut out = Vec::new();
+    for entry in rd {
+        // coverage-exempt — mid-iteration directory fault.
+        let entry = entry.map_err(|source| BlkError::Io {
+            path: blocks_dir.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if let Some(stem) = s.strip_prefix("rev").and_then(|x| x.strip_suffix(".dat")) {
+            if stem.len() == 5 && stem.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(id) = stem.parse::<u32>() {
+                    out.push((id, entry.path()));
+                }
+            }
+        }
+    }
+    out.sort_unstable_by_key(|(id, _)| *id);
+    Ok(out)
+}
+
+/// Build a dense `height -> Option<RevRecordLoc>` index matching `ChainIndex::by_height`.
+///
+/// In Bitcoin Core, non-genesis blocks in `blkNNNNN.dat` have corresponding
+/// `CBlockUndo` records in `revNNNNN.dat` at the same ordinal record index
+/// (excluding genesis block 0, which has no undo record in `rev00000.dat` if
+/// genesis has 0 non-coinbase txs, OR Bitcoin Core writes a 0-tx `CBlockUndo`
+/// for genesis when `rev00000.dat` has equal record count to `blk00000.dat`).
+/// Handles both conventions seamlessly by comparing `blk` vs `rev` record counts per file.
+pub fn build_rev_height_index(
+    blocks_dir: &Path,
+    chain: &bidx_core::ChainIndex,
+) -> Result<Vec<Option<RevRecordLoc>>, RevError> {
+    use crate::blkfile::scan_blk_headers;
+    use rayon::prelude::*;
+
+    let xor_key = read_xor_key_from_dir(blocks_dir);
+    let rev_files = discover_rev_files(blocks_dir)?;
+    let rev_by_file: rustc_hash::FxHashMap<u32, PathBuf> = rev_files.into_iter().collect();
+
+    // Collect distinct file_ids referenced by the canonical chain.
+    let mut file_ids: Vec<u32> = chain.by_height.iter().map(|loc| loc.file_id).collect();
+    file_ids.sort_unstable();
+    file_ids.dedup();
+
+    // Parallel scan of `(blk_offsets, rev_locs)` per file_id.
+    type FileMapping = (u32, rustc_hash::FxHashMap<u64, RevRecordLoc>);
+    let mappings: Vec<FileMapping> = file_ids
+        .par_iter()
+        .map(|&fid| -> Result<FileMapping, RevError> {
+            let Some(rev_path) = rev_by_file.get(&fid) else {
+                return Ok((fid, rustc_hash::FxHashMap::default()));
+            };
+            let blk_path = blocks_dir.join(format!("blk{fid:05}.dat"));
+            let mut blk_offsets: Vec<(u64, Hash32)> = Vec::new();
+            scan_blk_headers(&blk_path, fid, xor_key, |rec| {
+                blk_offsets.push((rec.location.offset, rec.hash));
+            })?;
+            let rev_file = RevFile::open_with_key(rev_path, fid, xor_key)?;
+            let rev_locs = rev_file.record_locations()?;
+
+            let mut map =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(rev_locs.len(), Default::default());
+            if rev_locs.len() == blk_offsets.len() {
+                for ((blk_off, _), rloc) in blk_offsets.into_iter().zip(rev_locs) {
+                    map.insert(blk_off, rloc);
+                }
+            } else if blk_offsets.len() == rev_locs.len() + 1 {
+                // Genesis block (prev == 0) has no `CBlockUndo` entry in `rev00000.dat`.
+                let genesis_hash = chain.block_hashes.first().copied().unwrap_or(Hash32::ZERO);
+                let mut rev_iter = rev_locs.into_iter();
+                for (blk_off, bhash) in blk_offsets {
+                    if bhash == genesis_hash {
+                        continue;
+                    }
+                    if let Some(rloc) = rev_iter.next() {
+                        map.insert(blk_off, rloc);
+                    }
+                }
+            }
+            Ok((fid, map))
+        })
+        .collect::<Result<Vec<_>, RevError>>()?;
+
+    let by_fid: rustc_hash::FxHashMap<u32, rustc_hash::FxHashMap<u64, RevRecordLoc>> =
+        mappings.into_iter().collect();
+
+    let mut out = Vec::with_capacity(chain.by_height.len());
+    for (h, loc) in chain.by_height.iter().enumerate() {
+        if h == 0 {
+            out.push(None);
+            continue;
+        }
+        let found = by_fid
+            .get(&loc.file_id)
+            .and_then(|m| m.get(&loc.offset).copied());
+        out.push(found);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Bitcoin Core VARINT, Amount Compression & Script Compression
+// ---------------------------------------------------------------------------
+
+/// Read Bitcoin Core's MSB base-128 `VARINT` (where continuation limbs subtract 1
+/// before shifting, giving a bijective variable-length integer encoding).
+#[inline]
+pub fn read_core_varint(c: &mut Cursor<'_>) -> Result<u64, RevError> {
+    let mut n: u64 = 0;
+    loop {
+        let ch = c.read_u8()?;
+        if n > (u64::MAX >> 7) {
+            return Err(RevError::VarIntOverflow);
+        }
+        n = (n << 7) | ((ch & 0x7f) as u64);
+        if (ch & 0x80) != 0 {
+            n = n.checked_add(1).ok_or(RevError::VarIntOverflow)?;
+        } else {
+            return Ok(n);
+        }
+    }
+}
+
+/// Encode `n` using Bitcoin Core's MSB base-128 `VARINT` (inverse of [`read_core_varint`]).
+pub fn write_core_varint(mut n: u64, out: &mut Vec<u8>) {
+    let mut tmp = [0u8; 10];
+    let mut len = 0usize;
+    loop {
+        tmp[len] = ((n & 0x7f) as u8) | if len > 0 { 0x80 } else { 0x00 };
+        if n <= 0x7f {
+            break;
+        }
+        n = (n >> 7) - 1;
+        len += 1;
+    }
+    for i in (0..=len).rev() {
+        out.push(tmp[i]);
+    }
+}
+
+/// Decompress Bitcoin Core's `DecompressAmount(x)` (`src/compressor.cpp`) back to satoshis.
+#[inline]
+pub fn decompress_amount(mut x: u64) -> u64 {
+    if x == 0 {
+        return 0;
+    }
+    x -= 1;
+    let mut e = (x % 10) as u32;
+    x /= 10;
+    let mut n = if e < 9 {
+        let d = (x % 9) + 1;
+        x /= 9;
+        x * 10 + d
+    } else {
+        x + 1
+    };
+    while e > 0 {
+        n = n.saturating_mul(10);
+        e -= 1;
+    }
+    n
+}
+
+/// Compress satoshi `n` using Bitcoin Core's `CompressAmount(n)` (`src/compressor.cpp`).
+pub fn compress_amount(mut n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut e = 0u64;
+    while n.is_multiple_of(10) && e < 9 {
+        n /= 10;
+        e += 1;
+    }
+    if e < 9 {
+        let d = n % 10;
+        n /= 10;
+        1 + (n * 9 + d - 1) * 10 + e
+    } else {
+        1 + (n - 1) * 10 + 9
+    }
+}
+
+/// Pure-Rust secp256k1 field decompression for `CTxOutCompressor` cases `0x04` / `0x05`:
+/// given big-endian 32-byte `x` and `is_odd_y`, computes big-endian 32-byte `y`
+/// satisfying \(y^2 \equiv x^3 + 7 \pmod p\) where \(p = 2^{256} - 2^{32} - 977\).
+/// Since \(p \equiv 3 \pmod 4\), \(y = (x^3 + 7)^{(p+1)/4} \bmod p\).
+pub fn secp256k1_decompress_y(x_be: &[u8; 32], is_odd_y: bool) -> Result<[u8; 32], RevError> {
+    // Field prime p = FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFE FFFFFC2F
+    const P: [u64; 4] = [
+        0xFFFF_FFFE_FFFF_FC2F,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFF,
+    ];
+    // (p + 1) / 4 = 3FFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF BFFFFF0C
+    const EXP: [u64; 4] = [
+        0xFFFF_FFFF_BFFF_FF0C,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0x3FFF_FFFF_FFFF_FFFF,
+    ];
+
+    let x = u256_from_be(x_be);
+    if u256_gte(&x, &P) {
+        return Err(RevError::InvalidPubkeyX);
+    }
+    let x2 = fp_mul(&x, &x, &P);
+    let x3 = fp_mul(&x2, &x, &P);
+    let seven = [7u64, 0, 0, 0];
+    let rhs = fp_add(&x3, &seven, &P);
+    let mut y = fp_pow(&rhs, &EXP, &P);
+    if fp_mul(&y, &y, &P) != rhs {
+        return Err(RevError::InvalidPubkeyX);
+    }
+    if y == [0, 0, 0, 0] && is_odd_y {
+        return Err(RevError::InvalidPubkeyX);
+    }
+    let y_is_odd = (y[0] & 1) == 1;
+    if y_is_odd != is_odd_y {
+        y = u256_sub(&P, &y);
+    }
+    Ok(u256_to_be(&y))
+}
+
+fn u256_from_be(b: &[u8; 32]) -> [u64; 4] {
+    [
+        u64::from_be_bytes(b[24..32].try_into().unwrap()),
+        u64::from_be_bytes(b[16..24].try_into().unwrap()),
+        u64::from_be_bytes(b[8..16].try_into().unwrap()),
+        u64::from_be_bytes(b[0..8].try_into().unwrap()),
+    ]
+}
+
+fn u256_to_be(a: &[u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&a[3].to_be_bytes());
+    out[8..16].copy_from_slice(&a[2].to_be_bytes());
+    out[16..24].copy_from_slice(&a[1].to_be_bytes());
+    out[24..32].copy_from_slice(&a[0].to_be_bytes());
+    out
+}
+
+fn u256_gte(a: &[u64; 4], b: &[u64; 4]) -> bool {
+    for i in (0..4).rev() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+fn u256_sub(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u128;
+    for i in 0..4 {
+        let diff = (a[i] as u128)
+            .wrapping_sub(b[i] as u128)
+            .wrapping_sub(borrow);
+        out[i] = diff as u64;
+        borrow = if diff >> 127 != 0 { 1 } else { 0 };
+    }
+    out
+}
+
+fn fp_add(a: &[u64; 4], b: &[u64; 4], p: &[u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let s = (a[i] as u128) + (b[i] as u128) + carry;
+        out[i] = s as u64;
+        carry = s >> 64;
+    }
+    if carry != 0 || u256_gte(&out, p) {
+        out = u256_sub(&out, p);
+    }
+    out
+}
+
+fn fp_mul(a: &[u64; 4], b: &[u64; 4], p: &[u64; 4]) -> [u64; 4] {
+    // Double-and-add modular multiplication over 256 bits (executed only on rare
+    // legacy uncompressed P2PK undo records `0x04`/`0x05`, zero heap allocation).
+    let mut res = [0u64; 4];
+    for limb in (0..4).rev() {
+        let word = b[limb];
+        for bit in (0..64).rev() {
+            res = fp_add(&res, &res, p);
+            if ((word >> bit) & 1) == 1 {
+                res = fp_add(&res, a, p);
+            }
+        }
+    }
+    res
+}
+
+fn fp_pow(base: &[u64; 4], exp: &[u64; 4], p: &[u64; 4]) -> [u64; 4] {
+    let mut res = [1u64, 0, 0, 0];
+    for limb in (0..4).rev() {
+        let word = exp[limb];
+        for bit in (0..64).rev() {
+            res = fp_mul(&res, &res, p);
+            if ((word >> bit) & 1) == 1 {
+                res = fp_mul(&res, base, p);
+            }
+        }
+    }
+    res
+}
+
+/// Read one `Coin` from `CTxUndo` and classify its script directly without heap allocation
+/// for all standard script types (`0x00..=0x05` and short raw scripts).
+pub fn read_rev_coin(c: &mut Cursor<'_>) -> Result<RevCoin, RevError> {
+    let code = read_core_varint(c)?;
+    let height = (code >> 1) as u32;
+    let is_coinbase = (code & 1) != 0;
+    if height > 0 {
+        // Legacy dummy tx version byte (always 0x00 in Bitcoin Core >= 0.15).
+        let _dummy_version = c.read_u8()?;
+    }
+    let compressed_amt = read_core_varint(c)?;
+    let value_sat = decompress_amount(compressed_amt);
+    if value_sat > MAX_MONEY {
+        return Err(RevError::Corrupt {
+            file_id: 0,
+            offset: c.pos() as u64,
+            reason: format!("decompressed amount {value_sat} exceeds MAX_MONEY"),
+        });
+    }
+
+    let n_size = read_core_varint(c)?;
+    let (script_type, address_hash) = match n_size {
+        0 => {
+            // P2PKH: 20-byte hash160 directly in stream!
+            let h20 = c.read_bytes(20)?;
+            let mut pad = [0u8; 32];
+            pad[..20].copy_from_slice(h20);
+            (ScriptType::P2PKH, pad)
+        }
+        1 => {
+            // P2SH: 20-byte hash160 directly in stream!
+            let h20 = c.read_bytes(20)?;
+            let mut pad = [0u8; 32];
+            pad[..20].copy_from_slice(h20);
+            (ScriptType::P2SH, pad)
+        }
+        2 | 3 => {
+            // Compressed P2PK: 33-byte pubkey = [n_size as u8] || 32 bytes.
+            let x = c.read_bytes(32)?;
+            let mut pk = [0u8; 33];
+            pk[0] = n_size as u8;
+            pk[1..33].copy_from_slice(x);
+            let h20 = bidx_core::hash160(&pk);
+            let mut pad = [0u8; 32];
+            pad[..20].copy_from_slice(&h20);
+            (ScriptType::P2PK, pad)
+        }
+        4 | 5 => {
+            // Uncompressed P2PK compressed to 32-byte x + parity `(n_size - 2) & 1`.
+            let x_slice = c.read_bytes(32)?;
+            let mut x_be = [0u8; 32];
+            x_be.copy_from_slice(x_slice);
+            let is_odd = ((n_size - 2) & 1) == 1;
+            let y_be = secp256k1_decompress_y(&x_be, is_odd)?;
+            let mut pk = [0u8; 65];
+            pk[0] = 0x04;
+            pk[1..33].copy_from_slice(&x_be);
+            pk[33..65].copy_from_slice(&y_be);
+            let h20 = bidx_core::hash160(&pk);
+            let mut pad = [0u8; 32];
+            pad[..20].copy_from_slice(&h20);
+            (ScriptType::P2PK, pad)
+        }
+        raw_code => {
+            let script_len = (raw_code - 6) as usize;
+            let spk = c.read_bytes(script_len)?;
+            classify_script(spk)
+        }
+    };
+
+    Ok(RevCoin {
+        height,
+        is_coinbase,
+        value_sat,
+        script_type,
+        address_hash,
+    })
+}
+
+/// Synthetic spend-input undo entry `(height, is_coinbase, value_sat, script_pubkey)`.
+pub type SyntheticInputUndo = (u32, bool, u64, Vec<u8>);
+
+/// Encode a synthetic `CBlockUndo` record (with 8-byte `magic + len` prefix and
+/// 32-byte `SHA256d(prev_block_hash || payload)` checksum) for round-trip tests
+/// and parity fixtures.
+pub fn encode_rev_record(
+    magic: u32,
+    prev_block_hash: &Hash32,
+    tx_undos: &[Vec<SyntheticInputUndo>],
+    out: &mut Vec<u8>,
+) {
+    let mut payload = Vec::new();
+    write_compact_size(tx_undos.len() as u64, &mut payload);
+    for inputs in tx_undos {
+        write_compact_size(inputs.len() as u64, &mut payload);
+        for (height, is_coinbase, value_sat, spk) in inputs {
+            let code = ((*height as u64) << 1) | (*is_coinbase as u64);
+            write_core_varint(code, &mut payload);
+            if *height > 0 {
+                payload.push(0x00);
+            }
+            write_core_varint(compress_amount(*value_sat), &mut payload);
+            encode_compressed_script(spk, &mut payload);
+        }
+    }
+
+    let mut h = Sha256::new();
+    h.update(prev_block_hash.0);
+    h.update(&payload);
+    let first = h.finalize();
+    let checksum: [u8; 32] = Sha256::digest(first).into();
+
+    out.extend_from_slice(&magic.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&checksum);
+    let _ = dsha256; // keep import clean
+}
+
+fn write_compact_size(n: u64, out: &mut Vec<u8>) {
+    if n < 253 {
+        out.push(n as u8);
+    } else if n <= 0xFFFF {
+        out.push(253);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n <= 0xFFFF_FFFF {
+        out.push(254);
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+    } else {
+        out.push(255);
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+fn encode_compressed_script(spk: &[u8], out: &mut Vec<u8>) {
+    if spk.len() == 25
+        && spk[0] == 0x76
+        && spk[1] == 0xa9
+        && spk[2] == 0x14
+        && spk[23] == 0x88
+        && spk[24] == 0xac
+    {
+        write_core_varint(0, out);
+        out.extend_from_slice(&spk[3..23]);
+    } else if spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 0x14 && spk[22] == 0x87 {
+        write_core_varint(1, out);
+        out.extend_from_slice(&spk[2..22]);
+    } else if spk.len() == 35 && spk[0] == 33 && matches!(spk[1], 0x02 | 0x03) && spk[34] == 0xac {
+        write_core_varint(spk[1] as u64, out);
+        out.extend_from_slice(&spk[2..34]);
+    } else if spk.len() == 67 && spk[0] == 65 && spk[1] == 0x04 && spk[66] == 0xac {
+        let odd_y = spk[65] & 1;
+        write_core_varint((4 + odd_y) as u64, out);
+        out.extend_from_slice(&spk[2..34]);
+    } else {
+        write_core_varint((spk.len() as u64) + 6, out);
+        out.extend_from_slice(spk);
+    }
+}
+
+/// Resolve every non-coinbase input, per-transaction fee, and `block_row.total_fee`
+/// on `block` in-place directly from its serialized `CBlockUndo` bytes!
+///
+/// Called inside Rayon worker threads when `--use-rev-files` is enabled so blocks
+/// arrive at the consumer thread completely enriched with zero RocksDB lookups.
+pub fn apply_rev_undo_to_block(block: &mut FullBlock, undo_bytes: &[u8]) -> Result<(), RevError> {
+    let height = block.block_row.height;
+    let non_coinbase_txs = block.txs.len().saturating_sub(1);
+    if non_coinbase_txs == 0 {
+        if !undo_bytes.is_empty() {
+            let mut c = Cursor::new(undo_bytes);
+            let n_tx_undo = c.read_count()? as usize;
+            if n_tx_undo != 0 {
+                return Err(RevError::CountMismatch {
+                    height,
+                    expected: 0,
+                    actual: n_tx_undo,
+                });
+            }
+        }
+        block.block_row.total_fee = 0;
+        return Ok(());
+    }
+
+    let mut c = Cursor::new(undo_bytes);
+    let n_tx_undo = c.read_count()? as usize;
+    if n_tx_undo != non_coinbase_txs {
+        return Err(RevError::CountMismatch {
+            height,
+            expected: non_coinbase_txs,
+            actual: n_tx_undo,
+        });
+    }
+
+    // Compute output sums per tx_index in one linear pass over `block.outputs`.
+    let mut out_sums = vec![0u64; block.txs.len()];
+    for o in &block.outputs {
+        let idx = o.tx_index as usize;
+        if idx < out_sums.len() {
+            out_sums[idx] = out_sums[idx].saturating_add(o.value_sat);
+        }
+    }
+
+    // Advance input cursor past coinbase inputs (`tx_index == 0`).
+    let mut inp_cursor = 0usize;
+    while inp_cursor < block.inputs.len() && block.inputs[inp_cursor].tx_index == 0 {
+        inp_cursor += 1;
+    }
+
+    let mut total_block_fee = 0u64;
+    for tx_idx in 1..block.txs.len() {
+        let expected_inputs = block.txs[tx_idx].input_count as usize;
+        let n_in_undo = c.read_count()? as usize;
+        if n_in_undo != expected_inputs {
+            return Err(RevError::CountMismatch {
+                height,
+                expected: expected_inputs,
+                actual: n_in_undo,
+            });
+        }
+        let mut in_sum = 0u64;
+        for _ in 0..n_in_undo {
+            let coin = read_rev_coin(&mut c)?;
+            let inp = &mut block.inputs[inp_cursor];
+            inp.spent_value_sat = coin.value_sat;
+            inp.spent_script_type = coin.script_type as u8;
+            inp.spent_address_hash = coin.address_hash;
+            inp.spent_height = coin.height;
+            in_sum = in_sum.saturating_add(coin.value_sat);
+            inp_cursor += 1;
+        }
+        let out_sum = out_sums[tx_idx];
+        let fee = in_sum.checked_sub(out_sum).ok_or(RevError::NegativeFee {
+            height,
+            tx_index: tx_idx as u32,
+            input_sum: in_sum,
+            output_sum: out_sum,
+        })?;
+        block.txs[tx_idx].fee = fee;
+        total_block_fee = total_block_fee.saturating_add(fee);
+    }
+    block.block_row.total_fee = total_block_fee;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bidx_core::{BlockRow, InputRow, OutputRow, TxRow};
+
+    #[test]
+    fn core_varint_and_amount_compression_roundtrip_all_classes() {
+        let values = [
+            0u64,
+            1,
+            127,
+            128,
+            129,
+            255,
+            16_511,
+            16_512,
+            50_0000_0000,
+            21_000_000 * 100_000_000,
+            u64::MAX / 4,
+        ];
+        for &v in &values {
+            let mut buf = Vec::new();
+            write_core_varint(v, &mut buf);
+            let mut c = Cursor::new(&buf);
+            assert_eq!(read_core_varint(&mut c).unwrap(), v);
+        }
+
+        // Overflow on >10 continuation bytes.
+        let bad = [0xFFu8; 11];
+        let mut c = Cursor::new(&bad);
+        assert!(matches!(read_core_varint(&mut c), Err(RevError::VarIntOverflow)));
+        // Exact boundary `n == u64::MAX >> 7` with continuation bit triggers `checked_add(1)` overflow.
+        let mut edge = Vec::new();
+        write_core_varint(u64::MAX, &mut edge);
+        // Flip the final byte's MSB to force `+1` overflow on `u64::MAX`.
+        let last = edge.len() - 1;
+        edge[last] |= 0x80;
+        edge.push(0x00);
+        let mut c_edge = Cursor::new(&edge);
+        assert!(matches!(
+            read_core_varint(&mut c_edge),
+            Err(RevError::VarIntOverflow)
+        ));
+
+        let amounts = [
+            0u64,
+            1,
+            10,
+            546,
+            1_000,
+            123_456_789,
+            1_0000_0000,
+            50_0000_0000,
+            2_100_000_000_000_000,
+        ];
+        for &amt in &amounts {
+            let comp = compress_amount(amt);
+            assert_eq!(decompress_amount(comp), amt, "amt={amt} comp={comp}");
+        }
+    }
+
+    #[test]
+    fn secp256k1_decompression_recovers_generator_g_both_parities_and_rejects_invalid() {
+        // Generator G of secp256k1:
+        // x = 79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+        // y = 483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8 (even: last byte 0xB8)
+        let gx: [u8; 32] = hex::decode(
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let gy_even: [u8; 32] = hex::decode(
+            "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        assert_eq!(secp256k1_decompress_y(&gx, false).unwrap(), gy_even);
+        let gy_odd = secp256k1_decompress_y(&gx, true).unwrap();
+        assert_eq!(gy_odd[31] & 1, 1);
+
+        // x >= p must be rejected.
+        assert!(matches!(
+            secp256k1_decompress_y(&[0xFF; 32], false),
+            Err(RevError::InvalidPubkeyX)
+        ));
+        // x = 5: x^3 + 7 = 132, which is a quadratic non-residue mod secp256k1 prime!
+        let mut non_res = [0u8; 32];
+        non_res[31] = 5;
+        assert!(matches!(
+            secp256k1_decompress_y(&non_res, false),
+            Err(RevError::InvalidPubkeyX)
+        ));
+    }
+
+    #[test]
+    fn encode_and_decode_all_script_compression_cases_and_apply_to_block() {
+        let gx = hex::decode("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .unwrap();
+        let gy = hex::decode("483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8")
+            .unwrap();
+
+        // 1. P2PKH (case 0)
+        let mut spk_p2pkh = vec![0x76, 0xa9, 0x14];
+        spk_p2pkh.extend_from_slice(&[0x11; 20]);
+        spk_p2pkh.extend_from_slice(&[0x88, 0xac]);
+
+        // 2. P2SH (case 1)
+        let mut spk_p2sh = vec![0xa9, 0x14];
+        spk_p2sh.extend_from_slice(&[0x22; 20]);
+        spk_p2sh.push(0x87);
+
+        // 3. Compressed P2PK (case 2)
+        let mut spk_p2pk_comp = vec![33, 0x02];
+        spk_p2pk_comp.extend_from_slice(&gx);
+        spk_p2pk_comp.push(0xac);
+
+        // 4. Uncompressed P2PK (case 4)
+        let mut spk_p2pk_uncomp = vec![65, 0x04];
+        spk_p2pk_uncomp.extend_from_slice(&gx);
+        spk_p2pk_uncomp.extend_from_slice(&gy);
+        spk_p2pk_uncomp.push(0xac);
+
+        // 5. Raw SegWit P2WPKH (case >= 6)
+        let mut spk_p2wpkh = vec![0x00, 0x14];
+        spk_p2wpkh.extend_from_slice(&[0x33; 20]);
+
+        let prev_hash = Hash32([0xAB; 32]);
+        let tx_undos = vec![vec![
+            (100, true, 50_0000_0000, spk_p2pkh.clone()),
+            (0, false, 1_000, spk_p2sh.clone()),
+            (101, false, 2_000, spk_p2pk_comp.clone()),
+            (102, false, 3_000, spk_p2pk_uncomp.clone()),
+            (103, false, 4_000, spk_p2wpkh.clone()),
+        ]];
+
+        let mut rev_bytes = Vec::new();
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &prev_hash, &tx_undos, &mut rev_bytes);
+
+        let dir = std::env::temp_dir().join(format!("bidx-rev-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rev_path = dir.join("rev00000.dat");
+        let mut padded = rev_bytes.clone();
+        padded.extend_from_slice(&[0u8; 64]); // trailing preallocated zero padding
+        std::fs::write(&rev_path, &padded).unwrap();
+
+        let rf = RevFile::open_in_dir(&dir, 0, None).unwrap();
+        let locs = rf.record_locations().unwrap();
+        assert_eq!(locs.len(), 1);
+        let (undo_slice, csum) = rf.undo_slice(&locs[0]).unwrap();
+        assert!(RevFile::verify_checksum(&prev_hash, undo_slice, &csum));
+
+        let mut block = FullBlock {
+            block_row: BlockRow {
+                height: 200,
+                ..BlockRow::default()
+            },
+            txs: vec![
+                TxRow {
+                    height: 200,
+                    tx_index: 0,
+                    input_count: 1,
+                    output_count: 1,
+                    ..TxRow::default()
+                },
+                TxRow {
+                    height: 200,
+                    tx_index: 1,
+                    input_count: 5,
+                    output_count: 1,
+                    ..TxRow::default()
+                },
+            ],
+            inputs: vec![
+                InputRow {
+                    height: 200,
+                    tx_index: 0,
+                    input_index: 0,
+                    is_coinbase: true,
+                    ..InputRow::default()
+                },
+                InputRow {
+                    height: 200,
+                    tx_index: 1,
+                    input_index: 0,
+                    ..InputRow::default()
+                },
+                InputRow {
+                    height: 200,
+                    tx_index: 1,
+                    input_index: 1,
+                    ..InputRow::default()
+                },
+                InputRow {
+                    height: 200,
+                    tx_index: 1,
+                    input_index: 2,
+                    ..InputRow::default()
+                },
+                InputRow {
+                    height: 200,
+                    tx_index: 1,
+                    input_index: 3,
+                    ..InputRow::default()
+                },
+                InputRow {
+                    height: 200,
+                    tx_index: 1,
+                    input_index: 4,
+                    ..InputRow::default()
+                },
+            ],
+            outputs: vec![
+                OutputRow {
+                    height: 200,
+                    tx_index: 0,
+                    output_index: 0,
+                    value_sat: 50_0000_5000,
+                    ..OutputRow::default()
+                },
+                OutputRow {
+                    height: 200,
+                    tx_index: 1,
+                    output_index: 0,
+                    value_sat: 50_0000_5000,
+                    ..OutputRow::default()
+                },
+            ],
+            witnesses: Vec::new(),
+        };
+
+        apply_rev_undo_to_block(&mut block, undo_slice).unwrap();
+        // Total inputs = 50_0000_0000 + 1000 + 2000 + 3000 + 4000 = 50_0001_0000.
+        // Output = 50_0000_5000 -> fee = 5000.
+        assert_eq!(block.txs[1].fee, 5_000);
+        assert_eq!(block.block_row.total_fee, 5_000);
+        assert_eq!(block.inputs[1].spent_script_type, ScriptType::P2PKH as u8);
+        assert_eq!(block.inputs[2].spent_script_type, ScriptType::P2SH as u8);
+        assert_eq!(block.inputs[3].spent_script_type, ScriptType::P2PK as u8);
+        assert_eq!(block.inputs[4].spent_script_type, ScriptType::P2PK as u8);
+        assert_eq!(block.inputs[5].spent_script_type, ScriptType::P2WPKH as u8);
+        // Verify P2PK uncompressed hash160 matches classify_script!
+        assert_eq!(
+            block.inputs[4].spent_address_hash,
+            classify_script(&spk_p2pk_uncomp).1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xor_rev_files_chain_height_mapping_and_corrupt_cases_are_handled() {
+        let dir = std::env::temp_dir().join(format!("bidx-rev-xor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        std::fs::write(dir.join("xor.dat"), key).unwrap();
+
+        // Build 2 minimal blocks in blk00000.dat (genesis + block 1) and 1 undo in rev00000.dat.
+        let mut h0 = [0u8; 80];
+        h0[0] = 1;
+        h0[72..76].copy_from_slice(&0x207f_ffffu32.to_le_bytes());
+        let hash0 = dsha256(&h0);
+
+        let mut h1 = [0u8; 80];
+        h1[0] = 1;
+        h1[4..36].copy_from_slice(&hash0.0);
+        h1[72..76].copy_from_slice(&0x207f_ffffu32.to_le_bytes());
+
+        let mut blk_raw = Vec::new();
+        for hdr in [&h0, &h1] {
+            blk_raw.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+            blk_raw.extend_from_slice(&81u32.to_le_bytes());
+            blk_raw.extend_from_slice(hdr);
+            blk_raw.push(0); // 0 txs
+        }
+        xor_decode_slice(&mut blk_raw, &key);
+        std::fs::write(dir.join("blk00000.dat"), &blk_raw).unwrap();
+
+        let mut rev_raw = Vec::new();
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &hash0, &[], &mut rev_raw);
+        xor_decode_slice(&mut rev_raw, &key);
+        std::fs::write(dir.join("rev00000.dat"), &rev_raw).unwrap();
+
+        let (chain, _) = crate::build_chain_index(&dir).unwrap();
+        let rev_idx = build_rev_height_index(&dir, &chain).unwrap();
+        assert_eq!(rev_idx.len(), 2);
+        assert!(rev_idx[0].is_none());
+        assert!(rev_idx[1].is_some());
+
+        // Equal record count convention (rev00000.dat also includes an empty genesis record).
+        let mut rev_raw2 = Vec::new();
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &Hash32::ZERO, &[], &mut rev_raw2);
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &hash0, &[], &mut rev_raw2);
+        xor_decode_slice(&mut rev_raw2, &key);
+        std::fs::write(dir.join("rev00000.dat"), &rev_raw2).unwrap();
+        let rev_idx2 = build_rev_height_index(&dir, &chain).unwrap();
+        assert!(rev_idx2[1].is_some());
+
+        // Missing rev file yields `None` entries cleanly without failing.
+        std::fs::remove_file(dir.join("rev00000.dat")).unwrap();
+        let rev_idx_missing = build_rev_height_index(&dir, &chain).unwrap();
+        assert!(rev_idx_missing[1].is_none());
+
+        // Corrupt rev file cases: bad magic, truncated header, truncated payload, out-of-bounds slice.
+        std::fs::remove_file(dir.join("xor.dat")).unwrap();
+        let bad_magic_path = dir.join("rev00001.dat");
+        std::fs::write(&bad_magic_path, [0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0]).unwrap();
+        let rf_bad = RevFile::open_with_key(&bad_magic_path, 1, None).unwrap();
+        assert!(matches!(
+            rf_bad.record_locations(),
+            Err(RevError::Corrupt { .. })
+        ));
+
+        let trunc_hdr_path = dir.join("rev00002.dat");
+        std::fs::write(&trunc_hdr_path, [0xF9, 0xBE, 0xB4]).unwrap();
+        let rf_th = RevFile::open_with_key(&trunc_hdr_path, 2, None).unwrap();
+        assert!(matches!(
+            rf_th.record_locations(),
+            Err(RevError::Corrupt { .. })
+        ));
+
+        let mut trunc_pay = Vec::new();
+        trunc_pay.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+        trunc_pay.extend_from_slice(&100u32.to_le_bytes());
+        trunc_pay.extend_from_slice(&[0u8; 10]);
+        let trunc_pay_path = dir.join("rev00003.dat");
+        std::fs::write(&trunc_pay_path, &trunc_pay).unwrap();
+        let rf_tp = RevFile::open_with_key(&trunc_pay_path, 3, None).unwrap();
+        assert!(matches!(
+            rf_tp.record_locations(),
+            Err(RevError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            rf_tp.undo_slice(&RevRecordLoc {
+                file_id: 3,
+                data_offset: 8,
+                data_len: 999,
+            }),
+            Err(RevError::Corrupt { .. })
+        ));
+
+        // Write compact_size 253/254/255 helpers + error branches in `apply_rev_undo_to_block`.
+        let mut cs_buf = Vec::new();
+        write_compact_size(300, &mut cs_buf);
+        write_compact_size(70_000, &mut cs_buf);
+        write_compact_size(5_000_000_000, &mut cs_buf);
+        assert_eq!(cs_buf.len(), 3 + 5 + 9);
+
+        // Coinbase-only block with empty undo & 0-count undo -> Ok; non-zero undo -> CountMismatch.
+        let mut cb_block = FullBlock {
+            block_row: BlockRow {
+                height: 1,
+                ..BlockRow::default()
+            },
+            txs: vec![TxRow {
+                tx_index: 0,
+                ..TxRow::default()
+            }],
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            witnesses: Vec::new(),
+        };
+        apply_rev_undo_to_block(&mut cb_block, &[]).unwrap();
+        apply_rev_undo_to_block(&mut cb_block, &[0x00]).unwrap();
+        assert!(matches!(
+            apply_rev_undo_to_block(&mut cb_block, &[0x01]),
+            Err(RevError::CountMismatch { .. })
+        ));
+
+        // Tx count mismatch, input count mismatch, negative fee, and MAX_MONEY overflow.
+        let mut two_tx_block = FullBlock {
+            block_row: BlockRow {
+                height: 2,
+                ..BlockRow::default()
+            },
+            txs: vec![
+                TxRow {
+                    tx_index: 0,
+                    ..TxRow::default()
+                },
+                TxRow {
+                    tx_index: 1,
+                    input_count: 1,
+                    output_count: 1,
+                    ..TxRow::default()
+                },
+            ],
+            inputs: vec![InputRow {
+                tx_index: 1,
+                input_index: 0,
+                ..InputRow::default()
+            }],
+            outputs: vec![OutputRow {
+                tx_index: 1,
+                output_index: 0,
+                value_sat: 9_999,
+                ..OutputRow::default()
+            }],
+            witnesses: Vec::new(),
+        };
+        assert!(matches!(
+            apply_rev_undo_to_block(&mut two_tx_block, &[0x02]),
+            Err(RevError::CountMismatch { .. })
+        ));
+        assert!(matches!(
+            apply_rev_undo_to_block(&mut two_tx_block, &[0x01, 0x02]),
+            Err(RevError::CountMismatch { .. })
+        ));
+
+        // Negative fee: input value 100 < output value 9_999.
+        let mut neg_undo = Vec::new();
+        encode_rev_record(
+            bidx_core::BLOCK_MAGIC,
+            &hash0,
+            &[vec![(1, false, 100, vec![0x6a])]],
+            &mut neg_undo,
+        );
+        let payload_len = u32::from_le_bytes(neg_undo[4..8].try_into().unwrap()) as usize;
+        assert!(matches!(
+            apply_rev_undo_to_block(&mut two_tx_block, &neg_undo[8..8 + payload_len]),
+            Err(RevError::NegativeFee { .. })
+        ));
+
+        // Exceeds MAX_MONEY in `read_rev_coin`.
+        let mut huge_coin = Vec::new();
+        write_core_varint(0, &mut huge_coin); // height=0, coinbase=false
+        write_core_varint(compress_amount(MAX_MONEY + 100_000_000), &mut huge_coin);
+        write_core_varint(6, &mut huge_coin);
+        let mut c_huge = Cursor::new(&huge_coin);
+        assert!(matches!(
+            read_rev_coin(&mut c_huge),
+            Err(RevError::Corrupt { .. })
+        ));
+
+        // Missing file open error & missing directory error.
+        assert!(RevFile::open_with_key(&dir.join("rev99999.dat"), 99999, None).is_err());
+        assert!(discover_rev_files(&dir.join("nonexistent")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

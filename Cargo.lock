@@ -412,10 +412,12 @@ dependencies = [
  "bidx-parser",
  "bidx-store",
  "hex",
+ "parking_lot",
  "reqwest",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tracing",
  "tracing-subscriber",
@@ -428,8 +430,10 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "bidx-core",
+ "parking_lot",
  "parquet",
  "rayon",
+ "reqwest",
  "thiserror",
  "tracing",
 ]
@@ -453,13 +457,19 @@ dependencies = [
 name = "bidx-serve"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bidx-core",
+ "bidx-live",
+ "bidx-store",
  "crossbeam-channel",
  "hex",
  "libc",
  "parking_lot",
  "reqwest",
+ "ring",
  "rustc-hash 2.1.3",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",

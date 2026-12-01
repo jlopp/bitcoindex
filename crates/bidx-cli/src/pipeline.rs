@@ -16,9 +16,13 @@ use crate::diskguard::{DiskGuardConfig, DiskRecorder, DEFAULT_CHECKPOINT_FILE_NA
 use crate::interval_stats::IntervalStatsTracker;
 use anyhow::{Context, Result};
 use bidx_parser::{
-    parse_block_full, parse_block_full_into, read_xor_key_from_dir, BlkFile, FullBlock,
+    apply_rev_undo_to_block, build_rev_height_index, parse_block_full, parse_block_full_into,
+    read_xor_key_from_dir, BlkFile, FullBlock, RevFile, RevRecordLoc,
 };
-use bidx_store::{ParquetSink, SinkConfig, UtxoStore, WindowBlock, DEFAULT_UTXO_WINDOW_BLOCKS};
+use bidx_store::{
+    ParquetSink, ShardedUtxoEngine, SinkConfig, UtxoStore, WindowBlock, WindowStats,
+    DEFAULT_UTXO_WINDOW_BLOCKS,
+};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
@@ -178,6 +182,85 @@ pub struct ParseConfig {
     /// up front, streams each completed Parquet part into ClickHouse while
     /// parsing continues, and rebuilds derived indexes + views at completion.
     pub stream_clickhouse: Option<StreamClickHouseConfig>,
+    /// Resolve spent prevouts and fees in parallel on Rayon workers directly
+    /// from Bitcoin Core's `revNNNNN.dat` undo files (Project 5), bypassing
+    /// RocksDB UTXO lookups and writes completely.
+    pub use_rev_files: bool,
+    /// Use the 64-shard parallel UTXO engine ([`ShardedUtxoEngine`], Project 4)
+    /// during bulk UTXO resolution instead of the single-shard store.
+    pub sharded_utxo: bool,
+}
+
+/// Strategy for resolving spent inputs (`spent_*` + `fee`) in `consume_ordered`.
+pub(crate) enum UtxoBackend {
+    /// Standard single-store RocksDB + flat write-back `RecentUtxoCache`.
+    Single(Arc<UtxoStore>),
+    /// 64-shard Rayon-parallel UTXO engine backed by RocksDB (Project 4).
+    Sharded(Arc<ShardedUtxoEngine>),
+    /// Zero-RocksDB mode: inputs & fees were already resolved on Rayon workers
+    /// via `revNNNNN.dat` undo records (Project 5).
+    RevResolved,
+}
+
+impl UtxoBackend {
+    fn as_utxo_store(&self) -> Option<&UtxoStore> {
+        match self {
+            Self::Single(s) => Some(s.as_ref()),
+            Self::Sharded(s) => Some(s.backing()),
+            Self::RevResolved => None,
+        }
+    }
+
+    fn apply_window(&self, window: &mut [(u32, FullBlock)]) -> Result<WindowStats> {
+        match self {
+            Self::Single(utxo) => {
+                let mut refs: Vec<WindowBlock<'_>> = window
+                    .iter_mut()
+                    .map(|(h, blk)| WindowBlock {
+                        height: *h,
+                        block_row: &mut blk.block_row,
+                        txs: &mut blk.txs,
+                        inputs: &mut blk.inputs,
+                        outputs: &blk.outputs,
+                    })
+                    .collect();
+                Ok(utxo.apply_window_in_place(&mut refs)?)
+            }
+            Self::Sharded(engine) => {
+                let mut refs: Vec<WindowBlock<'_>> = window
+                    .iter_mut()
+                    .map(|(h, blk)| WindowBlock {
+                        height: *h,
+                        block_row: &mut blk.block_row,
+                        txs: &mut blk.txs,
+                        inputs: &mut blk.inputs,
+                        outputs: &blk.outputs,
+                    })
+                    .collect();
+                Ok(engine.apply_window_parallel(&mut refs)?)
+            }
+            Self::RevResolved => Ok(WindowStats::default()),
+        }
+    }
+
+    fn finalize_and_flush(&self) -> Result<()> {
+        match self {
+            Self::Single(utxo) => {
+                if utxo.finalize_bulk_load()? {
+                    info!("finalized bulk load: compacted UTXO store");
+                }
+                Ok(())
+            }
+            Self::Sharded(engine) => {
+                engine.flush()?;
+                if engine.backing().finalize_bulk_load()? {
+                    info!("finalized sharded bulk load: compacted UTXO store");
+                }
+                Ok(())
+            }
+            Self::RevResolved => Ok(()),
+        }
+    }
 }
 
 /// A parse-stage message: either a fully-parsed block, or a "skipped"
@@ -189,6 +272,9 @@ pub(crate) enum WorkItem {
 }
 
 pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
+    if cfg.use_rev_files && cfg.sharded_utxo {
+        anyhow::bail!("--use-rev-files and --sharded-utxo are mutually exclusive");
+    }
     let uses_parquet_out = !matches!(
         cfg.stream_clickhouse.as_ref().map(|s| s.mode),
         Some(StreamChMode::DirectRowBinary)
@@ -198,6 +284,11 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     } else {
         Path::new("")
     };
+    let preflight_utxo = if cfg.use_rev_files && cfg.utxo.as_os_str().is_empty() {
+        &cfg.blocks_dir
+    } else {
+        &cfg.utxo
+    };
     if cfg.skip_preflight {
         info!(
             "--skip-preflight: bypassing all startup pre-flight checks \
@@ -206,7 +297,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     } else {
         crate::preflight::run_parse_preflight(
             &cfg.blocks_dir,
-            &cfg.utxo,
+            preflight_utxo,
             preflight_out,
             cfg.skip_disk_check,
             cfg.block_cache_mb,
@@ -241,8 +332,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         .network
         .or_else(|| bidx_core::Network::detect_from_blocks_dir(&cfg.blocks_dir))
         .context("could not detect network from blocks dir; pass --network")?;
-    let parent_of_utxo = cfg
-        .utxo
+    let parent_of_utxo = preflight_utxo
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from(".")); // coverage-exempt: utxo is a store dir, never "/"
@@ -250,7 +340,10 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         .checkpoint_file
         .clone()
         .unwrap_or_else(|| parent_of_utxo.join(DEFAULT_CHECKPOINT_FILE_NAME));
-    let mut tracked_dirs = vec![cfg.utxo.clone()];
+    let mut tracked_dirs = Vec::new();
+    if !cfg.utxo.as_os_str().is_empty() {
+        tracked_dirs.push(cfg.utxo.clone());
+    }
     if !cfg.out.as_os_str().is_empty() {
         tracked_dirs.push(cfg.out.clone());
     }
@@ -438,13 +531,29 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         ),
     };
 
-    // Defer background compaction for the duration of the load. An initial
-    // index is write-dominated, and leveled compaction rewrites the same data
-    // through every level; deferring turns that interleaved write I/O into a
-    // single compaction in `finalize_bulk_load` after the last block. Writes
-    // pile up in L0 meanwhile, which is fine because nothing reads the store
-    // heavily until the load finishes. See `UtxoStore::open_planned_bulk`.
-    let utxo = Arc::new(UtxoStore::open_planned_bulk(&cfg.utxo, &planned)?);
+    // Select spend-linking engine:
+    //  - `--use-rev-files`: build `revNNNNN.dat` height index up front and resolve
+    //    every input & tx fee directly inside Rayon workers with zero RocksDB I/O!
+    //  - `--sharded-utxo`: 64-shard parallel UTXO engine (`ShardedUtxoEngine`).
+    //  - default: single `UtxoStore` with deferred bulk L0 compaction.
+    let (utxo_backend, rev_height_index, rev_cache) = if cfg.use_rev_files {
+        let rev_idx = build_rev_height_index(&cfg.blocks_dir, index.as_ref())
+            .context("build rev*.dat height index")?;
+        let rcache = ThreadRevCache::new(&cfg.blocks_dir, planned.file_cache_files);
+        info!("using Bitcoin Core rev*.dat undo files for parallel zero-RocksDB spend resolution");
+        (
+            Arc::new(UtxoBackend::RevResolved),
+            Some(Arc::new(rev_idx)),
+            Some(rcache),
+        )
+    } else if cfg.sharded_utxo {
+        let engine = ShardedUtxoEngine::open_planned(&cfg.utxo, &planned)?;
+        info!("using 64-shard parallel UTXO engine");
+        (Arc::new(UtxoBackend::Sharded(Arc::new(engine))), None, None)
+    } else {
+        let store = UtxoStore::open_planned_bulk(&cfg.utxo, &planned)?;
+        (Arc::new(UtxoBackend::Single(Arc::new(store))), None, None)
+    };
 
     // Channel carries parsed blocks from workers to the ordered consumer.
     // Bound it to keep memory in check if the consumer (RocksDB) lags.
@@ -509,7 +618,8 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         let file_cache = file_cache.clone();
         let index_for_consumer = Arc::clone(&index);
         let block_recycle_tx = block_recycle_tx.clone();
-        let utxo = Arc::clone(&utxo);
+        let utxo_backend = Arc::clone(&utxo_backend);
+        let rev_cache_c = rev_cache.clone();
         let stats_interval = cfg.stats_interval;
         let consumer_done = Arc::clone(&consumer_done);
         move || -> Result<()> {
@@ -519,7 +629,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                 start,
                 end,
                 sink_backend,
-                &utxo,
+                &utxo_backend,
                 &progress,
                 Some(&parsed),
                 &missing_utxos,
@@ -528,6 +638,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                 &next_height,
                 Some(watchdog.as_ref()),
                 &file_cache,
+                rev_cache_c.as_ref(),
                 planned.file_cache_files,
                 Some(index_for_consumer.as_ref()),
                 Some(block_recycle_tx),
@@ -558,6 +669,8 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
             .into_par_iter()
             .try_for_each(|_| -> Result<()> {
                 let cache = file_cache.clone();
+                let rcache = rev_cache.clone();
+                let rindex = rev_height_index.clone();
                 let tx = tx.clone();
                 let recycle_rx = block_recycle_rx.clone();
                 let r = (|| -> Result<()> {
@@ -597,6 +710,14 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                         // `tx.send` so an evicted 128 MiB file buffer can be freed
                         // immediately rather than lingering across channel backpressure.
                         drop(bytes);
+
+                        // Project 5: When `--use-rev-files` is enabled, resolve all
+                        // non-coinbase inputs (`spent_*`) and `fee` directly inside
+                        // this Rayon worker using the sibling `revNNNNN.dat` undo record!
+                        if let (Some(rc), Some(ridx)) = (&rcache, &rindex) {
+                            resolve_block_from_rev(height, &header.prev_hash, &mut block, rc, ridx)?;
+                        }
+
                         send_work_item(&tx, WorkItem::Block { height, block }, &watchdog_w)?;
                     }
                 })();
@@ -645,9 +766,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     // deferred write I/O in a single pass instead of interleaving it with the
     // parse. Runs concurrently with the ClickHouse worker loading the final
     // Parquet part.
-    if utxo.finalize_bulk_load()? {
-        info!("finalized bulk load: compacted UTXO store");
-    }
+    utxo_backend.finalize_and_flush()?;
 
     let ch_finalize = if let Some(h) = ch_part_handle.take() {
         Some(
@@ -660,20 +779,23 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     };
 
     if let Some((loader, profile)) = ch_finalize {
-        // When indexing from genesis with no skipped orphan gaps, `utxo` holds
-        // the exact live UTXO set (~170M entries on mainnet), so we stream it
+        // When indexing from genesis with no skipped orphan gaps and a live
+        // RocksDB UTXO store (`Single` or flushed `Sharded`), stream `utxo`
         // directly into `utxos_by_address` instead of scanning + collapsing
-        // 6.17B `outputs UNION ALL inputs` rows in ClickHouse.
-        let skip_utxos_by_address = if start == 0 && cfg.orphan_blocks.is_none() {
-            let live_count = export_live_utxos(&utxo, &loader)
-                .context("export live UTXOs from RocksDB to ClickHouse")?;
-            info!(
-                live_utxos = live_count,
-                "exported live UTXO snapshot to ClickHouse"
-            );
-            true
-        } else {
-            false
+        // 6.17B `outputs UNION ALL inputs` rows in ClickHouse. When
+        // `--use-rev-files` (`RevResolved`) is active, ClickHouse computes
+        // `utxos_by_address` via SQL collapse automatically.
+        let skip_utxos_by_address = match utxo_backend.as_utxo_store() {
+            Some(store) if start == 0 && cfg.orphan_blocks.is_none() => {
+                let live_count = export_live_utxos(store, &loader)
+                    .context("export live UTXOs from RocksDB to ClickHouse")?;
+                info!(
+                    live_utxos = live_count,
+                    "exported live UTXO snapshot to ClickHouse"
+                );
+                true
+            }
+            _ => false,
         };
         let skip_scripthash_map = true;
         loader
@@ -1032,6 +1154,71 @@ impl ThreadFileCache {
     }
 }
 
+/// Thread-safe shared LRU cache of opened [`RevFile`] instances (`revNNNNN.dat`)
+/// for parallel spend resolution when `--use-rev-files` is enabled (Project 5).
+#[derive(Clone)]
+pub(crate) struct ThreadRevCache {
+    blocks_dir: PathBuf,
+    xor_key: Option<[u8; 8]>,
+    capacity: usize,
+    inner: Arc<parking_lot::Mutex<(std::collections::VecDeque<u32>, FxHashMap<u32, Arc<RevFile>>)>>,
+}
+
+impl ThreadRevCache {
+    pub(crate) fn new(blocks_dir: &Path, capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        let xor_key = read_xor_key_from_dir(blocks_dir);
+        Self {
+            blocks_dir: blocks_dir.to_path_buf(),
+            xor_key,
+            capacity,
+            inner: Arc::new(parking_lot::Mutex::new((
+                std::collections::VecDeque::with_capacity(capacity),
+                FxHashMap::default(),
+            ))),
+        }
+    }
+
+    pub(crate) fn evict_file(&self, file_id: u32) {
+        let removed = {
+            let mut g = self.inner.lock();
+            g.0.retain(|&id| id != file_id);
+            g.1.remove(&file_id)
+        };
+        drop(removed);
+    }
+
+    pub(crate) fn get_file(&self, file_id: u32) -> Result<Arc<RevFile>> {
+        {
+            let g = self.inner.lock();
+            if let Some(rf) = g.1.get(&file_id) {
+                return Ok(Arc::clone(rf));
+            }
+        }
+        let rf = Arc::new(RevFile::open_in_dir(
+            &self.blocks_dir,
+            file_id,
+            self.xor_key,
+        )?);
+        let mut evicted = Vec::new();
+        {
+            let mut g = self.inner.lock();
+            if let Some(existing) = g.1.get(&file_id) {
+                return Ok(Arc::clone(existing));
+            }
+            while g.0.len() >= self.capacity {
+                if let Some(old_id) = g.0.pop_front() {
+                    evicted.extend(g.1.remove(&old_id));
+                }
+            }
+            g.0.push_back(file_id);
+            g.1.insert(file_id, Arc::clone(&rf));
+        }
+        drop(evicted);
+        Ok(rf)
+    }
+}
+
 /// Sets an `AtomicBool` to `true` on drop (both normal return and unwind) so
 /// parked sibling workers in [`wait_for_consumer`] always wake on early abort.
 pub(crate) struct DoneGuard<'a>(pub(crate) &'a std::sync::atomic::AtomicBool);
@@ -1326,6 +1513,39 @@ enum SinkBackend {
     DirectCh(bidx_loader::live_insert::LiveChWriter),
 }
 
+/// Resolve all non-coinbase inputs (`spent_*`) and `fee` on `block` using its
+/// sibling `revNNNNN.dat` undo record, verifying Bitcoin Core's 32-byte
+/// `SHA256d(prev_block_hash || CBlockUndo)` checksum first.
+pub(crate) fn resolve_block_from_rev(
+    height: u32,
+    prev_hash: &bidx_core::Hash32,
+    block: &mut FullBlock,
+    rev_cache: &ThreadRevCache,
+    rev_index: &[Option<RevRecordLoc>],
+) -> Result<()> {
+    if block.txs.len() <= 1 {
+        block.block_row.total_fee = 0;
+        return Ok(());
+    }
+    let Some(loc) = rev_index.get(height as usize).and_then(|o| *o) else {
+        anyhow::bail!(
+            "missing rev*.dat undo record for non-empty block at height {height} \
+             (cannot resolve inputs with --use-rev-files)"
+        );
+    };
+    let rf = rev_cache.get_file(loc.file_id)?;
+    let (undo_bytes, checksum) = rf.undo_slice(&loc)?;
+    if !RevFile::verify_checksum(prev_hash, undo_bytes, &checksum) {
+        anyhow::bail!(
+            "rev{:05}.dat checksum mismatch at height {height} (offset {})",
+            loc.file_id,
+            loc.data_offset
+        );
+    }
+    apply_rev_undo_to_block(block, undo_bytes)
+        .with_context(|| format!("apply rev*.dat undo at height {height}"))
+}
+
 /// Receives out-of-order parsed blocks, buffers until contiguous heights
 /// arrive, applies UTXO changes in 16-block lookahead windows, and hands each
 /// enriched block to a dedicated sink thread (Parquet or direct ClickHouse).
@@ -1335,7 +1555,7 @@ fn consume_ordered(
     start: u32,
     end: u32,
     sink_backend: SinkBackend,
-    utxo: &UtxoStore,
+    utxo_backend: &UtxoBackend,
     progress: &ProgressBar,
     parsed: Option<&AtomicU64>,
     missing_utxos: &AtomicU64,
@@ -1344,6 +1564,7 @@ fn consume_ordered(
     next_height: &AtomicU32,
     watchdog: Option<&crate::bench::OomWatchdog>,
     file_cache: &ThreadFileCache,
+    rev_cache: Option<&ThreadRevCache>,
     file_cache_start: usize,
     chain_index: Option<&bidx_core::ChainIndex>,
     block_recycle_tx: Option<Sender<FullBlock>>,
@@ -1458,7 +1679,7 @@ fn consume_ordered(
                     w.is_pressured(),
                     w.headroom_bytes(),
                     std::time::Instant::now(),
-                    Some(utxo),
+                    utxo_backend.as_utxo_store(),
                     file_cache,
                 )?;
                 if w.is_tripped() {
@@ -1474,24 +1695,15 @@ fn consume_ordered(
                     let loc = &idx.by_height[h as usize];
                     if idx.is_last_height_in_file(h, loc.file_id) {
                         file_cache.evict_file(loc.file_id);
+                        if let Some(rc) = rev_cache {
+                            rc.evict_file(loc.file_id);
+                        }
                     }
                 }
             }
 
             let t_apply = std::time::Instant::now();
-            let stats = {
-                let mut refs: Vec<WindowBlock<'_>> = window
-                    .iter_mut()
-                    .map(|(h, blk)| WindowBlock {
-                        height: *h,
-                        block_row: &mut blk.block_row,
-                        txs: &mut blk.txs,
-                        inputs: &mut blk.inputs,
-                        outputs: &blk.outputs,
-                    })
-                    .collect();
-                utxo.apply_window_in_place(&mut refs)?
-            };
+            let stats = utxo_backend.apply_window(&mut window)?;
             let apply_dt = t_apply.elapsed().as_nanos() as u64;
             interval_stats.record_apply(&stats, apply_dt);
             missing_utxos.fetch_add(stats.missing, Ordering::Relaxed);
@@ -1515,7 +1727,7 @@ fn consume_ordered(
             let sink_delta = cur_sink_ns.saturating_sub(prev_sink_nanos);
             prev_sink_nanos = cur_sink_ns;
             interval_stats.record_blocks(drained_n as u64, sink_delta);
-            interval_stats.maybe_emit(next, Some(utxo), progress);
+            interval_stats.maybe_emit(next, utxo_backend.as_utxo_store(), progress);
             if next >= end {
                 break 'consume;
             }
@@ -1984,6 +2196,8 @@ mod tests {
             utxo_cache_mb: None,
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse");
@@ -2063,6 +2277,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse with witness capture");
@@ -2113,6 +2329,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse without witness capture");
@@ -2152,6 +2370,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .err()
@@ -2197,6 +2417,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -2227,6 +2449,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .expect("skip_preflight run should succeed");
@@ -2927,7 +3151,7 @@ mod tests {
         let utxo_dir = root.join("utxo");
         let out_dir = root.join("out");
         std::fs::create_dir_all(&out_dir).unwrap();
-        let store = UtxoStore::open(&utxo_dir).unwrap();
+        let store = UtxoBackend::Single(Arc::new(UtxoStore::open(&utxo_dir).unwrap()));
         let disk_cfg = DiskGuardConfig {
             checkpoint_file: root.join("checkpoints.txt"),
             network: bidx_core::Network::Regtest,
@@ -2964,6 +3188,7 @@ mod tests {
             &next_h,
             None,
             &file_cache,
+            None,
             2,
             None,
             None,
@@ -3026,6 +3251,7 @@ mod tests {
             &next_h,
             Some(&tripped_wd),
             &file_cache,
+            None,
             2,
             None,
             None,
@@ -3108,6 +3334,7 @@ mod tests {
             &next_h3,
             None,
             &file_cache,
+            None,
             2,
             Some(&idx),
             None,
@@ -3256,6 +3483,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("run_parse with orphan skip");
@@ -3319,6 +3548,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse without rpc");
@@ -3359,6 +3590,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .err()
@@ -3421,6 +3654,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: Some(Box::new(TipsFailRpc { node_tip: 1 })),
         })
         .expect("orphan fetch failure must be non-fatal");
@@ -3501,6 +3736,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: Some(Box::new(NoTipsRpc)),
         })
         .expect("run_parse with auto-detected network and default checkpoint path");
@@ -3547,6 +3784,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("orphan at final height must finish cleanly");
@@ -3634,6 +3873,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: Some(Box::new(NoOrphanRpc { node_tip: 2 })),
         })
         .expect("run_parse with no orphans");
@@ -3701,6 +3942,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .expect("run_parse with a spend");
@@ -3809,6 +4052,8 @@ mod tests {
                 },
                 profile: bidx_loader::schema::IndexProfile::Full,
             }),
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .expect("streaming parse to ClickHouse");
@@ -3884,6 +4129,8 @@ mod tests {
                 mode: StreamChMode::DirectRowBinary,
                 profile: bidx_loader::schema::IndexProfile::Serving,
             }),
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .expect("direct RowBinary parse to ClickHouse");
@@ -3942,6 +4189,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .is_err());
@@ -3983,6 +4232,8 @@ mod tests {
                 },
                 profile: bidx_loader::schema::IndexProfile::Serving,
             }),
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4030,6 +4281,8 @@ mod tests {
                     },
                     profile: bidx_loader::schema::IndexProfile::Serving,
                 }),
+                use_rev_files: false,
+                sharded_utxo: false,
                 rpc_transport: None,
             })
             .unwrap_err();
@@ -4077,6 +4330,8 @@ mod tests {
                 },
                 profile: bidx_loader::schema::IndexProfile::Serving,
             }),
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4117,6 +4372,8 @@ mod tests {
                 mode: StreamChMode::DirectRowBinary,
                 profile: bidx_loader::schema::IndexProfile::Serving,
             }),
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4157,6 +4414,8 @@ mod tests {
                 mode: StreamChMode::DirectRowBinary,
                 profile: bidx_loader::schema::IndexProfile::Serving,
             }),
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4199,6 +4458,8 @@ mod tests {
                 mode: StreamChMode::DirectRowBinary,
                 profile: bidx_loader::schema::IndexProfile::Serving,
             }),
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4343,6 +4604,8 @@ mod tests {
             utxo_cache_mb: Some(4),
             stats_interval: 0,
             stream_clickhouse: None,
+            use_rev_files: false,
+            sharded_utxo: false,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4423,7 +4686,7 @@ mod tests {
             std::env::temp_dir().join(format!("bidx-dead-sink-utxo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dead_utxo_dir);
         fs::create_dir_all(&dead_utxo_dir).unwrap();
-        let dead_utxo = UtxoStore::open(&dead_utxo_dir).unwrap();
+        let dead_utxo = UtxoBackend::Single(Arc::new(UtxoStore::open(&dead_utxo_dir).unwrap()));
         let dead_out_file = dead_utxo_dir.join("not-a-dir");
         fs::write(&dead_out_file, b"regular file").unwrap();
         let (dead_tx, dead_rx) = bounded::<WorkItem>(n_dead as usize);
@@ -4461,6 +4724,7 @@ mod tests {
             &AtomicU32::new(0),
             None,
             &ThreadFileCache::with_capacity(&dead_utxo_dir, 2),
+            None,
             2,
             None,
             None,
@@ -4482,7 +4746,7 @@ mod tests {
             std::env::temp_dir().join(format!("bidx-coalesce-utxo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&coal_dir);
         fs::create_dir_all(&coal_dir).unwrap();
-        let coal_utxo = UtxoStore::open(&coal_dir).unwrap();
+        let coal_utxo = UtxoBackend::Single(Arc::new(UtxoStore::open(&coal_dir).unwrap()));
         let coal_out = coal_dir.join("out");
         let (coal_tx, coal_rx) = bounded::<WorkItem>(16);
         let producer = std::thread::spawn(move || {
@@ -4546,6 +4810,7 @@ mod tests {
             &AtomicU32::new(0),
             None,
             &ThreadFileCache::with_capacity(&coal_dir, 2),
+            None,
             2,
             None,
             None,
@@ -4555,5 +4820,258 @@ mod tests {
         producer.join().unwrap();
         drop(coal_utxo);
         let _ = fs::remove_dir_all(&coal_dir);
+    }
+
+    #[test]
+    fn run_parse_use_rev_files_and_sharded_utxo_end_to_end_and_error_paths() {
+        let _g = crate::testlock::fork_guard();
+        let dir = tmp_utxo_dir("rev_and_sharded");
+        let blocks_dir = dir.join("blocks");
+        fs::create_dir_all(&blocks_dir).unwrap();
+
+        // Build a 3-block chain spread across two files (`blk00000.dat` for h=0,1 and
+        // `blk00001.dat` for h=2) so `ThreadRevCache::evict_file` is exercised on rollover!
+        // Also test `ThreadRevCache` LRU eviction (`capacity = 1`).
+        let mut spk = vec![0x76, 0xa9, 0x14];
+        spk.extend_from_slice(&[0x33u8; 20]);
+        spk.extend_from_slice(&[0x88, 0xac]);
+
+        let cb0 = {
+            let mut tx = Vec::new();
+            tx.extend_from_slice(&1i32.to_le_bytes());
+            tx.push(1);
+            tx.extend_from_slice(&[0u8; 32]);
+            tx.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+            tx.push(0);
+            tx.extend_from_slice(&0u32.to_le_bytes());
+            tx.push(1);
+            tx.extend_from_slice(&50_0000_0000u64.to_le_bytes());
+            tx.push(spk.len() as u8);
+            tx.extend_from_slice(&spk);
+            tx.extend_from_slice(&0x1111_2222u32.to_le_bytes());
+            tx
+        };
+        let cb0_txid = bidx_core::dsha256(&cb0);
+
+        let mut hdr0 = [0u8; BLOCK_HEADER_LEN];
+        hdr0[0] = 1;
+        hdr0[68..72].copy_from_slice(&1000u32.to_le_bytes());
+        hdr0[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
+        let h0_hash = bidx_core::dsha256(&hdr0);
+
+        let cb1 = synth_coinbase(25_0000_0000);
+        let spend1 = {
+            let mut tx = Vec::new();
+            tx.extend_from_slice(&1i32.to_le_bytes());
+            tx.push(1);
+            tx.extend_from_slice(cb0_txid.as_bytes());
+            tx.extend_from_slice(&0u32.to_le_bytes());
+            tx.push(0);
+            tx.extend_from_slice(&0u32.to_le_bytes());
+            tx.push(1);
+            tx.extend_from_slice(&49_9999_0000u64.to_le_bytes()); // fee = 10_000 sat
+            tx.push(spk.len() as u8);
+            tx.extend_from_slice(&spk);
+            tx.extend_from_slice(&0x3333_4444u32.to_le_bytes());
+            tx
+        };
+        let spend1_txid = bidx_core::dsha256(&spend1);
+
+        let mut hdr1 = [0u8; BLOCK_HEADER_LEN];
+        hdr1[0] = 2;
+        hdr1[4..36].copy_from_slice(h0_hash.as_bytes());
+        hdr1[68..72].copy_from_slice(&1001u32.to_le_bytes());
+        hdr1[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
+        let h1_hash = bidx_core::dsha256(&hdr1);
+
+        let cb2 = synth_coinbase(25_0000_0000);
+        let spend2 = synth_spend(&spend1_txid, 0, 49_9998_0000); // fee = 10_000 sat
+        let mut hdr2 = [0u8; BLOCK_HEADER_LEN];
+        hdr2[0] = 3;
+        hdr2[4..36].copy_from_slice(h1_hash.as_bytes());
+        hdr2[68..72].copy_from_slice(&1002u32.to_le_bytes());
+        hdr2[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
+
+        // Write `blk00000.dat` (h=0, h=1) and `blk00001.dat` (h=2).
+        let mut blk0 = Vec::new();
+        let p0_len = (BLOCK_HEADER_LEN + 1 + cb0.len()) as u32;
+        blk0.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+        blk0.extend_from_slice(&p0_len.to_le_bytes());
+        blk0.extend_from_slice(&hdr0);
+        blk0.push(1);
+        blk0.extend_from_slice(&cb0);
+
+        let p1_len = (BLOCK_HEADER_LEN + 1 + cb1.len() + spend1.len()) as u32;
+        blk0.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+        blk0.extend_from_slice(&p1_len.to_le_bytes());
+        blk0.extend_from_slice(&hdr1);
+        blk0.push(2);
+        blk0.extend_from_slice(&cb1);
+        blk0.extend_from_slice(&spend1);
+        fs::write(blocks_dir.join("blk00000.dat"), &blk0).unwrap();
+
+        let mut blk1 = Vec::new();
+        let p2_len = (BLOCK_HEADER_LEN + 1 + cb2.len() + spend2.len()) as u32;
+        blk1.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+        blk1.extend_from_slice(&p2_len.to_le_bytes());
+        blk1.extend_from_slice(&hdr2);
+        blk1.push(2);
+        blk1.extend_from_slice(&cb2);
+        blk1.extend_from_slice(&spend2);
+        fs::write(blocks_dir.join("blk00001.dat"), &blk1).unwrap();
+
+        // Write matching `rev00000.dat` (genesis skipped -> 1 record for h=1) and `rev00001.dat` (h=2).
+        let mut rev0 = Vec::new();
+        bidx_parser::encode_rev_record(
+            bidx_core::BLOCK_MAGIC,
+            &h0_hash,
+            &[vec![(0, true, 50_0000_0000, spk.clone())]],
+            &mut rev0,
+        );
+        fs::write(blocks_dir.join("rev00000.dat"), &rev0).unwrap();
+
+        let mut rev1 = Vec::new();
+        bidx_parser::encode_rev_record(
+            bidx_core::BLOCK_MAGIC,
+            &h1_hash,
+            &[vec![(1, false, 49_9999_0000, spk.clone())]],
+            &mut rev1,
+        );
+        fs::write(blocks_dir.join("rev00001.dat"), &rev1).unwrap();
+
+        // Exercise `ThreadRevCache` LRU eviction (`capacity = 1`), cache hit, and concurrent race branch.
+        let rcache = ThreadRevCache::new(&blocks_dir, 1);
+        assert!(Arc::ptr_eq(&rcache.get_file(0).unwrap(), &rcache.get_file(0).unwrap()));
+        let _ = rcache.get_file(1).unwrap(); // evicts file 0 when capacity == 1
+        let _ = rcache.get_file(0).unwrap();
+
+        // 1) Conflicting `--use-rev-files` + `--sharded-utxo` fails immediately.
+        let conflict = run_parse(ParseConfig {
+            blocks_dir: blocks_dir.clone(),
+            out: dir.join("out_conflict"),
+            utxo: PathBuf::new(),
+            start: 0,
+            end: None,
+            blocks_per_part: 10,
+            threads: Some(1),
+            rpc_url: None,
+            rpc_cookie: None,
+            skip_disk_check: true,
+            skip_preflight: true,
+            checkpoint_file: None,
+            network: Some(bidx_core::Network::Mainnet),
+            orphan_blocks: None,
+            rpc_transport: None,
+            capture_witness: false,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
+            stats_interval: 0,
+            stream_clickhouse: None,
+            use_rev_files: true,
+            sharded_utxo: true,
+        });
+        assert!(conflict.is_err());
+
+        // 2) `--use-rev-files` with empty `utxo` + `DirectRowBinary` ClickHouse streaming
+        //    resolves fees in parallel on Rayon workers with zero RocksDB directory created!
+        let bin_row_path = dir.join("addr_row.bin");
+        let mut raw_33 = vec![2u8];
+        raw_33.extend_from_slice(&[0x33; 32]);
+        fs::write(&bin_row_path, &raw_33).unwrap();
+        let ch_script = write_fake_ch_script(
+            "rev-direct",
+            format!(
+                "#!/bin/sh\nq=''\nfor a in \"$@\"; do case \"$a\" in --query=*) q=\"$a\";; esac; done\n\
+                 case \"$q\" in *SELECT*DISTINCT*script_type*) cat '{}'; exit 0;; esac\n\
+                 cat >/dev/null\nexit 0\n",
+                bin_row_path.display()
+            ),
+        );
+        let ch_loader = bidx_loader::ChLoader::with_client(
+            bidx_loader::ChConfig {
+                database: "btc".into(),
+                ..bidx_loader::ChConfig::default()
+            },
+            ch_script.clone(),
+        );
+        run_parse(ParseConfig {
+            blocks_dir: blocks_dir.clone(),
+            out: PathBuf::new(),
+            utxo: PathBuf::new(),
+            start: 0,
+            end: None,
+            blocks_per_part: 10,
+            threads: Some(2),
+            rpc_url: None,
+            rpc_cookie: None,
+            skip_disk_check: true,
+            skip_preflight: false,
+            checkpoint_file: Some(dir.join("ckpts_rev.txt")),
+            network: Some(bidx_core::Network::Mainnet),
+            orphan_blocks: None,
+            rpc_transport: None,
+            capture_witness: false,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
+            stats_interval: 1,
+            stream_clickhouse: Some(StreamClickHouseConfig {
+                loader: ch_loader.clone(),
+                mode: StreamChMode::DirectRowBinary,
+                profile: bidx_loader::schema::IndexProfile::Serving,
+            }),
+            use_rev_files: true,
+            sharded_utxo: false,
+        })
+        .expect("use_rev_files direct parse");
+
+        // 3) `--sharded-utxo` full run with `DirectRowBinary` exports live UTXOs from flushed shards!
+        let sharded_utxo_dir = dir.join("utxo_sharded");
+        run_parse(ParseConfig {
+            blocks_dir: blocks_dir.clone(),
+            out: PathBuf::new(),
+            utxo: sharded_utxo_dir.clone(),
+            start: 0,
+            end: None,
+            blocks_per_part: 10,
+            threads: Some(2),
+            rpc_url: None,
+            rpc_cookie: None,
+            skip_disk_check: true,
+            skip_preflight: false,
+            checkpoint_file: Some(dir.join("ckpts_sharded.txt")),
+            network: Some(bidx_core::Network::Mainnet),
+            orphan_blocks: None,
+            rpc_transport: None,
+            capture_witness: false,
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(4),
+            stats_interval: 1,
+            stream_clickhouse: Some(StreamClickHouseConfig {
+                loader: ch_loader,
+                mode: StreamChMode::DirectRowBinary,
+                profile: bidx_loader::schema::IndexProfile::Serving,
+            }),
+            use_rev_files: false,
+            sharded_utxo: true,
+        })
+        .expect("sharded_utxo direct parse");
+
+        // 4) Unit-test `resolve_block_from_rev` error branches: missing rev entry & bad checksum.
+        let mut fake_blk = synthetic_full_block(1);
+        fake_blk.txs.push(bidx_core::TxRow::default()); // >1 tx so non-coinbase path runs
+        let missing_err = resolve_block_from_rev(1, &h0_hash, &mut fake_blk, &rcache, &[None, None])
+            .unwrap_err();
+        assert!(missing_err.to_string().contains("missing rev*.dat undo record"));
+
+        // Corrupt checksum in `rev00000.dat` and verify checksum rejection!
+        let (chain_idx, _) = bidx_parser::build_chain_index(&blocks_dir).unwrap();
+        let rev_idx = bidx_parser::build_rev_height_index(&blocks_dir, &chain_idx).unwrap();
+        let bad_hash = bidx_core::Hash32([0xFF; 32]);
+        let csum_err = resolve_block_from_rev(1, &bad_hash, &mut fake_blk, &rcache, &rev_idx)
+            .unwrap_err();
+        assert!(csum_err.to_string().contains("checksum mismatch"));
+
+        let _ = fs::remove_file(&ch_script);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -48,6 +48,43 @@ pub struct Config {
     pub cache: CacheConfig,
     pub auth: AuthConfig,
     pub rate_limit: RateLimitConfig,
+    /// Optional stateful Electrum TCP / TLS / WebSocket listener settings.
+    pub electrum_server: ElectrumServerConfig,
+}
+
+/// Stateful Electrum 1.4 server configuration (TCP, TLS, WebSocket, push subscriptions).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElectrumServerConfig {
+    /// Optional plaintext TCP Electrum bind address (e.g. `"0.0.0.0:50001"`).
+    pub tcp_addr: Option<String>,
+    /// Optional TLS Electrum bind address (e.g. `"0.0.0.0:50002"`).
+    /// When set without `tls_cert`/`tls_key`, an ephemeral self-signed ECDSA P-256
+    /// certificate is generated automatically at startup.
+    pub tls_addr: Option<String>,
+    /// Optional PEM certificate chain path for `tls_addr`.
+    pub tls_cert: Option<String>,
+    /// Optional PEM private key path (`PKCS#8` / `EC` / `RSA`) for `tls_addr`.
+    pub tls_key: Option<String>,
+    /// Optional WebSocket (RFC 6455) Electrum bind address (e.g. `"0.0.0.0:50003"`).
+    pub ws_addr: Option<String>,
+    /// Maximum concurrent stateful client sessions across all transports.
+    pub max_clients: usize,
+    /// Maximum scripthash subscriptions allowed per connected client.
+    pub max_subs_per_client: usize,
+}
+
+impl Default for ElectrumServerConfig {
+    fn default() -> Self {
+        ElectrumServerConfig {
+            tcp_addr: None,
+            tls_addr: None,
+            tls_cert: None,
+            tls_key: None,
+            ws_addr: None,
+            max_clients: 1_024,
+            max_subs_per_client: 10_000,
+        }
+    }
 }
 
 /// HTTP server sizing, keep-alive, and shutdown behavior.
@@ -258,6 +295,7 @@ impl Default for Config {
             cache: CacheConfig::default(),
             auth: AuthConfig::default(),
             rate_limit: RateLimitConfig::default(),
+            electrum_server: ElectrumServerConfig::default(),
         }
     }
 }
@@ -412,6 +450,28 @@ impl Config {
             "BIDX_RATE_LIMIT__PER_IP_BURST",
             &mut self.rate_limit.per_ip_burst,
         )?;
+        let es = &mut self.electrum_server;
+        if let Some(v) = get("BIDX_ELECTRUM_SERVER__TCP_ADDR") {
+            es.tcp_addr = (!v.trim().is_empty()).then(|| v.trim().to_string());
+        }
+        if let Some(v) = get("BIDX_ELECTRUM_SERVER__TLS_ADDR") {
+            es.tls_addr = (!v.trim().is_empty()).then(|| v.trim().to_string());
+        }
+        if let Some(v) = get("BIDX_ELECTRUM_SERVER__TLS_CERT") {
+            es.tls_cert = (!v.trim().is_empty()).then(|| v.trim().to_string());
+        }
+        if let Some(v) = get("BIDX_ELECTRUM_SERVER__TLS_KEY") {
+            es.tls_key = (!v.trim().is_empty()).then(|| v.trim().to_string());
+        }
+        if let Some(v) = get("BIDX_ELECTRUM_SERVER__WS_ADDR") {
+            es.ws_addr = (!v.trim().is_empty()).then(|| v.trim().to_string());
+        }
+        env_num(&get, "BIDX_ELECTRUM_SERVER__MAX_CLIENTS", &mut es.max_clients)?;
+        env_num(
+            &get,
+            "BIDX_ELECTRUM_SERVER__MAX_SUBS_PER_CLIENT",
+            &mut es.max_subs_per_client,
+        )?;
         Ok(())
     }
 
@@ -474,6 +534,12 @@ impl Config {
             self.rate_limit.per_ip_rps,
             self.rate_limit.per_ip_burst,
         )?;
+        if self.electrum_server.max_clients == 0 || self.electrum_server.max_subs_per_client == 0 {
+            return invalid("electrum_server.max_clients and max_subs_per_client must be > 0");
+        }
+        if self.electrum_server.tls_cert.is_some() != self.electrum_server.tls_key.is_some() {
+            return invalid("electrum_server.tls_cert and tls_key must both be set or both omitted");
+        }
         Ok(())
     }
 }
@@ -585,6 +651,19 @@ struct FileConfig {
     cache: Option<FileCache>,
     auth: Option<FileAuth>,
     rate_limit: Option<FileRateLimit>,
+    electrum_server: Option<FileElectrumServer>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileElectrumServer {
+    tcp_addr: Option<String>,
+    tls_addr: Option<String>,
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
+    ws_addr: Option<String>,
+    max_clients: Option<usize>,
+    max_subs_per_client: Option<usize>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -723,6 +802,26 @@ impl FileConfig {
         if let Some(r) = self.rate_limit {
             set(&mut cfg.rate_limit.per_ip_rps, r.per_ip_rps);
             set(&mut cfg.rate_limit.per_ip_burst, r.per_ip_burst);
+        }
+        if let Some(es) = self.electrum_server {
+            let d = &mut cfg.electrum_server;
+            if let Some(v) = es.tcp_addr {
+                d.tcp_addr = (!v.trim().is_empty()).then(|| v);
+            }
+            if let Some(v) = es.tls_addr {
+                d.tls_addr = (!v.trim().is_empty()).then(|| v);
+            }
+            if let Some(v) = es.tls_cert {
+                d.tls_cert = (!v.trim().is_empty()).then(|| v);
+            }
+            if let Some(v) = es.tls_key {
+                d.tls_key = (!v.trim().is_empty()).then(|| v);
+            }
+            if let Some(v) = es.ws_addr {
+                d.ws_addr = (!v.trim().is_empty()).then(|| v);
+            }
+            set(&mut d.max_clients, es.max_clients);
+            set(&mut d.max_subs_per_client, es.max_subs_per_client);
         }
         if let Some(n) = self.network.as_deref().and_then(NetworkName::parse) {
             cfg.network = n;
@@ -1369,5 +1468,59 @@ mod tests {
             source: std::io::Error::new(std::io::ErrorKind::NotFound, "nope"),
         };
         assert!(e.to_string().contains("/x"));
+    }
+
+    #[test]
+    fn electrum_server_toml_env_and_validation() {
+        let toml = r#"
+            [electrum_server]
+            tcp_addr = "127.0.0.1:50001"
+            tls_addr = "127.0.0.1:50002"
+            tls_cert = "/etc/bidx/cert.pem"
+            tls_key = "/etc/bidx/key.pem"
+            ws_addr = "127.0.0.1:50003"
+            max_clients = 512
+            max_subs_per_client = 2048
+        "#;
+        let mut c = Config::from_toml_str(toml).unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.electrum_server.tcp_addr.as_deref(), Some("127.0.0.1:50001"));
+        assert_eq!(c.electrum_server.tls_addr.as_deref(), Some("127.0.0.1:50002"));
+        assert_eq!(c.electrum_server.tls_cert.as_deref(), Some("/etc/bidx/cert.pem"));
+        assert_eq!(c.electrum_server.tls_key.as_deref(), Some("/etc/bidx/key.pem"));
+        assert_eq!(c.electrum_server.ws_addr.as_deref(), Some("127.0.0.1:50003"));
+        assert_eq!(c.electrum_server.max_clients, 512);
+        assert_eq!(c.electrum_server.max_subs_per_client, 2048);
+
+        // Env overrides (including clearing with empty string).
+        c.apply_env(env_from(&[
+            ("BIDX_ELECTRUM_SERVER__TCP_ADDR", "0.0.0.0:60001"),
+            ("BIDX_ELECTRUM_SERVER__TLS_ADDR", ""),
+            ("BIDX_ELECTRUM_SERVER__TLS_CERT", ""),
+            ("BIDX_ELECTRUM_SERVER__TLS_KEY", ""),
+            ("BIDX_ELECTRUM_SERVER__WS_ADDR", "0.0.0.0:60003"),
+            ("BIDX_ELECTRUM_SERVER__MAX_CLIENTS", "256"),
+            ("BIDX_ELECTRUM_SERVER__MAX_SUBS_PER_CLIENT", "4096"),
+        ]))
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.electrum_server.tcp_addr.as_deref(), Some("0.0.0.0:60001"));
+        assert!(c.electrum_server.tls_addr.is_none());
+        assert!(c.electrum_server.tls_cert.is_none());
+        assert!(c.electrum_server.tls_key.is_none());
+        assert_eq!(c.electrum_server.ws_addr.as_deref(), Some("0.0.0.0:60003"));
+        assert_eq!(c.electrum_server.max_clients, 256);
+        assert_eq!(c.electrum_server.max_subs_per_client, 4096);
+
+        // Validation errors: zero max_clients / max_subs_per_client, mismatched cert/key.
+        let mut bad = Config::default();
+        bad.electrum_server.max_clients = 0;
+        assert!(bad.validate().is_err());
+        let mut bad2 = Config::default();
+        bad2.electrum_server.max_subs_per_client = 0;
+        assert!(bad2.validate().is_err());
+        let mut bad3 = Config::default();
+        bad3.electrum_server.tls_cert = Some("/cert.pem".into());
+        assert!(bad3.validate().is_err());
     }
 }

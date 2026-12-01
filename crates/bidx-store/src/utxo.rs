@@ -2794,6 +2794,86 @@ impl UtxoStore {
         }
     }
 
+    /// Alias for [`Self::tip`] used by sharded UTXO wrappers.
+    #[inline]
+    pub fn get_tip(&self) -> Result<Option<TipState>, UtxoError> {
+        self.tip()
+    }
+
+    /// Point lookup of a 36-byte outpoint key (`txid(32) || vout(4 LE)`) directly
+    /// from RocksDB (`CF_UTXO`). Used by `ShardedUtxoEngine` and live mempool
+    /// prevout resolution.
+    pub fn get_outpoint(&self, txid: &[u8; 32], vout: u32) -> Result<Option<UtxoValue>, UtxoError> {
+        let mut key = [0u8; 36];
+        key[..32].copy_from_slice(txid);
+        key[32..36].copy_from_slice(&vout.to_le_bytes());
+        self.get_raw_key(&key)
+    }
+
+    /// Point lookup of a 36-byte outpoint key directly from RocksDB (`CF_UTXO`).
+    pub(crate) fn get_raw_key(&self, key: &[u8; 36]) -> Result<Option<UtxoValue>, UtxoError> {
+        self.sync_bg_writer()?;
+        let cf = self.cf_utxo();
+        match self.db.get_cf(&cf, key)? {
+            Some(raw) => Ok(UtxoValue::decode(&raw)),
+            None => Ok(None),
+        }
+    }
+
+    /// Sorted batched `MultiGet` over 36-byte outpoint keys against RocksDB (`CF_UTXO`).
+    /// Caller should pre-sort `keys` for SST block coalescing (`keys` may contain duplicates).
+    pub(crate) fn multi_get_raw_keys(
+        &self,
+        keys: &[[u8; 36]],
+    ) -> Result<Vec<Option<UtxoValue>>, UtxoError> {
+        self.sync_bg_writer()?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sorted_unique = keys.windows(2).all(|w| w[0] < w[1]);
+        let cf = self.cf_utxo();
+        let ro = build_utxo_read_options(self.undo_enabled, false);
+        let raw_results = self
+            .db
+            .batched_multi_get_cf_opt(&cf, keys.iter(), sorted_unique, &ro);
+        let mut out = Vec::with_capacity(keys.len());
+        for res in raw_results {
+            let opt = res?;
+            out.push(opt.as_deref().and_then(UtxoValue::decode));
+        }
+        Ok(out)
+    }
+
+    /// Write raw UTXO puts, cold UTXO deletes, and an optional tip update in a single
+    /// atomic `WriteBatch` (used by [`crate::sharded_utxo::ShardedUtxoEngine`]).
+    pub(crate) fn write_raw_puts_and_deletes(
+        &self,
+        puts: impl Iterator<Item = ([u8; 36], UtxoValue)>,
+        deletes: impl Iterator<Item = [u8; 36]>,
+        tip: Option<TipState>,
+    ) -> Result<(), UtxoError> {
+        self.sync_bg_writer()?;
+        let mut batch = WriteBatch::default();
+        for key in deletes {
+            batch.delete(key);
+        }
+        for (key, val) in puts {
+            batch.put(key, val.encode());
+        }
+        if let Some(t) = tip {
+            let mut b = [0u8; 36];
+            b[..4].copy_from_slice(&t.height.to_le_bytes());
+            b[4..].copy_from_slice(t.hash.as_bytes());
+            batch.put_cf(&self.cf_meta(), META_TIP_KEY, b);
+        }
+        if !batch.is_empty() {
+            let mut wo = rocksdb::WriteOptions::default();
+            wo.disable_wal(!self.undo_enabled);
+            self.db.write_opt(batch, &wo)?;
+        }
+        Ok(())
+    }
+
     /// Current in-memory cache footprint in bytes, and its cumulative hit/miss
     /// counters. `None` when the cache is disabled.
     ///
@@ -6331,6 +6411,14 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
 
         assert_eq!(multiget_shards_for(1, 100), 2);
         assert_eq!(multiget_shards_for(32, 10_000), 16);
+
+        // Exercise `get_outpoint`, `multi_get_raw_keys` empty slice, and `write_raw_puts_and_deletes` empty batch.
+        assert_eq!(store.get_outpoint(&[0x51; 32], 0).unwrap(), Some(expected));
+        assert_eq!(store.get_outpoint(&[0xFF; 32], 9).unwrap(), None);
+        assert!(store.multi_get_raw_keys(&[]).unwrap().is_empty());
+        store
+            .write_raw_puts_and_deletes(std::iter::empty(), std::iter::empty(), None)
+            .unwrap();
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

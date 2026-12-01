@@ -379,6 +379,47 @@ pub fn read_schema_version(db: &str) -> String {
     format!("SELECT ifNull(max(version), 0) AS version FROM {db}.meta_schema")
 }
 
+/// DDL for the crash-atomic exact-once sync watermark table (`_bidx_sync_state`),
+/// used by `bidx run` to reconcile ClickHouse committed state against `UtxoStore::tip()`
+/// on startup and auto-retract any half-committed block heights after a crash.
+pub fn sync_state_schema(db: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {db}._bidx_sync_state \
+         (slot UInt8, committed_height UInt32, block_hash FixedString(32), updated_at DateTime64(3) DEFAULT now64(3)) \
+         ENGINE = ReplacingMergeTree(updated_at) ORDER BY slot"
+    )
+}
+
+/// Record a newly committed canonical `(height, block_hash_wire_hex)` watermark.
+pub fn record_sync_watermark(db: &str, height: u32, block_hash_wire_hex: &str) -> String {
+    format!(
+        "INSERT INTO {db}._bidx_sync_state (slot, committed_height, block_hash) \
+         VALUES (1, {height}, unhex('{block_hash_wire_hex}'))"
+    )
+}
+
+/// Query returning `"<committed_height>\t<wire_hex>"` from `_bidx_sync_state`, or empty when absent.
+pub fn read_sync_watermark(db: &str) -> String {
+    format!(
+        "SELECT committed_height, lower(hex(block_hash)) \
+         FROM {db}._bidx_sync_state FINAL \
+         WHERE slot = 1 LIMIT 1"
+    )
+}
+
+/// Query returning the maximum height present across any base entity table, or `0` if empty.
+/// Used on `bidx run` startup to detect half-committed rows above `_bidx_sync_state.committed_height`.
+pub fn max_any_base_height(db: &str) -> String {
+    format!(
+        "SELECT greatest( \
+            (SELECT ifNull(max(height), 0) FROM {db}.blocks), \
+            (SELECT ifNull(max(height), 0) FROM {db}.transactions), \
+            (SELECT ifNull(max(height), 0) FROM {db}.inputs), \
+            (SELECT ifNull(max(height), 0) FROM {db}.outputs) \
+         )"
+    )
+}
+
 /// Query returning `1` when `table` exists in the database, else `0`. Used to
 /// probe for the optional `witnesses` table before touching it.
 pub fn table_exists(db: &str, table: &str) -> String {
@@ -1984,5 +2025,25 @@ mod tests {
         assert!(sh.contains("ALTER TABLE db.scripthash_map DELETE"));
         assert!(sh.contains("WHERE height >= 120"));
         assert!(sh.contains("WHERE height < 120"));
+    }
+
+    #[test]
+    fn sync_state_schema_and_watermark_helpers_emit_expected_sql() {
+        let ddl = sync_state_schema("db");
+        assert!(ddl.contains("CREATE TABLE IF NOT EXISTS db._bidx_sync_state"));
+        assert!(ddl.contains("ReplacingMergeTree(updated_at) ORDER BY slot"));
+
+        let rec = record_sync_watermark("db", 777, "aa".repeat(32).as_str());
+        assert!(rec.contains("INSERT INTO db._bidx_sync_state"));
+        assert!(rec.contains("VALUES (1, 777, unhex('"));
+
+        let rd = read_sync_watermark("db");
+        assert!(rd.contains("FROM db._bidx_sync_state FINAL"));
+
+        let mx = max_any_base_height("db");
+        assert!(mx.contains("SELECT greatest("));
+        for t in ["blocks", "transactions", "inputs", "outputs"] {
+            assert!(mx.contains(&format!("FROM db.{t}")));
+        }
     }
 }

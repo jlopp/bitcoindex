@@ -71,6 +71,18 @@ impl ZmqSubscriber {
         let msg = self.sock.recv_multipart(0)?;
         parse_hashblock_multipart(&msg)
     }
+
+    /// Wait up to `timeout_ms` for the next block-hash notification, returning
+    /// `Ok(None)` on timeout (`EAGAIN`) so a single loop can interleave ZMQ
+    /// block arrival with periodic mempool / shutdown checks.
+    pub fn recv_timeout(&self, timeout_ms: i32) -> Result<Option<Hash32>, ZmqError> {
+        self.sock.set_rcvtimeo(timeout_ms)?;
+        match self.sock.recv_multipart(0) {
+            Ok(msg) => Ok(Some(parse_hashblock_multipart(&msg)?)),
+            Err(zmq::Error::EAGAIN) => Ok(None),
+            Err(e) => Err(ZmqError::Zmq(e)),
+        }
+    }
 }
 
 #[cfg(test)]

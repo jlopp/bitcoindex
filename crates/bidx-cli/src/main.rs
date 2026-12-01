@@ -56,16 +56,19 @@ use tracing_subscriber::EnvFilter;
 pub struct ChArgs {
     #[arg(long, env = "BIDX_CLICKHOUSE__HOST", default_value = "localhost")]
     host: String,
-    /// Native protocol port (9000 plain, 9440 TLS).
+    /// ClickHouse protocol port (9000/9440 auto-maps to HTTP 8123/8443 for the native driver).
     #[arg(long, env = "BIDX_CLICKHOUSE__PORT", default_value_t = 9000)]
     port: u16,
+    /// Optional explicit HTTP/HTTPS port override (`8123` / `8443`) for the native driver.
+    #[arg(long, env = "BIDX_CLICKHOUSE__HTTP_PORT")]
+    http_port: Option<u16>,
     #[arg(long, env = "BIDX_CLICKHOUSE__USER", default_value = "default")]
     user: String,
     #[arg(long, env = "BIDX_CLICKHOUSE__PASSWORD", hide_env_values = true)]
     password: Option<String>,
     #[arg(long, env = "BIDX_CLICKHOUSE__DATABASE", default_value = "bitcoin")]
     database: String,
-    /// Connect over TLS (required by ClickHouse Cloud; use port 9440).
+    /// Connect over TLS (required by ClickHouse Cloud; maps to port 8443 / HTTPS).
     #[arg(long, env = "BIDX_CLICKHOUSE__SECURE")]
     secure: bool,
 }
@@ -75,6 +78,7 @@ impl From<ChArgs> for bidx_loader::ChConfig {
         bidx_loader::ChConfig {
             host: a.host,
             port: a.port,
+            http_port: a.http_port,
             user: a.user,
             password: a.password,
             database: a.database,
@@ -84,6 +88,7 @@ impl From<ChArgs> for bidx_loader::ChConfig {
 }
 
 mod bench;
+mod daemon;
 mod diskguard;
 mod interval_stats;
 mod live;
@@ -151,9 +156,9 @@ enum Cmd {
         /// Output directory for Parquet part files (optional when `--direct-clickhouse` is set).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// RocksDB UTXO store path (created if missing).
-        #[arg(long)]
-        utxo: PathBuf,
+        /// RocksDB UTXO store path (created if missing; optional when `--use-rev-files` is set).
+        #[arg(long, required_unless_present = "use_rev_files")]
+        utxo: Option<PathBuf>,
         /// Start height (inclusive). Default 0 (genesis).
         #[arg(long, default_value_t = 0)]
         start: u32,
@@ -254,6 +259,16 @@ enum Cmd {
         /// (`0` disables periodic output; default `100000`).
         #[arg(long, default_value_t = interval_stats::DEFAULT_STATS_INTERVAL)]
         stats_interval: u32,
+
+        /// Resolve spent prevouts and fees directly from Bitcoin Core's
+        /// `revNNNNN.dat` undo files in parallel on Rayon workers (zero RocksDB I/O).
+        #[arg(long)]
+        use_rev_files: bool,
+
+        /// Partition the in-memory UTXO cache and window resolution across 64
+        /// independent parallel shards (`ShardedUtxoEngine`).
+        #[arg(long)]
+        sharded_utxo: bool,
 
         #[command(flatten)]
         ch: ChArgs,
@@ -407,6 +422,71 @@ enum Cmd {
         config: Option<PathBuf>,
     },
 
+    /// Unified single-command turnkey daemon: initializes ClickHouse schema,
+    /// reconciles `_bidx_sync_state` crash watermarks, runs parallel
+    /// `DirectRowBinary` bulk catch-up if behind `blk*.dat`, and seamlessly
+    /// hands off to live block + mempool sync while serving HTTP Esplora +
+    /// stateful Electrum 1.4 TCP/TLS/WS with real-time push notifications.
+    Run {
+        /// Optional TOML config file for the query/Electrum server (`BIDX_*` env vars override).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Bitcoin Core blocks directory (`blkNNNNN.dat`; auto-resolved from `bitcoin.conf`).
+        #[arg(long)]
+        blocks_dir: Option<PathBuf>,
+        /// Path to `bitcoin.conf` (defaults to `~/.bitcoin/bitcoin.conf`).
+        #[arg(long)]
+        bitcoin_conf: Option<PathBuf>,
+        /// RocksDB UTXO store path.
+        #[arg(long, env = "BIDX_LIVE__UTXO")]
+        utxo: PathBuf,
+        /// Bitcoin Core RPC URL (auto-resolved from `bitcoin.conf` if omitted).
+        #[arg(long, env = "BIDX_NODE__RPC_URL")]
+        rpc_url: Option<String>,
+        /// Path to Bitcoin Core `.cookie` file.
+        #[arg(long, env = "BIDX_NODE__COOKIE")]
+        cookie: Option<PathBuf>,
+        #[arg(long, env = "BIDX_NODE__USER")]
+        rpc_user: Option<String>,
+        #[arg(long, env = "BIDX_NODE__PASSWORD", hide_env_values = true)]
+        rpc_password: Option<String>,
+        /// Optional ZMQ `hashblock` endpoint (auto-detected if omitted).
+        #[arg(long, env = "BIDX_LIVE__ZMQ")]
+        zmq: Option<String>,
+        /// Chain network override.
+        #[arg(long, value_enum)]
+        network: Option<NetworkArg>,
+        /// Derived-index profile (`serving` or `full`).
+        #[arg(long, value_enum, default_value_t = IndexProfileArg::Serving)]
+        index_profile: IndexProfileArg,
+        /// Parser worker threads during bulk catch-up.
+        #[arg(long)]
+        threads: Option<usize>,
+        /// RocksDB block-cache size in MiB during bulk catch-up.
+        #[arg(long)]
+        block_cache_mb: Option<usize>,
+        /// In-memory UTXO cache size in MiB during bulk catch-up.
+        #[arg(long)]
+        utxo_cache_mb: Option<usize>,
+        /// Capture raw witness stack elements.
+        #[arg(long)]
+        capture_witness: bool,
+        /// Maximum reorg depth handled automatically in live mode.
+        #[arg(long, default_value_t = 100)]
+        max_reorg_depth: u32,
+        /// Mempool reconciliation poll interval in milliseconds.
+        #[arg(long, default_value_t = 2_000)]
+        mempool_poll_ms: u64,
+        /// Skip disk-space startup check.
+        #[arg(long)]
+        skip_disk_check: bool,
+        /// Skip startup pre-flight checks.
+        #[arg(long)]
+        skip_preflight: bool,
+        #[command(flatten)]
+        ch: ChArgs,
+    },
+
     /// Verify index integrity: structural invariants (unique heights, one
     /// coinbase per block, spend linking) plus optional agreement with a
     /// Bitcoin Core node tip. Exits non-zero when any hard check fails.
@@ -556,6 +636,8 @@ fn run(cli: Cli) -> Result<()> {
             upload,
             unlink_loaded_parts,
             stats_interval,
+            use_rev_files,
+            sharded_utxo,
             ch,
         } => {
             if stream_clickhouse && direct_clickhouse {
@@ -566,6 +648,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !direct_clickhouse && out.is_none() {
                 anyhow::bail!("--out is required unless --direct-clickhouse is set");
+            }
+            if use_rev_files && sharded_utxo {
+                anyhow::bail!("--use-rev-files and --sharded-utxo are mutually exclusive");
             }
             let net: Option<Network> = network.map(Into::into);
             let params = resolve_bitcoin_params(
@@ -585,6 +670,7 @@ fn run(cli: Cli) -> Result<()> {
                 )
             });
             let out = out.unwrap_or_default();
+            let utxo = utxo.unwrap_or_default();
             let stream_ch = if direct_clickhouse {
                 let loader = bidx_loader::ChLoader::new(ch.into())?;
                 Some(pipeline::StreamClickHouseConfig {
@@ -632,6 +718,8 @@ fn run(cli: Cli) -> Result<()> {
                 utxo_cache_mb,
                 stats_interval,
                 stream_clickhouse: stream_ch,
+                use_rev_files,
+                sharded_utxo,
             })?;
         }
 
@@ -736,6 +824,74 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Cmd::Serve { config } => serve::run_serve(serve::ServeArgs { config })?,
+
+        Cmd::Run {
+            config,
+            blocks_dir,
+            bitcoin_conf,
+            utxo,
+            rpc_url,
+            cookie,
+            rpc_user,
+            rpc_password,
+            zmq,
+            network,
+            index_profile,
+            threads,
+            block_cache_mb,
+            utxo_cache_mb,
+            capture_witness,
+            max_reorg_depth,
+            mempool_poll_ms,
+            skip_disk_check,
+            skip_preflight,
+            ch,
+        } => {
+            let serve_cfg =
+                bidx_serve::config::Config::load(config.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let net_opt: Option<Network> = network.map(Into::into);
+            let params = resolve_bitcoin_params(
+                bitcoin_conf.as_deref(),
+                net_opt,
+                def_dir.as_deref(),
+                home.as_deref(),
+            )?;
+            let net = net_opt.unwrap_or(params.network);
+            let blocks_dir = resolve_blocks_dir(blocks_dir, &params);
+            let cookie = cookie.or_else(|| {
+                bidx_core::discover_cookie_path(
+                    None,
+                    bitcoin_conf.as_deref(),
+                    Some(net),
+                    def_dir.as_deref(),
+                    home.as_deref(),
+                )
+            });
+            daemon::run_daemon(daemon::DaemonConfig {
+                blocks_dir,
+                utxo_dir: utxo,
+                rpc: bidx_live::RpcConfig {
+                    url: rpc_url.unwrap_or(params.rpc_url),
+                    cookie_path: cookie,
+                    user: rpc_user.or(params.rpc_user),
+                    password: rpc_password.or(params.rpc_password),
+                },
+                zmq_endpoint: zmq.or(params.zmq_hashblock),
+                ch: ch.into(),
+                serve_cfg,
+                network: net,
+                index_profile: index_profile.into(),
+                threads,
+                block_cache_mb,
+                utxo_cache_mb,
+                capture_witness,
+                max_reorg_depth,
+                skip_preflight,
+                skip_disk_check: skip_disk_check || skip_preflight,
+                mempool_poll_interval: std::time::Duration::from_millis(mempool_poll_ms.max(10)),
+                max_live_ticks: None,
+            })?;
+        }
 
         Cmd::Verify {
             ch,
@@ -851,6 +1007,7 @@ fn run(cli: Cli) -> Result<()> {
                 ch: bidx_loader::ChConfig {
                     host: ch_host,
                     port: ch_port,
+                    http_port: None,
                     user: ch_user,
                     password: ch_password,
                     database: ch_database,
@@ -1548,5 +1705,48 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_subcommand_and_parse_rev_sharded_flags_dispatch_cleanly() {
+        // Conflicting `--use-rev-files` and `--sharded-utxo` rejected in `Cmd::Parse`.
+        let conflict = cli(&[
+            "bidx",
+            "parse",
+            "--blocks-dir",
+            "/tmp/x",
+            "--out",
+            "/tmp/o",
+            "--use-rev-files",
+            "--sharded-utxo",
+        ]);
+        assert!(run(conflict).is_err());
+
+        // `bidx run` rejects a non-existent `--config` file cleanly.
+        let bad_cfg = cli(&[
+            "bidx",
+            "run",
+            "--config",
+            "/definitely/not/a/bidx.toml",
+            "--utxo",
+            "/tmp/bidx-run-utxo",
+        ]);
+        assert!(run(bad_cfg).is_err());
+
+        // `bidx run` resolves params, builds `DaemonConfig`, and fails fast on unreachable ClickHouse port 1.
+        let unreachable = cli(&[
+            "bidx",
+            "run",
+            "--utxo",
+            "/tmp/bidx-run-utxo2",
+            "--host",
+            "127.0.0.1",
+            "--http-port",
+            "1",
+            "--network",
+            "regtest",
+            "--skip-preflight",
+        ]);
+        assert!(run(unreachable).is_err());
     }
 }

@@ -283,6 +283,44 @@ impl NodeClient {
         self.call("getzmqnotifications", serde_json::json!([]))
     }
 
+    /// `getrawmempool` (verbosity `false`) — list of all unconfirmed txids in
+    /// Bitcoin Core's mempool, converted to internal wire byte order.
+    pub fn get_raw_mempool(&self) -> Result<Vec<Hash32>, RpcError> {
+        let hexes: Vec<String> = self.call("getrawmempool", serde_json::json!([false]))?;
+        let mut out = Vec::with_capacity(hexes.len());
+        for h in hexes {
+            out.push(Hash32::from_hex(&h).map_err(|e| RpcError::BadResponse(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// `getrawtransaction` (verbosity `false`) — raw serialized transaction bytes.
+    pub fn get_raw_transaction(&self, txid: &Hash32) -> Result<Vec<u8>, RpcError> {
+        let hex: String = self.call(
+            "getrawtransaction",
+            serde_json::json!([txid.to_hex(), false]),
+        )?;
+        hex::decode(hex).map_err(|e| RpcError::BadResponse(e.to_string()))
+    }
+
+    /// `sendrawtransaction` — broadcast a hex-encoded raw transaction through
+    /// Bitcoin Core and return its display-order txid string.
+    pub fn send_raw_transaction(&self, raw_tx_hex: &str) -> Result<String, RpcError> {
+        self.call("sendrawtransaction", serde_json::json!([raw_tx_hex.trim()]))
+    }
+
+    /// `estimatesmartfee` — query Bitcoin Core's rolling fee estimator for
+    /// `conf_target` blocks, returning `sat/vB` when an estimate is available
+    /// (`feerate` BTC/kvB * `100_000.0`).
+    pub fn estimate_smart_fee(&self, conf_target: u32) -> Result<Option<f64>, RpcError> {
+        #[derive(Deserialize)]
+        struct SmartFee {
+            feerate: Option<f64>,
+        }
+        let res: SmartFee = self.call("estimatesmartfee", serde_json::json!([conf_target]))?;
+        Ok(res.feerate.filter(|&r| r > 0.0).map(|btc_kvb| btc_kvb * 100_000.0))
+    }
+
     /// Return the set of block hashes that are NOT on the active chain and
     /// should be skipped during indexing (orphans / stale side branches).
     ///
@@ -808,5 +846,41 @@ mod tests {
 
         let err = c.get_zmq_notifications().unwrap_err();
         assert!(matches!(err, RpcError::Rpc { code: -32601, .. }));
+    }
+
+    #[test]
+    fn mempool_broadcast_and_smartfee_rpcs_roundtrip_and_validate() {
+        let txid_disp = format!("{:064x}", 0xCAFE_u64);
+        let c = client_with(vec![
+            serde_json::json!({ "result": [txid_disp], "error": null }),
+            serde_json::json!({ "result": ["zz-bad-hex"], "error": null }),
+            serde_json::json!({ "result": "deadbeef", "error": null }),
+            serde_json::json!({ "result": "zz", "error": null }),
+            serde_json::json!({ "result": txid_disp, "error": null }),
+            serde_json::json!({ "result": { "feerate": 0.00025 }, "error": null }),
+            serde_json::json!({ "result": { "errors": ["Insufficient data"] }, "error": null }),
+        ]);
+
+        let mp = c.get_raw_mempool().unwrap();
+        assert_eq!(mp.len(), 1);
+        assert_eq!(mp[0].to_hex(), txid_disp);
+        assert!(matches!(
+            c.get_raw_mempool(),
+            Err(RpcError::BadResponse(_))
+        ));
+
+        let raw = c.get_raw_transaction(&mp[0]).unwrap();
+        assert_eq!(raw, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert!(matches!(
+            c.get_raw_transaction(&mp[0]),
+            Err(RpcError::BadResponse(_))
+        ));
+
+        let sent = c.send_raw_transaction("  deadbeef\n").unwrap();
+        assert_eq!(sent, txid_disp);
+
+        let fee = c.estimate_smart_fee(6).unwrap();
+        assert!((fee.unwrap() - 25.0).abs() < 1e-6);
+        assert_eq!(c.estimate_smart_fee(6).unwrap(), None);
     }
 }

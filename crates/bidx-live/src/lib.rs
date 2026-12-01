@@ -9,10 +9,16 @@
 //! chain, disconnects any orphaned blocks, then fetches and applies any
 //! blocks the indexer missed while offline.
 
+pub mod mempool;
 pub mod node;
 pub mod tracker;
 pub mod zmqsub;
 
+pub use mempool::{
+    build_fee_histogram, AddressMempoolStats, ElectrumMempoolItem, Mempool, MempoolError,
+    MempoolInfo, MempoolInput, MempoolOutput, MempoolPrevout, MempoolSpend, MempoolTx,
+    MempoolUpdate, MempoolUtxo, PrevoutLookup, RecentMempoolTx, FEE_TARGETS, MIN_RELAY_FEE_SAT_VB,
+};
 pub use node::{BlockchainInfo, NodeClient, RpcConfig, RpcError, RpcTransport, ZmqNotification};
 pub use tracker::{LiveTracker, TrackerConfig, TrackerEvent};
 pub use zmqsub::{ZmqConfig, ZmqSubscriber};

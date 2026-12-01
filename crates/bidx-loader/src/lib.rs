@@ -13,11 +13,14 @@
 //! [`ChLoader::rebuild_index`]; `address_prefix` needs a Rust-side base58/bech32
 //! renderer and is refreshed by [`ChLoader::rebuild_address_prefix`].
 
+pub mod driver;
 pub mod live_insert;
 pub mod rowbinary;
 pub mod schema;
 
+use driver::{CliDriver, NativeHttpDriver, SharedTransport};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -36,11 +39,15 @@ pub enum LoadError {
 pub struct ChConfig {
     pub host: String,
     pub port: u16,
+    /// Optional explicit HTTP/HTTPS port override (`8123` / `8443`). When
+    /// `None`, standard ClickHouse native ports (`9000` / `9440`) auto-map to
+    /// `8123` / `8443` in [`NativeHttpDriver`].
+    pub http_port: Option<u16>,
     pub user: String,
     pub password: Option<String>,
     pub database: String,
-    /// Connect over TLS (`clickhouse-client --secure`). Required by ClickHouse
-    /// Cloud and any server that only exposes the secure native port (9440).
+    /// Connect over TLS (`https://` for the native HTTP driver, or
+    /// `clickhouse-client --secure`). Required by ClickHouse Cloud.
     pub secure: bool,
 }
 
@@ -49,6 +56,7 @@ impl Default for ChConfig {
         ChConfig {
             host: "localhost".into(),
             port: 9000,
+            http_port: None,
             user: "default".into(),
             password: None,
             database: "bitcoin".into(),
@@ -101,63 +109,83 @@ pub struct BulkLoadOptions {
     pub skip_scripthash_map: bool,
 }
 
+#[derive(Clone)]
 pub struct ChLoader {
     pub cfg: ChConfig,
-    client: PathBuf,
+    /// Optional `clickhouse-client` binary path when backed by [`CliDriver`].
+    /// `None` when backed by [`NativeHttpDriver`] (default, zero external CLI deps).
+    client: Option<PathBuf>,
+    transport: SharedTransport,
 }
 
 impl ChLoader {
+    /// Construct a ClickHouse loader backed by the built-in native Rust HTTP/HTTPS
+    /// driver (`NativeHttpDriver`). If `BIDX_CLICKHOUSE_CLIENT` is explicitly set
+    /// to an executable file on disk, uses [`CliDriver`] for compatibility.
     pub fn new(cfg: ChConfig) -> Result<Self, LoadError> {
-        let client = which_client().ok_or(LoadError::NoClient)?;
-        Ok(ChLoader { cfg, client })
+        if let Some(override_bin) = std::env::var_os("BIDX_CLICKHOUSE_CLIENT") {
+            let p = PathBuf::from(override_bin);
+            if p.is_file() {
+                return Ok(Self::with_client(cfg, p));
+            }
+        }
+        Self::native(cfg)
     }
 
-    /// Construct with an explicit client path. Used by tests and by callers
-    /// that ship a ClickHouse client alongside the binary rather than relying
-    /// on it being on `PATH`.
+    /// Construct a ClickHouse loader explicitly using the pure-Rust HTTP/HTTPS
+    /// [`NativeHttpDriver`] (never shells out to `clickhouse-client`).
+    pub fn native(cfg: ChConfig) -> Result<Self, LoadError> {
+        let drv = NativeHttpDriver::new(&cfg)?;
+        Ok(ChLoader {
+            cfg,
+            client: None,
+            transport: Arc::new(drv),
+        })
+    }
+
+    /// Construct with a custom [`ChTransport`] implementation (for example an
+    /// in-memory mock or custom transport).
+    pub fn with_transport(cfg: ChConfig, transport: SharedTransport) -> Self {
+        ChLoader {
+            cfg,
+            client: None,
+            transport,
+        }
+    }
+
+    /// Construct with an explicit `clickhouse-client` path. Used by subprocess
+    /// tests and callers that explicitly opt into a local client binary.
     pub fn with_client(cfg: ChConfig, client: PathBuf) -> Self {
-        ChLoader { cfg, client }
+        let transport: SharedTransport = Arc::new(CliDriver::new(&cfg, client.clone()));
+        ChLoader {
+            cfg,
+            client: Some(client),
+            transport,
+        }
     }
 
-    /// The resolved `clickhouse-client` binary path. Exposed so the live
-    /// direct-insert path can open its own `RowBinary` pipes without resolving
-    /// `PATH` a second time.
+    /// Shared transport handle used by [`live_insert::LiveChWriter`] and bulk streams.
+    pub fn transport(&self) -> SharedTransport {
+        Arc::clone(&self.transport)
+    }
+
+    /// The resolved `clickhouse-client` binary path if configured, or an empty
+    /// `PathBuf` when running on the native Rust HTTP driver.
     pub fn client_path(&self) -> PathBuf {
-        self.client.clone()
+        self.client.clone().unwrap_or_default()
     }
 
     fn base_args(&self) -> Vec<String> {
         self.cfg.client_args()
     }
 
-    fn run_query(&self, sql: &str) -> Result<(), LoadError> {
-        let out = std::process::Command::new(&self.client)
-            .args(self.base_args())
-            .arg(format!("--query={sql}"))
-            .output()?;
-        if !out.status.success() {
-            return Err(LoadError::Client(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
-        }
-        Ok(())
+    pub fn run_query(&self, sql: &str) -> Result<(), LoadError> {
+        self.transport.execute(sql)
     }
 
-    /// Run several statements in one client invocation (multiquery). Used for
-    /// the backfill sequences, which must run as one batch.
-    fn run_multiquery(&self, statements: &[String]) -> Result<(), LoadError> {
-        let sql = statements.join(";\n");
-        let out = std::process::Command::new(&self.client)
-            .args(self.base_args())
-            .arg("--multiquery")
-            .arg(format!("--query={sql}"))
-            .output()?;
-        if !out.status.success() {
-            return Err(LoadError::Client(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
-        }
-        Ok(())
+    /// Run several statements sequentially or as a multiquery batch.
+    pub fn run_multiquery(&self, statements: &[String]) -> Result<(), LoadError> {
+        self.transport.execute_batch(statements)
     }
 
     /// Create database, all base + index tables, and all materialized views
@@ -171,6 +199,7 @@ impl ChLoader {
             self.run_query(&ddl)?;
         }
         self.run_query(&schema::meta_schema(&self.cfg.database))?;
+        self.run_query(&schema::sync_state_schema(&self.cfg.database))?;
         // A freshly-initialized database is at the current version by
         // construction (`all_ddl` already reflects it).
         self.run_query(&schema::record_schema_version(
@@ -180,19 +209,9 @@ impl ChLoader {
         Ok(())
     }
 
-    /// Run a `SELECT` and return the client's stdout (used for verification
-    /// queries that must read values back out of ClickHouse).
+    /// Run a `SELECT` and return the trimmed scalar output.
     pub fn query_scalar(&self, sql: &str) -> Result<String, LoadError> {
-        let out = std::process::Command::new(&self.client)
-            .args(self.base_args())
-            .arg(format!("--query={sql}"))
-            .output()?;
-        if !out.status.success() {
-            return Err(LoadError::Client(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        self.transport.query_scalar(sql)
     }
 
     /// Retract every base-table and derived-index row at `height` and above, so
@@ -283,6 +302,83 @@ impl ChLoader {
         Ok(out.trim().parse().unwrap_or(0))
     }
 
+    /// Record a crash-atomic sync watermark `(height, block_hash_wire)` into `_bidx_sync_state`.
+    pub fn record_sync_watermark(
+        &self,
+        height: u32,
+        block_hash_wire: &[u8; 32],
+    ) -> Result<(), LoadError> {
+        self.run_query(&schema::sync_state_schema(&self.cfg.database))?;
+        let mut hex_str = String::with_capacity(64);
+        for b in block_hash_wire {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex_str, "{b:02x}");
+        }
+        self.run_query(&schema::record_sync_watermark(
+            &self.cfg.database,
+            height,
+            &hex_str,
+        ))
+    }
+
+    /// Read the recorded sync watermark `(height, block_hash_wire)` from `_bidx_sync_state`,
+    /// returning `Ok(None)` when `_bidx_sync_state` is absent or empty.
+    pub fn read_sync_watermark(&self) -> Result<Option<(u32, [u8; 32])>, LoadError> {
+        let db = &self.cfg.database;
+        if self
+            .query_scalar(&schema::table_exists(db, "_bidx_sync_state"))?
+            .trim()
+            != "1"
+        {
+            return Ok(None);
+        }
+        let raw = self.query_scalar(&schema::read_sync_watermark(db))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(h_str) = parts.next() else {
+            return Ok(None); // coverage-exempt — non-empty `trimmed` always has >=1 whitespace token
+        };
+        let Some(hash_hex) = parts.next() else {
+            return Ok(None);
+        };
+        let Ok(height) = h_str.parse::<u32>() else {
+            return Ok(None);
+        };
+        if hash_hex.len() != 64 {
+            return Ok(None);
+        }
+        let mut hash = [0u8; 32];
+        for i in 0..32 {
+            let Ok(b) = u8::from_str_radix(&hash_hex[2 * i..2 * i + 2], 16) else {
+                return Ok(None);
+            };
+            hash[i] = b;
+        }
+        Ok(Some((height, hash)))
+    }
+
+    /// Query the maximum height present across any of the 4 base entity tables
+    /// (`None` when `blocks` has zero rows AND all base tables are at 0).
+    pub fn max_any_base_height(&self) -> Result<Option<u32>, LoadError> {
+        let db = &self.cfg.database;
+        let cnt = self.query_scalar(&format!(
+            "SELECT greatest( \
+                (SELECT count() FROM {db}.blocks LIMIT 1), \
+                (SELECT count() FROM {db}.transactions LIMIT 1), \
+                (SELECT count() FROM {db}.inputs LIMIT 1), \
+                (SELECT count() FROM {db}.outputs LIMIT 1) \
+             )"
+        ))?;
+        if cnt.trim() == "0" || cnt.trim().is_empty() {
+            return Ok(None);
+        }
+        let max_s = self.query_scalar(&schema::max_any_base_height(db))?;
+        Ok(max_s.trim().parse::<u32>().ok())
+    }
+
     /// Startup health check: verify ClickHouse is reachable (`SELECT 1`) and
     /// that the target database schema has been initialized (`blocks` base
     /// table exists).
@@ -345,23 +441,10 @@ impl ChLoader {
     pub const UPLOAD_CONCURRENCY: usize = 4;
     pub const BACKFILL_CONCURRENCY: usize = 4;
 
-    /// Upload a single Parquet file to `entity` over `clickhouse-client` stdin.
+    /// Upload a single Parquet file to `entity` over the active ClickHouse transport.
     pub fn upload_parquet_file(&self, entity: &str, path: &Path) -> Result<(), LoadError> {
         let sql = format!("INSERT INTO {}.{entity} FORMAT Parquet", self.cfg.database);
-        let input = std::fs::File::open(path)?;
-        let out = std::process::Command::new(&self.client)
-            .args(self.base_args())
-            .arg(format!("--query={sql}"))
-            .stdin(input)
-            .output()?;
-        if !out.status.success() {
-            return Err(LoadError::Client(format!(
-                "upload of {} failed: {}",
-                path.display(),
-                String::from_utf8_lossy(&out.stderr)
-            )));
-        }
-        Ok(())
+        self.transport.insert_file(&sql, path)
     }
 
     fn collect_parquet_files(dir: &Path) -> Result<Vec<PathBuf>, LoadError> {
@@ -574,6 +657,7 @@ impl ChLoader {
 
     fn spawn_rowbinary_sink(
         &self,
+        client_bin: &Path,
         db: &str,
         table: &'static str,
         cols: &str,
@@ -583,7 +667,7 @@ impl ChLoader {
         args.push(format!(
             "--query=INSERT INTO {db}.{table} ({cols}) FORMAT RowBinary"
         ));
-        let mut child = Command::new(&self.client)
+        let mut child = Command::new(client_bin)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -608,17 +692,26 @@ impl ChLoader {
         if buf.is_empty() {
             return Ok(());
         }
-        if sink.is_none() {
-            *sink = Some(self.spawn_rowbinary_sink(
-                db,
-                "utxos_by_address",
-                rowbinary::UTXOS_BY_ADDRESS_COLS,
-            )?);
-        }
-        if let Some((_, ref mut stdin)) = sink {
-            stdin
-                .write_all(buf)
-                .map_err(|e| LoadError::Client(format!("write to utxos_by_address failed: {e}")))?;
+        if let Some(ref client_bin) = self.client {
+            if sink.is_none() {
+                *sink = Some(self.spawn_rowbinary_sink(
+                    client_bin,
+                    db,
+                    "utxos_by_address",
+                    rowbinary::UTXOS_BY_ADDRESS_COLS,
+                )?);
+            }
+            if let Some((_, ref mut stdin)) = sink {
+                stdin
+                    .write_all(buf)
+                    .map_err(|e| LoadError::Client(format!("write to utxos_by_address failed: {e}")))?;
+            }
+        } else {
+            let sql = format!(
+                "INSERT INTO {db}.utxos_by_address ({}) FORMAT RowBinary",
+                rowbinary::UTXOS_BY_ADDRESS_COLS
+            );
+            self.transport.insert_bytes(&sql, buf)?;
         }
         buf.clear();
         Ok(())
@@ -773,13 +866,18 @@ impl ChLoader {
         if buf.is_empty() {
             return Ok(());
         }
-        if sink.is_none() {
-            *sink = Some(self.spawn_rowbinary_sink(db, table, cols)?);
-        }
-        if let Some((_, ref mut stdin)) = sink {
-            stdin
-                .write_all(buf)
-                .map_err(|e| LoadError::Client(format!("write to {table} failed: {e}")))?;
+        if let Some(ref client_bin) = self.client {
+            if sink.is_none() {
+                *sink = Some(self.spawn_rowbinary_sink(client_bin, db, table, cols)?);
+            }
+            if let Some((_, ref mut stdin)) = sink {
+                stdin
+                    .write_all(buf)
+                    .map_err(|e| LoadError::Client(format!("write to {table} failed: {e}")))?;
+            }
+        } else {
+            let sql = format!("INSERT INTO {db}.{table} ({cols}) FORMAT RowBinary");
+            self.transport.insert_bytes(&sql, buf)?;
         }
         Ok(())
     }
@@ -815,7 +913,7 @@ impl ChLoader {
         S: Fn(u8, &[u8; 32]) -> Option<[u8; 32]> + Sync,
     {
         use std::io::BufReader;
-        use std::process::{Child, ChildStdin, Command, Stdio};
+        use std::process::{Child, ChildStdin};
 
         let db = self.cfg.database.clone();
         self.run_multiquery(&[
@@ -823,26 +921,12 @@ impl ChLoader {
             format!("TRUNCATE TABLE {db}.scripthash_map"),
         ])?;
 
-        let mut src_args = self.base_args();
-        src_args.push(format!(
-            "--query={}",
-            schema::address_prefix_binary_source(&db)
-        ));
-        let mut src_child = Command::new(&self.client)
-            .args(src_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        // coverage-exempt — `src_child` is spawned with `Stdio::piped()` for stdout, so `take()` always returns `Some`.
-        let Some(stdout) = src_child.stdout.take() else {
-            return Err(LoadError::Client(
-                "could not open stdout for binary address_prefix source".into(),
-            ));
-        };
+        let src_stream = self
+            .transport
+            .query_stream(&schema::address_prefix_binary_source(&db))?;
 
         let batch_rows = batch_rows.max(1);
-        let mut reader = BufReader::with_capacity(256 << 10, stdout);
+        let mut reader = BufReader::with_capacity(256 << 10, src_stream);
         let mut state = FusedRebuildState {
             db,
             chunk: Vec::with_capacity(batch_rows),
@@ -874,20 +958,9 @@ impl ChLoader {
         };
 
         if let Err(err) = stream_res {
-            let _ = src_child.kill();
-            let _ = src_child.wait();
             kill_sink(&mut state.addr_sink);
             kill_sink(&mut state.sh_sink);
             return Err(err);
-        }
-
-        let src_out = src_child.wait_with_output()?;
-        if !src_out.status.success() {
-            kill_sink(&mut state.addr_sink);
-            kill_sink(&mut state.sh_sink);
-            return Err(LoadError::Client(
-                String::from_utf8_lossy(&src_out.stderr).into_owned(),
-            ));
         }
 
         let mut addr_sink = state.addr_sink;
@@ -949,35 +1022,34 @@ impl ChLoader {
         C: FnMut(&[(u8, [u8; 32])], &mut Vec<u8>) -> usize,
     {
         use std::io::{BufRead, BufReader};
-        use std::process::{Child, ChildStdin, Command, Stdio};
+        use std::process::{Child, ChildStdin};
 
         let db = self.cfg.database.clone();
         self.run_query(&format!("TRUNCATE TABLE {db}.address_prefix"))?;
 
-        let mut src_args = self.base_args();
-        src_args.push(format!("--query={}", schema::address_prefix_source(&db)));
-        let mut src_child = Command::new(&self.client)
-            .args(src_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        // coverage-exempt — `src_child` is spawned with `Stdio::piped()` for stdout, so `take()` always returns `Some`.
-        let Some(stdout) = src_child.stdout.take() else {
-            return Err(LoadError::Client(
-                "could not open stdout for address_prefix source".into(),
-            ));
-        };
+        let src_stream = self
+            .transport
+            .query_stream(&schema::address_prefix_source(&db))?;
 
         let mut sink: Option<(Child, ChildStdin)> = None;
         let mut chunk: Vec<(u8, [u8; 32])> = Vec::with_capacity(Self::ADDRESS_PREFIX_BATCH);
         let mut rb_buf: Vec<u8> = Vec::with_capacity(Self::ADDRESS_PREFIX_BATCH * 80);
         let mut inserted = 0usize;
 
-        let mut reader = BufReader::new(stdout);
+        let mut reader = BufReader::new(src_stream);
         let mut line = String::new();
         let stream_res: Result<(), LoadError> = (|| {
-            while reader.read_line(&mut line)? != 0 {
+            loop {
+                let n = reader.read_line(&mut line).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        LoadError::Client(e.to_string())
+                    } else {
+                        LoadError::Io(e)
+                    }
+                })?;
+                if n == 0 {
+                    break;
+                }
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     let (ty_str, hash_hex) = trimmed.split_once('\t').ok_or_else(|| {
@@ -1014,26 +1086,12 @@ impl ChLoader {
 
         drop(reader);
         if let Err(err) = stream_res {
-            let _ = src_child.kill();
-            let _ = src_child.wait();
             if let Some((mut child, stdin)) = sink.take() {
                 drop(stdin);
                 let _ = child.kill();
                 let _ = child.wait();
             }
             return Err(err);
-        }
-
-        let src_out = src_child.wait_with_output()?;
-        if !src_out.status.success() {
-            if let Some((mut child, stdin)) = sink.take() {
-                drop(stdin);
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            return Err(LoadError::Client(
-                String::from_utf8_lossy(&src_out.stderr).into_owned(),
-            ));
         }
 
         if let Some((child, stdin)) = sink.take() {
@@ -1172,7 +1230,13 @@ where
     let mut row = [0u8; 33];
     let mut filled = 0usize;
     loop {
-        let n = reader.read(&mut row[filled..])?;
+        let n = reader.read(&mut row[filled..]).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                LoadError::Client(e.to_string())
+            } else {
+                LoadError::Io(e)
+            }
+        })?;
         if n == 0 {
             if filled == 0 {
                 return state.flush(loader, render_addr, compute_scripthash);
@@ -1211,19 +1275,11 @@ fn parse_hash32(s: &str) -> Result<[u8; 32], LoadError> {
     Ok(out)
 }
 
-fn which_client() -> Option<PathBuf> {
-    // An explicit override lets an operator ship a pinned client binary next
-    // to the indexer instead of depending on whatever is on PATH.
-    client_from_env(
-        std::env::var_os("BIDX_CLICKHOUSE_CLIENT"),
-        &std::env::var("PATH").unwrap_or_default(),
-    )
-}
-
-/// Resolve the client binary from an optional explicit override plus a
-/// PATH-like string. Pure, so it is unit-tested without touching the process
-/// environment (which would race with other tests).
-fn client_from_env(override_path: Option<std::ffi::OsString>, path_env: &str) -> Option<PathBuf> {
+/// Resolve an optional explicit client binary override plus a PATH-like string.
+pub fn resolve_client_from_env(
+    override_path: Option<std::ffi::OsString>,
+    path_env: &str,
+) -> Option<PathBuf> {
     if let Some(p) = override_path {
         let p = PathBuf::from(p);
         if p.is_file() {
@@ -1235,9 +1291,8 @@ fn client_from_env(override_path: Option<std::ffi::OsString>, path_env: &str) ->
 
 /// Find a ClickHouse client executable on a PATH-like string. Prefers
 /// `clickhouse-client` over the multi-call `clickhouse` binary, and scans
-/// directories left to right. Split out from [`which_client`] so it can be
-/// unit-tested without mutating the process environment.
-fn client_from_path(path_env: &str) -> Option<PathBuf> {
+/// directories left to right.
+pub fn client_from_path(path_env: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_env) {
         for name in ["clickhouse-client", "clickhouse"] {
             let cand = dir.join(name);
@@ -1277,31 +1332,34 @@ mod tests {
         assert!(std::error::Error::source(&no).is_none());
     }
 
-    /// We can't rely on a `clickhouse-client` binary in the sandbox, so
-    /// construct a ChLoader through `new` only if one happens to exist;
-    /// otherwise exercise the error path. Either way the base_args sql
-    /// construction is asserted below.
+    /// `ChLoader::new` succeeds out of the box using the pure-Rust HTTP driver
+    /// without needing `clickhouse-client` installed on `PATH`.
     #[test]
-    fn new_loader_resolves_or_errors() {
+    fn new_loader_builds_native_http_driver_without_external_binary() {
+        let _g = fork_guard();
+        let saved = std::env::var_os("BIDX_CLICKHOUSE_CLIENT");
+        std::env::remove_var("BIDX_CLICKHOUSE_CLIENT");
         let cfg = ChConfig::default();
-        match ChLoader::new(cfg.clone()) {
-            Ok(l) => {
-                let args = l.base_args();
-                assert!(args.iter().any(|a| a == &format!("--host={}", cfg.host)));
-                assert!(args.iter().any(|a| a == &format!("--port={}", cfg.port)));
-                assert!(args.iter().any(|a| a == &format!("--user={}", cfg.user)));
-                assert!(!args.iter().any(|a| a.starts_with("--password")));
-            }
-            Err(LoadError::NoClient) => { /* acceptable in sandbox */ }
-            Err(other) => panic!("unexpected new() error: {:?}", other),
+        let l = ChLoader::new(cfg.clone());
+        if let Some(v) = saved {
+            std::env::set_var("BIDX_CLICKHOUSE_CLIENT", v);
         }
+        let l = l.expect("native driver always constructs without external binary");
+        assert!(l.client_path().as_os_str().is_empty());
+        let args = l.base_args();
+        assert!(args.iter().any(|a| a == &format!("--host={}", cfg.host)));
+        assert!(args.iter().any(|a| a == &format!("--port={}", cfg.port)));
+        assert!(args.iter().any(|a| a == &format!("--user={}", cfg.user)));
+        assert!(!args.iter().any(|a| a.starts_with("--password")));
+        // Also exercise pointing BIDX_CLICKHOUSE_CLIENT at a missing file -> falls back to native.
+        std::env::set_var("BIDX_CLICKHOUSE_CLIENT", "/nonexistent/ch-bin");
+        let l2 = ChLoader::new(cfg).unwrap();
+        std::env::remove_var("BIDX_CLICKHOUSE_CLIENT");
+        assert!(l2.client_path().as_os_str().is_empty());
     }
 
-    /// `ChLoader::new` must resolve a real client and build the loader when one
-    /// is available. The sandbox has no `clickhouse-client` on `PATH`, so point
-    /// `BIDX_CLICKHOUSE_CLIENT` at a fake one and assert the success arm. Holds
-    /// the fork guard because it mutates the process environment and spawns a
-    /// child.
+    /// `ChLoader::new` honors an explicit `BIDX_CLICKHOUSE_CLIENT` override
+    /// when set to a real file on disk.
     #[test]
     fn new_loader_succeeds_with_a_resolvable_client() {
         let _g = fork_guard();
@@ -1321,20 +1379,19 @@ mod tests {
     #[test]
     fn base_args_includes_optional_password() {
         let _g = fork_guard();
-        // We can't construct ChLoader without a live binary, so test the args
-        // helper through a synthesized ChLoader with a bogus client path.
         let cfg = ChConfig {
             host: "h".into(),
             port: 9999,
+            http_port: None,
             user: "u".into(),
             password: Some("sekret".into()),
             database: "db".into(),
             secure: false,
         };
-        let loader = ChLoader {
+        let loader = ChLoader::with_client(
             cfg,
-            client: PathBuf::from("/definitely/not/a/real/binary/clickhouse-client"),
-        };
+            PathBuf::from("/definitely/not/a/real/binary/clickhouse-client"),
+        );
         let args = loader.base_args();
         assert_eq!(
             args,
@@ -1364,10 +1421,7 @@ mod tests {
     fn load_entity_builds_file_glob_query_and_errors_off() {
         let _g = fork_guard();
         let cfg = ChConfig::default();
-        let loader = ChLoader {
-            cfg: cfg.clone(),
-            client: PathBuf::from("/definitely/not/a/real/bidx-ch"),
-        };
+        let loader = ChLoader::with_client(cfg, PathBuf::from("/definitely/not/a/real/bidx-ch"));
         let tmp = std::env::temp_dir().join(format!("bidx-load-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let e = loader.load_entity("blocks", &tmp);
@@ -1380,10 +1434,10 @@ mod tests {
     #[test]
     fn rebuild_index_rejects_non_backfill_names() {
         let _g = fork_guard();
-        let loader = ChLoader {
-            cfg: ChConfig::default(),
-            client: PathBuf::from("/definitely/not/a/real/bidx-ch"),
-        };
+        let loader = ChLoader::with_client(
+            ChConfig::default(),
+            PathBuf::from("/definitely/not/a/real/bidx-ch"),
+        );
         // An MV-maintained index must be refused with UnknownIndex.
         match loader.rebuild_index("transactions_by_txid") {
             Err(LoadError::UnknownIndex(n)) => assert_eq!(n, "transactions_by_txid"),
@@ -1402,10 +1456,10 @@ mod tests {
     #[test]
     fn run_multiquery_errors_on_bogus_client() {
         let _g = fork_guard();
-        let loader = ChLoader {
-            cfg: ChConfig::default(),
-            client: PathBuf::from("/definitely/not/a/real/bidx-ch"),
-        };
+        let loader = ChLoader::with_client(
+            ChConfig::default(),
+            PathBuf::from("/definitely/not/a/real/bidx-ch"),
+        );
         let stmts = vec!["SELECT 1".to_string(), "SELECT 2".to_string()];
         assert!(loader.run_multiquery(&stmts).is_err());
     }
@@ -1451,13 +1505,13 @@ mod tests {
     }
 
     fn loader_with(client: PathBuf) -> ChLoader {
-        ChLoader {
-            cfg: ChConfig {
+        ChLoader::with_client(
+            ChConfig {
                 database: "db".into(),
                 ..ChConfig::default()
             },
             client,
-        }
+        )
     }
 
     /// Tests that spawn the fake client must not run concurrently: a fork
@@ -1475,7 +1529,7 @@ mod tests {
     fn with_client_uses_the_supplied_path_verbatim() {
         let p = PathBuf::from("/opt/bidx/clickhouse-client");
         let l = ChLoader::with_client(ChConfig::default(), p.clone());
-        assert_eq!(l.client, p);
+        assert_eq!(l.client, Some(p));
     }
 
     /// A fake client that logs every `--query=` argument to `<script>.log` and
@@ -1813,7 +1867,8 @@ mod tests {
         // A real file at BIDX_CLICKHOUSE_CLIENT wins over PATH lookup. Exercised
         // through the pure resolver so the process env is never mutated.
         let client = fake_client("override", false);
-        let resolved = client_from_env(Some(client.clone().into_os_string()), "/nonexistent");
+        let resolved =
+            resolve_client_from_env(Some(client.clone().into_os_string()), "/nonexistent");
         assert_eq!(resolved, Some(client.clone()));
         let _ = std::fs::remove_file(&client);
     }
@@ -1821,7 +1876,7 @@ mod tests {
     #[test]
     fn which_client_ignores_override_pointing_at_a_missing_file() {
         // An override that doesn't exist falls through to the PATH scan.
-        let resolved = client_from_env(
+        let resolved = resolve_client_from_env(
             Some("/definitely/not/here/clickhouse-client".into()),
             "/definitely/empty-dir",
         );
@@ -2685,5 +2740,55 @@ mod tests {
         );
         assert!(loader_with(down.clone()).preflight_check().is_err());
         let _ = std::fs::remove_file(&down);
+    }
+
+    #[test]
+    fn with_transport_drives_full_utxo_and_address_rebuilds_without_subprocesses() {
+        struct MemCh {
+            stream_data: Vec<u8>,
+            inserts: parking_lot::Mutex<Vec<(String, Vec<u8>)>>,
+        }
+        impl driver::ChTransport for MemCh {
+            fn execute(&self, _sql: &str) -> Result<(), LoadError> {
+                Ok(())
+            }
+            // coverage-exempt — scalar queries are not invoked in this test.
+            fn query_scalar(&self, _sql: &str) -> Result<String, LoadError> {
+                Ok("1".into())
+            }
+            fn query_stream(&self, _sql: &str) -> Result<Box<dyn std::io::Read + Send>, LoadError> {
+                Ok(Box::new(std::io::Cursor::new(self.stream_data.clone())))
+            }
+            fn insert_bytes(&self, sql: &str, payload: &[u8]) -> Result<(), LoadError> {
+                self.inserts.lock().push((sql.to_string(), payload.to_vec()));
+                Ok(())
+            }
+            // coverage-exempt — file uploads are covered in `driver::tests`.
+            fn insert_file(&self, _sql: &str, _path: &Path) -> Result<(), LoadError> {
+                Ok(())
+            }
+        }
+
+        let mut bin_rows = Vec::new();
+        bin_rows.push(4u8);
+        bin_rows.extend_from_slice(&[0x55; 32]);
+        let mem = Arc::new(MemCh {
+            stream_data: bin_rows,
+            inserts: parking_lot::Mutex::new(Vec::new()),
+        });
+        let loader = ChLoader::with_transport(ChConfig::default(), mem.clone());
+        let _ = loader.transport();
+        let utxo_cnt = loader
+            .stream_utxos_by_address_with_threshold(10, |emit| {
+                emit(&[0x11; 32], 0, 500, 4, 1, &[0x22; 32])
+            })
+            .unwrap();
+        assert_eq!(utxo_cnt, 1);
+
+        let (ap, sh) = loader
+            .rebuild_address_and_scripthash_par(|_, _| Some("bc1qtest".into()), |_, h| Some(*h))
+            .unwrap();
+        assert_eq!((ap, sh), (1, 1));
+        assert!(mem.inserts.lock().len() >= 3);
     }
 }

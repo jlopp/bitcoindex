@@ -1,0 +1,1193 @@
+//! `bidx run` — Unified Single-Command Daemon (Project 6).
+//!
+//! Coordinates the complete lifecycle of a production Bitcoin indexer + API server
+//! inside a single binary process with zero race conditions or manual steps:
+//!
+//! 1. **Schema & Crash-Atomic Recovery**:
+//!    - Idempotently initializes the ClickHouse schema (`init_schema`) including
+//!      `_bidx_sync_state`.
+//!    - Reconciles `UtxoStore::tip()` against `_bidx_sync_state` and
+//!      `max_any_base_height()`. If a prior crash left half-committed ClickHouse
+//!      rows above the last durable watermark (or above `UtxoStore::tip()`),
+//!      auto-retracts `ClickHouse` from `recoverable_height + 1` before resuming!
+//! 2. **Bulk Catch-Up (`blk*.dat` -> Direct `RowBinary` ClickHouse)**:
+//!    - When the local index is behind on-disk `blk*.dat` by more than
+//!      `BULK_HANDOFF_THRESHOLD` blocks (e.g. fresh initial sync), runs the
+//!      parallel `run_parse` pipeline in `DirectRowBinary` mode straight into
+//!      ClickHouse, exports the live UTXO snapshot, builds derived indexes +
+//!      materialized views, and records `_bidx_sync_state` at the bulk tip.
+//! 3. **Exact-Once Live Handoff + In-Memory Mempool + Serving API**:
+//!    - Opens `UtxoStore::open_live` (with WAL + undo logs), constructs the
+//!      shared `Arc<Mempool>`, `Arc<Service>` (with `Mempool`, `NodeClient`,
+//!      and `UtxoStore` wired in!), and `Arc<SubscriptionBroker>`.
+//!    - Spawns the HTTP/1.1 Esplora + JSON-RPC server, Prometheus/readiness ops
+//!      listener, and stateful Electrum 1.4 TCP / TLS / WebSocket listeners.
+//!    - Runs the live event loop:
+//!      - Applies new blocks & handles reorgs via `LiveTracker::catch_up`,
+//!        streaming rows through `LiveChWriter`, recording `_bidx_sync_state`
+//!        watermarks, removing confirmed txs from `Mempool`, clearing stale
+//!        HTTP cache entries (`svc.invalidate_cache_all()`), and pushing
+//!        `blockchain.headers.subscribe` + `blockchain.scripthash.subscribe`
+//!        notifications to all subscribed Electrum clients!
+//!      - Synchronizes unconfirmed transactions via `Mempool::sync_with_node`,
+//!        evicting touched HTTP cache prefixes (`svc.invalidate_cache_prefixes`)
+//!        and pushing real-time `blockchain.scripthash.subscribe` deltas!
+
+use crate::pipeline::{run_parse, ParseConfig, StreamChMode, StreamClickHouseConfig};
+use anyhow::{Context, Result};
+use bidx_core::Network;
+use bidx_live::{
+    LiveTracker, Mempool, MempoolUpdate, NodeClient, RpcConfig, TrackerConfig, TrackerEvent,
+    ZmqConfig, ZmqSubscriber,
+};
+use bidx_loader::{live_insert::LiveChWriter, schema::IndexProfile, ChConfig, ChLoader};
+use bidx_serve::config::Config as ServeConfig;
+use bidx_serve::electrum_server::{spawn_electrum_listeners, SubscriptionBroker};
+use bidx_serve::server::{serve_until, ServerOptions};
+use bidx_serve::service::Service;
+use bidx_serve::shutdown::{self, Shutdown};
+use bidx_store::UtxoStore;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+/// Minimum gap between stored UTXO tip and on-disk `blk*.dat` tip that triggers
+/// the parallel `DirectRowBinary` bulk pipeline before switching to live RPC mode.
+pub const BULK_HANDOFF_THRESHOLD: u32 = 64;
+
+/// Configuration for the unified `bidx run` daemon.
+pub struct DaemonConfig {
+    pub blocks_dir: PathBuf,
+    pub utxo_dir: PathBuf,
+    pub rpc: RpcConfig,
+    pub zmq_endpoint: Option<String>,
+    pub ch: ChConfig,
+    pub serve_cfg: ServeConfig,
+    pub network: Network,
+    pub index_profile: IndexProfile,
+    pub threads: Option<usize>,
+    pub block_cache_mb: Option<usize>,
+    pub utxo_cache_mb: Option<usize>,
+    pub capture_witness: bool,
+    pub max_reorg_depth: u32,
+    pub skip_preflight: bool,
+    pub skip_disk_check: bool,
+    /// Interval between mempool reconciliations (`getrawmempool`).
+    pub mempool_poll_interval: Duration,
+    /// Optional bound on live loop iterations (used by deterministic integration
+    /// tests; `None` runs until `Shutdown::is_stopping()`).
+    pub max_live_ticks: Option<usize>,
+}
+
+/// Reconcile ClickHouse's `_bidx_sync_state` and base-table heights against
+/// `utxo_tip` at daemon startup, retracting any half-committed ClickHouse rows
+/// left behind by an unclean shutdown or crash.
+///
+/// Returns the verified canonical resume height (`None` when starting from scratch).
+pub fn reconcile_startup_state(
+    loader: &ChLoader,
+    utxo_path: &Path,
+) -> Result<Option<u32>> {
+    let utxo_tip = if utxo_path.exists() && utxo_path.join("CURRENT").exists() {
+        let store = UtxoStore::open_live(utxo_path).context("open UTXO store for reconciliation")?;
+        store.tip()?
+    } else {
+        None
+    };
+
+    let ch_watermark = loader
+        .read_sync_watermark()
+        .context("read ClickHouse _bidx_sync_state watermark")?;
+    let ch_max_base = loader
+        .max_any_base_height()
+        .context("query ClickHouse max base height")?;
+
+    match (utxo_tip, ch_watermark, ch_max_base) {
+        (None, _, Some(max_h)) => {
+            warn!(
+                max_ch_height = max_h,
+                "UTXO store is empty but ClickHouse has rows up to {max_h}; retracting ClickHouse from 0"
+            );
+            loader.retract_from(0)?;
+            Ok(None)
+        }
+        (None, _, None) => Ok(None),
+        (Some(utip), wm, max_base) => {
+            // Effective durable height cannot exceed `utip.height`, and if `_bidx_sync_state`
+            // recorded a lower watermark (crash mid-flush), retract down to `wm_h + 1`?
+            // Wait: if `utip.height > wm_h`, `LiveTracker` already committed `utip` to RocksDB
+            // BEFORE ClickHouse finished flushing `utip.height`! Disconnecting RocksDB back to
+            // `wm_h` via the undo log AND retracting ClickHouse from `wm_h + 1` restores exact
+            // parity across BOTH stores!
+            let target_height = match wm {
+                Some((wm_h, _)) if wm_h < utip.height => {
+                    warn!(
+                        utxo_height = utip.height,
+                        ch_watermark = wm_h,
+                        "crash recovery: UTXO tip ahead of ClickHouse watermark; rolling UTXO undo log back to {wm_h}"
+                    );
+                    let store = UtxoStore::open_live(utxo_path)?;
+                    let mut cur = utip.height;
+                    while cur > wm_h {
+                        store.disconnect_block(cur)?;
+                        cur -= 1;
+                    }
+                    if let Some((_, wm_hash)) = wm {
+                        store.set_tip(&bidx_store::TipState {
+                            height: wm_h,
+                            hash: bidx_core::Hash32(wm_hash),
+                        })?;
+                    }
+                    wm_h
+                }
+                _ => utip.height,
+            };
+
+            if let Some(max_h) = max_base {
+                if max_h > target_height {
+                    let retract_floor = target_height + 1;
+                    warn!(
+                        max_ch_height = max_h,
+                        target_height,
+                        "crash recovery: retracting half-committed ClickHouse rows >= {retract_floor}"
+                    );
+                    loader.retract_from(retract_floor)?;
+                }
+            }
+            Ok(Some(target_height))
+        }
+    }
+}
+
+/// Convert a wire-order 80-byte raw block header (reconstructed from `BlockRow`)
+/// into 160-char hex for `blockchain.headers.subscribe` push notifications.
+pub fn block_row_header_hex(b: &bidx_core::BlockRow) -> String {
+    let mut hdr = [0u8; 80];
+    hdr[0..4].copy_from_slice(&b.version.to_le_bytes());
+    hdr[4..36].copy_from_slice(&b.prev_hash);
+    hdr[36..68].copy_from_slice(&b.merkle_root);
+    hdr[68..72].copy_from_slice(&b.time.to_le_bytes());
+    hdr[72..76].copy_from_slice(&b.bits.to_le_bytes());
+    hdr[76..80].copy_from_slice(&b.nonce.to_le_bytes());
+    bidx_serve::store::to_hex(&hdr)
+}
+
+/// Build the list of HTTP response-cache key prefixes to evict when `update`
+/// mutates the mempool (or when a block confirms transactions).
+pub fn cache_prefixes_for_mempool_update(
+    network: Network,
+    update: &MempoolUpdate,
+) -> Vec<String> {
+    if update.added_txids.is_empty() && update.removed_txids.is_empty() {
+        return Vec::new();
+    }
+    let mut prefixes = Vec::with_capacity(
+        2 + update.added_txids.len()
+            + update.removed_txids.len()
+            + update.touched_scripthashes.len()
+            + update.touched_addresses.len() * 2,
+    );
+    prefixes.push("/mempool".to_string());
+    prefixes.push("/fee-estimates".to_string());
+
+    for txid in update.added_txids.iter().chain(update.removed_txids.iter()) {
+        let mut rev = *txid;
+        rev.reverse();
+        prefixes.push(format!("/tx/{}", bidx_serve::store::to_hex(&rev)));
+    }
+    for sh in &update.touched_scripthashes {
+        let sh_hex = bidx_serve::store::to_hex(sh);
+        prefixes.push(format!("/scripthash/{sh_hex}"));
+    }
+    for addr_hash in &update.touched_addresses {
+        for st in [2u8, 3, 4, 5, 6] {
+            if let Some(addr_str) = bidx_serve::address::render_address(network, st, addr_hash) {
+                prefixes.push(format!("/address/{addr_str}"));
+            }
+        }
+    }
+    prefixes
+}
+
+/// Reconstruct forward `SHA256(scriptPubKey)` scripthashes for all standard outputs
+/// and spent inputs in a `FullBlock` so subscribed Electrum clients receive instant
+/// `blockchain.scripthash.subscribe` notifications on block confirmation!
+pub fn collect_block_scripthashes(block: &bidx_parser::FullBlock) -> Vec<[u8; 32]> {
+    let mut set = rustc_hash::FxHashSet::default();
+    let push_std = |st: u8, ah: &[u8; 32], out: &mut rustc_hash::FxHashSet<[u8; 32]>| {
+        if let Some(sh) = bidx_serve::address::scripthash_of(st, ah) {
+            out.insert(sh);
+        }
+    };
+
+    for o in &block.outputs {
+        push_std(o.script_type, &o.address_hash, &mut set);
+    }
+    for i in &block.inputs {
+        if !i.is_coinbase {
+            push_std(i.spent_script_type, &i.spent_address_hash, &mut set);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Execute the unified `bidx run` daemon with customisable `NodeClient` factory
+/// so full bulk->live->mempool->serve->push flows can be integration-tested
+/// hermetically without external sockets or a real `bitcoind`.
+pub fn run_daemon(cfg: DaemonConfig) -> Result<()> {
+    run_daemon_with_clients(
+        cfg,
+        |rpc| NodeClient::new(rpc.clone()).context("connect Bitcoin Core RPC"),
+        None,
+    )
+}
+
+pub fn run_daemon_with_clients<F>(
+    cfg: DaemonConfig,
+    make_node: F,
+    injected_service_store: Option<Arc<bidx_serve::store::Store>>,
+) -> Result<()>
+where
+    F: Fn(&RpcConfig) -> Result<NodeClient>,
+{
+    if !cfg.skip_preflight {
+        crate::preflight::check_and_raise_nofile()?;
+    }
+
+    let loader = ChLoader::new(cfg.ch.clone()).context("init ClickHouse loader")?;
+    info!(db = %cfg.ch.database, "ensuring ClickHouse schema & _bidx_sync_state");
+    loader
+        .init_schema()
+        .context("initialize ClickHouse schema")?;
+
+    // Step 1: Crash-atomic reconciliation between UtxoStore and ClickHouse.
+    let resumed_height = reconcile_startup_state(&loader, &cfg.utxo_dir)?;
+
+    // Step 2: Check whether on-disk `blk*.dat` files exist and are far enough
+    // ahead to warrant running the parallel bulk `DirectRowBinary` ingest pass.
+    if cfg.blocks_dir.is_dir() {
+        if let Ok((chain_idx, _)) = bidx_parser::build_chain_index(&cfg.blocks_dir) {
+            if let Some(disk_tip) = chain_idx.tip_height() {
+                let next_start = resumed_height.map(|h| h + 1).unwrap_or(0);
+                if disk_tip >= next_start
+                    && (next_start == 0 || disk_tip - next_start >= BULK_HANDOFF_THRESHOLD)
+                {
+                    info!(
+                        start = next_start,
+                        disk_tip,
+                        "running parallel DirectRowBinary bulk sync before live handoff"
+                    );
+                    let parse_cfg = ParseConfig {
+                        blocks_dir: cfg.blocks_dir.clone(),
+                        out: PathBuf::new(),
+                        utxo: cfg.utxo_dir.clone(),
+                        start: next_start,
+                        end: Some(disk_tip + 1),
+                        blocks_per_part: 10_000,
+                        threads: cfg.threads,
+                        rpc_url: Some(cfg.rpc.url.clone()),
+                        rpc_cookie: cfg.rpc.cookie_path.clone(),
+                        skip_disk_check: cfg.skip_disk_check,
+                        skip_preflight: cfg.skip_preflight,
+                        checkpoint_file: None,
+                        network: Some(cfg.network),
+                        orphan_blocks: None,
+                        rpc_transport: None,
+                        capture_witness: cfg.capture_witness,
+                        block_cache_mb: cfg.block_cache_mb,
+                        utxo_cache_mb: cfg.utxo_cache_mb,
+                        stats_interval: 100_000,
+                        stream_clickhouse: Some(StreamClickHouseConfig {
+                            loader: loader.clone(),
+                            mode: StreamChMode::DirectRowBinary,
+                            profile: cfg.index_profile,
+                        }),
+                        use_rev_files: false,
+                        sharded_utxo: true,
+                    };
+                    run_parse(parse_cfg).context("bulk parse phase failed")?;
+
+                    // Record `_bidx_sync_state` watermark at the bulk tip!
+                    let store = UtxoStore::open_live(&cfg.utxo_dir)?;
+                    if let Some(tip) = store.tip()? {
+                        loader.record_sync_watermark(tip.height, tip.hash.as_bytes())?;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 3: Open live UTXO store (WAL + undo log), shared Mempool, and NodeClients.
+    std::fs::create_dir_all(&cfg.utxo_dir)
+        .with_context(|| format!("create utxo dir {}", cfg.utxo_dir.display()))?;
+    let utxo = Arc::new(UtxoStore::open_live(&cfg.utxo_dir)?);
+    let mempool = Arc::new(Mempool::new());
+    let tracker_node = make_node(&cfg.rpc)?;
+    let mempool_node = make_node(&cfg.rpc)?;
+    let serve_node = Arc::new(make_node(&cfg.rpc)?);
+
+    // Assemble `Service` with `mempool`, `serve_node`, and `utxo` attached!
+    let base_svc = match injected_service_store {
+        Some(store) => {
+            let tenants: Vec<&str> = cfg
+                .serve_cfg
+                .auth
+                .keys
+                .iter()
+                .map(|k| k.name.as_str())
+                .collect();
+            let metrics = Arc::new(bidx_serve::metrics::Metrics::with_tenants(&tenants));
+            let health = Arc::new(bidx_serve::health::Health::new());
+            Arc::new(Service::new(
+                store,
+                Arc::new(cfg.serve_cfg.clone()),
+                metrics,
+                health,
+            ))
+        }
+        None => crate::serve::build_service(cfg.serve_cfg.clone())?,
+    };
+    let utxo_lookup: Arc<dyn bidx_live::PrevoutLookup> = utxo.clone();
+    let service = Arc::new(
+        Service::new(
+            base_svc.store.clone(),
+            base_svc.cfg.clone(),
+            base_svc.metrics.clone(),
+            base_svc.health.clone(),
+        )
+        .with_mempool(Some(mempool.clone()))
+        .with_node(Some(serve_node))
+        .with_utxo(Some(utxo_lookup)),
+    );
+    service.refresh_health();
+
+    let stop = Arc::new(Shutdown::new());
+    if cfg.max_live_ticks.is_none() {
+        shutdown::install_signal_handlers().context("install signal handlers")?;
+        let (stop_sig, svc_sig) = (stop.clone(), service.clone());
+        let drain_delay = Duration::from_secs(cfg.serve_cfg.server.drain_delay_secs);
+        // coverage-exempt — signal watcher blocks until SIGINT/SIGTERM in production runs
+        std::thread::spawn(move || {
+            shutdown::wait_for_signal(Duration::from_millis(100));
+            stop_sig.drain(&svc_sig.health, &svc_sig.metrics, drain_delay);
+        });
+    }
+
+    // Spawn Ops HTTP listener (`/metrics`, `/healthz`, `/readyz`), Main HTTP API
+    // listener (Esplora + Electrum HTTP), and Stateful Electrum TCP/TLS/WS listeners!
+    let mut bg_threads = Vec::new();
+    let ops_stop = Arc::new(Shutdown::new());
+    if let Ok(ops_listener) = TcpListenerBind(&cfg.serve_cfg.metrics_addr) {
+        let local = ops_listener.local_addr()?;
+        ops_stop.register(local);
+        info!("daemon metrics/health listening on {local}");
+        let svc_ops = service.clone();
+        let o_stop = ops_stop.clone();
+        bg_threads.push(std::thread::spawn(move || {
+            let _ = serve_until(ops_listener, svc_ops, ServerOptions::ops(), o_stop);
+        }));
+    }
+
+    let api_listener = TcpListenerBind(&cfg.serve_cfg.api_addr)
+        .with_context(|| format!("bind api_addr {}", cfg.serve_cfg.api_addr))?;
+    let api_local = api_listener.local_addr()?;
+    stop.register(api_local);
+    info!("daemon Esplora + JSON-RPC HTTP listening on {api_local}");
+    {
+        let svc_api = service.clone();
+        let api_stop = stop.clone();
+        let opts = ServerOptions::from(&cfg.serve_cfg.server);
+        bg_threads.push(std::thread::spawn(move || {
+            let _ = serve_until(api_listener, svc_api, opts, api_stop);
+        }));
+    }
+
+    let broker = Arc::new(SubscriptionBroker::new(
+        cfg.serve_cfg.electrum_server.max_clients,
+        cfg.serve_cfg.electrum_server.max_subs_per_client,
+    ));
+    let electrum_handle = spawn_electrum_listeners(service.clone(), broker.clone(), stop.clone())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    // Optional ZMQ subscriber for sub-millisecond new-block wakeups.
+    let zmq = match &cfg.zmq_endpoint {
+        Some(ep) => Some(ZmqSubscriber::connect(&ZmqConfig {
+            hashblock_endpoint: ep.clone(),
+        })?),
+        None => None,
+    };
+
+    let tracker = LiveTracker::new(
+        tracker_node,
+        None,
+        utxo.clone(),
+        TrackerConfig {
+            max_reorg_depth: cfg.max_reorg_depth,
+            capture_witness: cfg.capture_witness,
+        },
+    );
+
+    let mut ch_writer = LiveChWriter::open_transport(
+        &cfg.ch,
+        loader.transport(),
+        cfg.capture_witness,
+    )
+    .context("open live ClickHouse writer")?;
+    let mut seen_addresses: rustc_hash::FxHashSet<(u8, [u8; 32])> =
+        rustc_hash::FxHashSet::default();
+
+    // Run initial catch-up + initial mempool sync immediately!
+    run_one_sync_cycle(
+        &tracker,
+        &loader,
+        &mut ch_writer,
+        &mut seen_addresses,
+        &mempool,
+        &mempool_node,
+        &utxo,
+        &service,
+        &broker,
+        cfg.network,
+    )?;
+
+    let mut ticks = 0usize;
+    let mut last_mempool_sync = Instant::now();
+    while !stop.is_stopping() {
+        if let Some(max_t) = cfg.max_live_ticks {
+            if ticks >= max_t {
+                break;
+            }
+        }
+        ticks += 1;
+
+        // Wait briefly on ZMQ (if configured) or sleep `min(mempool_poll_interval, 250ms)`.
+        let woke_on_block = match &zmq {
+            Some(z) => matches!(z.recv_timeout(200), Ok(Some(_))),
+            None => {
+                std::thread::sleep(cfg.mempool_poll_interval.min(Duration::from_millis(200)));
+                true
+            }
+        };
+
+        if stop.is_stopping() {
+            break;
+        }
+
+        if woke_on_block {
+            if let Err(e) = catch_up_blocks_and_notify(
+                &tracker,
+                &loader,
+                &mut ch_writer,
+                &mut seen_addresses,
+                &mempool,
+                &service,
+                &broker,
+                cfg.network,
+            ) {
+                warn!(error = %e, "live block catch_up error");
+            }
+        }
+
+        if last_mempool_sync.elapsed() >= cfg.mempool_poll_interval || cfg.max_live_ticks.is_some() {
+            last_mempool_sync = Instant::now();
+            if let Err(e) = sync_mempool_and_notify(
+                &mempool,
+                &mempool_node,
+                &utxo,
+                &service,
+                &broker,
+                cfg.network,
+            ) {
+                warn!(error = %e, "mempool sync error");
+            }
+        }
+    }
+
+    // Clean shutdown of all listeners + ClickHouse buffers.
+    ch_writer.finish().context("finish ClickHouse live writer")?;
+    stop.trigger();
+    ops_stop.trigger();
+    electrum_handle.join();
+    for t in bg_threads {
+        let _ = t.join();
+    }
+    info!("bidx run daemon stopped cleanly");
+    Ok(())
+}
+
+#[allow(non_snake_case)]
+fn TcpListenerBind(addr: &str) -> std::io::Result<std::net::TcpListener> {
+    std::net::TcpListener::bind(addr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_sync_cycle(
+    tracker: &LiveTracker,
+    loader: &ChLoader,
+    ch_writer: &mut LiveChWriter,
+    seen_addresses: &mut rustc_hash::FxHashSet<(u8, [u8; 32])>,
+    mempool: &Mempool,
+    mempool_node: &NodeClient,
+    utxo: &UtxoStore,
+    service: &Service,
+    broker: &SubscriptionBroker,
+    network: Network,
+) -> Result<()> {
+    catch_up_blocks_and_notify(
+        tracker,
+        loader,
+        ch_writer,
+        seen_addresses,
+        mempool,
+        service,
+        broker,
+        network,
+    )?;
+    sync_mempool_and_notify(mempool, mempool_node, utxo, service, broker, network)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn catch_up_blocks_and_notify(
+    tracker: &LiveTracker,
+    loader: &ChLoader,
+    ch_writer: &mut LiveChWriter,
+    seen_addresses: &mut rustc_hash::FxHashSet<(u8, [u8; 32])>,
+    mempool: &Mempool,
+    service: &Service,
+    broker: &SubscriptionBroker,
+    network: Network,
+) -> Result<()> {
+    let mut block_mutated = false;
+    let mut latest_tip_hdr: Option<(u32, String)> = None;
+    let mut touched_scripthashes: rustc_hash::FxHashSet<[u8; 32]> =
+        rustc_hash::FxHashSet::default();
+    let mut io_err: Option<anyhow::Error> = None;
+
+    tracker.catch_up(&mut |event, block| {
+        if io_err.is_some() {
+            return;
+        }
+        match event {
+            TrackerEvent::Applied { height, hash } => {
+                block_mutated = true;
+                if let Some(b) = block {
+                    ch_writer.write_block(&b.block_row);
+                    for tx in &b.txs {
+                        ch_writer.write_tx(tx);
+                    }
+                    for i in &b.inputs {
+                        ch_writer.write_input(i);
+                    }
+                    for o in &b.outputs {
+                        ch_writer.write_output(o);
+                        if seen_addresses.insert((o.script_type, o.address_hash)) {
+                            if let Some(addr) = bidx_serve::address::render_address(
+                                network,
+                                o.script_type,
+                                &o.address_hash,
+                            ) {
+                                ch_writer.write_address_prefix(
+                                    &addr,
+                                    o.script_type,
+                                    &o.address_hash,
+                                );
+                            }
+                        }
+                    }
+                    for w in &b.witnesses {
+                        ch_writer.write_witness(w);
+                    }
+                    if let Err(e) = ch_writer.flush() {
+                        io_err = Some(e.into());
+                        return;
+                    }
+                    if let Err(e) = loader.record_sync_watermark(height, hash.as_bytes()) {
+                        io_err = Some(e.into());
+                        return;
+                    }
+
+                    // Evict confirmed transactions from the in-memory mempool!
+                    let confirmed_txids: Vec<[u8; 32]> = b.txs.iter().map(|t| t.txid).collect();
+                    let mp_upd = mempool.remove_confirmed_block(&confirmed_txids);
+                    touched_scripthashes.extend(mp_upd.touched_scripthashes);
+                    for sh in collect_block_scripthashes(b) {
+                        touched_scripthashes.insert(sh);
+                    }
+                    latest_tip_hdr = Some((height, block_row_header_hex(&b.block_row)));
+                }
+            }
+            TrackerEvent::Disconnected { height, .. } => {
+                block_mutated = true;
+                seen_addresses.clear();
+                if let Err(e) = loader.retract_from(height) {
+                    io_err = Some(e.into());
+                }
+            }
+            TrackerEvent::ReorgStart { .. } | TrackerEvent::CaughtUp { .. } => {}
+        }
+    })?;
+
+    if let Some(e) = io_err {
+        return Err(e);
+    }
+
+    if block_mutated {
+        service.invalidate_cache_all();
+        service.refresh_health();
+        if let Some((h, hdr_hex)) = latest_tip_hdr {
+            broker.notify_new_tip(h, &hdr_hex);
+        }
+        if !touched_scripthashes.is_empty() {
+            broker.notify_scripthashes(service, touched_scripthashes.iter());
+        }
+    }
+    Ok(())
+}
+
+fn sync_mempool_and_notify(
+    mempool: &Mempool,
+    node: &NodeClient,
+    utxo: &UtxoStore,
+    service: &Service,
+    broker: &SubscriptionBroker,
+    network: Network,
+) -> Result<()> {
+    let upd = mempool.sync_with_node(node, utxo)?;
+    if !upd.added_txids.is_empty() || !upd.removed_txids.is_empty() {
+        let prefixes = cache_prefixes_for_mempool_update(network, &upd);
+        service.invalidate_cache_prefixes(&prefixes);
+        if !upd.touched_scripthashes.is_empty() {
+            broker.notify_scripthashes(service, upd.touched_scripthashes.iter());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bidx_core::{BlockRow, Hash32};
+    use bidx_live::RpcTransport;
+    use bidx_store::TipState;
+    use parking_lot::Mutex;
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "bidx-daemon-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// Minimal local HTTP ClickHouse mock server that records executed SQL and
+    /// answers `_bidx_sync_state` + `table_exists` + `max_any_base_height` + JSON queries!
+    struct MiniChServer {
+        port: u16,
+        queries: Arc<Mutex<Vec<String>>>,
+        watermark: Arc<Mutex<Option<(u32, String)>>>,
+        max_height: Arc<Mutex<Option<u32>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MiniChServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let queries = Arc::new(Mutex::new(Vec::new()));
+            let watermark: Arc<Mutex<Option<(u32, String)>>> = Arc::new(Mutex::new(None));
+            let max_height: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            let q_c = queries.clone();
+            let wm_c = watermark.clone();
+            let mh_c = max_height.clone();
+            let st_c = stop.clone();
+
+            let handle = std::thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if st_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else { continue };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let q_ref = q_c.clone();
+                    let wm_ref = wm_c.clone();
+                    let mh_ref = mh_c.clone();
+                    std::thread::spawn(move || {
+                        loop {
+                            let mut reader = BufReader::new(match stream.try_clone() {
+                                Ok(s) => s,
+                                Err(_) => break,
+                            });
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let mut content_len = 0usize;
+                            let mut chunked = false;
+                            loop {
+                                let mut h = String::new();
+                                if reader.read_line(&mut h).unwrap_or(0) == 0
+                                    || h == "\r\n"
+                                    || h == "\n"
+                                {
+                                    break;
+                                }
+                                if let Some((k, v)) = h.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                    if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                                        && v.contains("chunked")
+                                    {
+                                        chunked = true;
+                                    }
+                                }
+                            }
+                            let mut body = Vec::new();
+                            if chunked {
+                                loop {
+                                    let mut sz_line = String::new();
+                                    if reader.read_line(&mut sz_line).unwrap_or(0) == 0 {
+                                        break;
+                                    }
+                                    let sz = usize::from_str_radix(sz_line.trim(), 16).unwrap_or(0);
+                                    if sz == 0 {
+                                        let mut crlf = [0u8; 2];
+                                        let _ = reader.read_exact(&mut crlf);
+                                        break;
+                                    }
+                                    let mut buf = vec![0u8; sz];
+                                    let _ = reader.read_exact(&mut buf);
+                                    body.extend_from_slice(&buf);
+                                    let mut crlf = [0u8; 2];
+                                    let _ = reader.read_exact(&mut crlf);
+                                }
+                            } else if content_len > 0 {
+                                body = vec![0u8; content_len];
+                                let _ = reader.read_exact(&mut body);
+                            }
+
+                            let sql_text = format!(
+                                "{} {}",
+                                req_line,
+                                String::from_utf8_lossy(&body)
+                            );
+                            q_ref.lock().push(sql_text.clone());
+
+                            // Parse `INSERT INTO ... _bidx_sync_state ... VALUES (1, H, unhex('HEX'))`
+                            if sql_text.contains("INSERT INTO")
+                                && sql_text.contains("_bidx_sync_state")
+                            {
+                                if let Some(after_vals) = sql_text.split("VALUES (1, ").nth(1) {
+                                    let h_part: String = after_vals
+                                        .chars()
+                                        .take_while(|c| c.is_ascii_digit())
+                                        .collect();
+                                    if let (Ok(h), Some(hex_part)) =
+                                        (h_part.parse::<u32>(), after_vals.split("unhex('").nth(1))
+                                    {
+                                        let hx: String =
+                                            hex_part.chars().take(64).collect();
+                                        *wm_ref.lock() = Some((h, hx));
+                                        *mh_ref.lock() = Some(h);
+                                    }
+                                }
+                            }
+
+                            let resp_body = if sql_text.contains("FORMAT JSON") {
+                                let h_val = mh_ref.lock().unwrap_or(0);
+                                if sql_text.contains("max(height)") {
+                                    format!(r#"{{"data":[{{"height":{h_val}}}],"rows":1}}"#)
+                                } else if sql_text.contains("FROM") && sql_text.contains(".blocks") {
+                                    let z = "00".repeat(32);
+                                    format!(
+                                        r#"{{"data":[{{"height":{h_val},"hash":"{z}","prev_hash":"{z}","merkle_root":"{z}","time":1,"version":1,"bits":486604799,"nonce":0,"tx_count":1,"size":100,"weight":400}}],"rows":1}}"#
+                                    )
+                                } else {
+                                    r#"{"data":[],"rows":0}"#.to_string()
+                                }
+                            } else if sql_text.contains("system.tables") {
+                                "1\n".to_string()
+                            } else if sql_text.contains("FROM")
+                                && sql_text.contains("_bidx_sync_state FINAL")
+                            {
+                                match &*wm_ref.lock() {
+                                    Some((h, hx)) => format!("{h}\t{hx}\n"),
+                                    None => String::new(),
+                                }
+                            } else if sql_text.contains("SELECT greatest(")
+                                && sql_text.contains("count()")
+                            {
+                                if mh_ref.lock().is_some() {
+                                    "1\n".to_string()
+                                } else {
+                                    "0\n".to_string()
+                                }
+                            } else if sql_text.contains("SELECT greatest(") {
+                                format!("{}\n", mh_ref.lock().unwrap_or(0))
+                            } else {
+                                String::new()
+                            };
+
+                            let http_resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            if stream.write_all(http_resp.as_bytes()).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            MiniChServer {
+                port,
+                queries,
+                watermark,
+                max_height,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn ch_config(&self) -> ChConfig {
+            ChConfig {
+                host: "127.0.0.1".into(),
+                port: self.port,
+                http_port: Some(self.port),
+                user: "default".into(),
+                password: None,
+                database: "bitcoin".into(),
+                secure: false,
+            }
+        }
+    }
+
+    impl Drop for MiniChServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn build_raw_block(prev_hash: Hash32, height: u32, spk: &[u8]) -> (Vec<u8>, Hash32) {
+        let mut tx = Vec::new();
+        tx.extend_from_slice(&1i32.to_le_bytes());
+        tx.push(1); // 1 coinbase input
+        tx.extend_from_slice(&[0u8; 32]);
+        tx.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        tx.push(4);
+        tx.extend_from_slice(&height.to_le_bytes());
+        tx.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        tx.push(1); // 1 output
+        tx.extend_from_slice(&5_000_000_000u64.to_le_bytes());
+        tx.push(spk.len() as u8);
+        tx.extend_from_slice(spk);
+        tx.extend_from_slice(&0u32.to_le_bytes());
+
+        let txid = bidx_core::dsha256(&tx);
+        let mut hdr = [0u8; 80];
+        hdr[0..4].copy_from_slice(&1i32.to_le_bytes());
+        hdr[4..36].copy_from_slice(prev_hash.as_bytes());
+        hdr[36..68].copy_from_slice(txid.as_bytes());
+        hdr[68..72].copy_from_slice(&(1_700_000_000u32 + height).to_le_bytes());
+        hdr[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
+        hdr[76..80].copy_from_slice(&height.to_le_bytes());
+
+        let block_hash = bidx_core::dsha256(&hdr);
+        let mut raw = Vec::with_capacity(81 + tx.len());
+        raw.extend_from_slice(&hdr);
+        raw.push(1); // tx_count = 1
+        raw.extend_from_slice(&tx);
+        (raw, block_hash)
+    }
+
+    #[test]
+    fn startup_reconciliation_handles_clean_empty_half_committed_and_rollback() {
+        let ch = MiniChServer::start();
+        let loader = ChLoader::native(ch.ch_config()).unwrap();
+        let dir = temp_dir("reconcile");
+        let utxo_dir = dir.join("utxo");
+
+        // Case 1: Empty UTXO + empty ClickHouse -> None.
+        assert_eq!(reconcile_startup_state(&loader, &utxo_dir).unwrap(), None);
+
+        // Case 2: Empty UTXO + stray rows in ClickHouse -> retracts from 0!
+        *ch.max_height.lock() = Some(5);
+        assert_eq!(reconcile_startup_state(&loader, &utxo_dir).unwrap(), None);
+        assert!(ch
+            .queries
+            .lock()
+            .iter()
+            .any(|q| q.contains("DROP PARTITION 0")));
+
+        // Case 3: UTXO at height 1, ClickHouse has half-committed rows at height 2 -> retracts >= 2!
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend_from_slice(&[0x33u8; 20]);
+        let (b0_raw, b0_hash) = build_raw_block(Hash32::ZERO, 0, &p2wpkh);
+        let (b1_raw, b1_hash) = build_raw_block(b0_hash, 1, &p2wpkh);
+        {
+            let store = UtxoStore::open_live(&utxo_dir).unwrap();
+            for (h, raw, bh) in [(0u32, &b0_raw, b0_hash), (1u32, &b1_raw, b1_hash)] {
+                let hdr = bidx_core::BlockHeader::parse(raw[..80].try_into().unwrap());
+                let mut fb = bidx_parser::parse_block_full(raw, h, bh, &hdr).unwrap();
+                store
+                    .apply_block_in_place(h, &mut fb.block_row, &mut fb.txs, &mut fb.inputs, &fb.outputs)
+                    .unwrap();
+                store.set_tip(&TipState { height: h, hash: bh }).unwrap();
+            }
+        }
+        *ch.watermark.lock() = Some((1, bidx_serve::store::to_hex(b1_hash.as_bytes())));
+        *ch.max_height.lock() = Some(3);
+        assert_eq!(
+            reconcile_startup_state(&loader, &utxo_dir).unwrap(),
+            Some(1)
+        );
+        assert!(ch
+            .queries
+            .lock()
+            .iter()
+            .any(|q| q.contains("WHERE height >= 2")));
+
+        // Case 4: UTXO ahead at height 1 while `_bidx_sync_state` watermark is at 0 -> rolls back UTXO to 0!
+        *ch.watermark.lock() = Some((0, bidx_serve::store::to_hex(b0_hash.as_bytes())));
+        *ch.max_height.lock() = Some(0);
+        assert_eq!(
+            reconcile_startup_state(&loader, &utxo_dir).unwrap(),
+            Some(0)
+        );
+        let store = UtxoStore::open_live(&utxo_dir).unwrap();
+        assert_eq!(store.tip().unwrap().unwrap().height, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_functions_cover_all_script_types_and_header_encoding() {
+        let br = BlockRow {
+            height: 10,
+            hash: [0x11; 32],
+            prev_hash: [0x22; 32],
+            merkle_root: [0x33; 32],
+            time: 100,
+            bits: 0x1d00ffff,
+            nonce: 42,
+            version: 2,
+            tx_count: 1,
+            size: 80,
+            weight: 320,
+            total_fee: 0,
+            coinbase_value: 50,
+        };
+        assert_eq!(block_row_header_hex(&br).len(), 160);
+
+        // Empty update -> empty prefixes.
+        assert!(
+            cache_prefixes_for_mempool_update(Network::Mainnet, &MempoolUpdate::default())
+                .is_empty()
+        );
+
+        let mut upd = MempoolUpdate::default();
+        upd.added_txids.push([0xaa; 32]);
+        upd.touched_scripthashes.insert([0xbb; 32]);
+        upd.touched_addresses.insert([0xcc; 32]);
+        let pfx = cache_prefixes_for_mempool_update(Network::Mainnet, &upd);
+        assert!(pfx.iter().any(|p| p == "/mempool"));
+        assert!(pfx.iter().any(|p| p.starts_with("/address/")));
+        assert!(pfx.iter().any(|p| p.starts_with("/scripthash/")));
+        assert!(pfx.iter().any(|p| p.starts_with("/tx/")));
+
+        // Exercise all script types (2, 3, 4, 5, 6, and non-standard 7) in `collect_block_scripthashes`.
+        let fb = bidx_parser::FullBlock {
+            block_row: br,
+            txs: vec![],
+            inputs: vec![bidx_core::InputRow {
+                height: 10,
+                tx_index: 0,
+                input_index: 0,
+                prev_txid: [1; 32],
+                prev_vout: 0,
+                script_sig_len: 0,
+                sequence: 0,
+                witness_items: 0,
+                witness_bytes: 0,
+                is_coinbase: false,
+                spent_value_sat: 10,
+                spent_script_type: 2,
+                spent_address_hash: [0x11; 32],
+                spent_height: 9,
+            }],
+            outputs: (2u8..=7)
+                .map(|st| bidx_core::OutputRow {
+                    height: 10,
+                    tx_index: 0,
+                    output_index: st as u16,
+                    value_sat: 100,
+                    script_pubkey_len: 22,
+                    script_type: st,
+                    address_hash: [st; 32],
+                })
+                .collect(),
+            witnesses: vec![],
+        };
+        let shs = collect_block_scripthashes(&fb);
+        assert_eq!(shs.len(), 6);
+    }
+
+    #[test]
+    fn run_daemon_end_to_end_live_block_mempool_and_serving() {
+        let ch = MiniChServer::start();
+        let dir = temp_dir("e2e");
+        let utxo_dir = dir.join("utxo");
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend_from_slice(&[0x44u8; 20]);
+        let (b0_raw, b0_hash) = build_raw_block(Hash32::ZERO, 0, &p2wpkh);
+        let (b1_raw, b1_hash) = build_raw_block(b0_hash, 1, &p2wpkh);
+
+        // Seed genesis block in UTXO store so `LiveTracker::catch_up` advances 0 -> 1!
+        {
+            let store = UtxoStore::open_live(&utxo_dir).unwrap();
+            let hdr = bidx_core::BlockHeader::parse(b0_raw[..80].try_into().unwrap());
+            let mut fb = bidx_parser::parse_block_full(&b0_raw, 0, b0_hash, &hdr).unwrap();
+            store
+                .apply_block_in_place(0, &mut fb.block_row, &mut fb.txs, &mut fb.inputs, &fb.outputs)
+                .unwrap();
+            store
+                .set_tip(&TipState {
+                    height: 0,
+                    hash: b0_hash,
+                })
+                .unwrap();
+        }
+        let loader = ChLoader::native(ch.ch_config()).unwrap();
+        loader.init_schema().unwrap();
+        loader
+            .record_sync_watermark(0, b0_hash.as_bytes())
+            .unwrap();
+
+        // Build an unconfirmed mempool transaction spending genesis coinbase output!
+        let mut mp_tx = Vec::new();
+        mp_tx.extend_from_slice(&2i32.to_le_bytes());
+        mp_tx.push(1);
+        // Genesis coinbase txid is in `b0_raw[81..]`
+        let cb_txid = bidx_core::dsha256(&b0_raw[81..]);
+        mp_tx.extend_from_slice(cb_txid.as_bytes());
+        mp_tx.extend_from_slice(&0u32.to_le_bytes());
+        mp_tx.push(0);
+        mp_tx.extend_from_slice(&0xffff_fffdu32.to_le_bytes());
+        mp_tx.push(1);
+        mp_tx.extend_from_slice(&4_999_990_000u64.to_le_bytes());
+        mp_tx.push(p2wpkh.len() as u8);
+        mp_tx.extend_from_slice(&p2wpkh);
+        mp_tx.extend_from_slice(&0u32.to_le_bytes());
+        let mp_txid = bidx_core::dsha256(&mp_tx);
+
+        #[derive(Clone)]
+        struct MockNode {
+            b0_hash: Hash32,
+            b1_hash: Hash32,
+            b1_raw: Vec<u8>,
+            mp_txid: Hash32,
+            mp_raw: Vec<u8>,
+        }
+        impl RpcTransport for MockNode {
+            fn roundtrip(&self, body: &Value) -> Result<Value, bidx_live::RpcError> {
+                let method = body["method"].as_str().unwrap_or("");
+                let res = match method {
+                    "getblockcount" => json!(1u32),
+                    "getblockhash" => {
+                        let h = body["params"][0].as_u64().unwrap_or(0);
+                        if h == 0 {
+                            json!(self.b0_hash.to_hex())
+                        } else {
+                            json!(self.b1_hash.to_hex())
+                        }
+                    }
+                    "getblock" => json!(hex::encode(&self.b1_raw)),
+                    "getrawmempool" => json!([self.mp_txid.to_hex()]),
+                    "getrawtransaction" => json!(hex::encode(&self.mp_raw)),
+                    _ => json!(null),
+                };
+                Ok(json!({ "result": res, "error": null }))
+            }
+        }
+
+        let mock_node = MockNode {
+            b0_hash,
+            b1_hash,
+            b1_raw,
+            mp_txid,
+            mp_raw: mp_tx,
+        };
+
+        let mut serve_cfg = ServeConfig {
+            api_addr: "127.0.0.1:0".into(),
+            metrics_addr: "localhost:0".into(),
+            ..ServeConfig::default()
+        };
+        serve_cfg.clickhouse.host = "127.0.0.1".into();
+        serve_cfg.clickhouse.http_port = ch.port;
+        serve_cfg.electrum_server.tcp_addr = Some("127.0.0.1:0".into());
+
+        let daemon_cfg = DaemonConfig {
+            blocks_dir,
+            utxo_dir: utxo_dir.clone(),
+            rpc: RpcConfig {
+                url: "http://127.0.0.1:8332".into(),
+                cookie_path: None,
+                user: Some("u".into()),
+                password: Some("p".into()),
+            },
+            zmq_endpoint: None,
+            ch: ch.ch_config(),
+            serve_cfg,
+            network: Network::Mainnet,
+            index_profile: IndexProfile::Serving,
+            threads: Some(2),
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(8),
+            capture_witness: true,
+            max_reorg_depth: 10,
+            skip_preflight: true,
+            skip_disk_check: true,
+            mempool_poll_interval: Duration::from_millis(10),
+            max_live_ticks: Some(2),
+        };
+
+        run_daemon_with_clients(
+            daemon_cfg,
+            |_| Ok(NodeClient::with_transport(Box::new(mock_node.clone()))),
+            None,
+        )
+        .unwrap();
+
+        // Verify UTXO store advanced to height 1 AND `_bidx_sync_state` watermark updated to 1!
+        let store = UtxoStore::open_live(&utxo_dir).unwrap();
+        assert_eq!(store.tip().unwrap().unwrap().height, 1);
+        assert_eq!(ch.watermark.lock().as_ref().unwrap().0, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

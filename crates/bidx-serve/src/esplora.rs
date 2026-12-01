@@ -13,6 +13,7 @@ use crate::address;
 use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::store::{self, BlockRow, Store, StoreError, TxRow};
+use bidx_live::{Mempool, MempoolTx, NodeClient, PrevoutLookup, FEE_TARGETS, MIN_RELAY_FEE_SAT_VB};
 use serde_json::{json, Value};
 
 /// Maximum number of transactions returned per `/address/:addr/txs` or
@@ -102,6 +103,12 @@ pub struct Esplora<'a> {
     /// Optional metrics handle: when set, address endpoints that resolve to an
     /// address with no indexed history bump `bidx_address_not_found_total`.
     pub metrics: Option<&'a Metrics>,
+    /// Optional live in-memory mempool overlay.
+    pub mempool: Option<&'a Mempool>,
+    /// Optional Bitcoin Core RPC client (`GET /tx/:txid/hex`, `POST /tx`, etc.).
+    pub node: Option<&'a NodeClient>,
+    /// Optional confirmed UTXO prevout lookup for optimistic `POST /tx` admission.
+    pub utxo: Option<&'a dyn PrevoutLookup>,
 }
 
 impl<'a> Esplora<'a> {
@@ -110,6 +117,9 @@ impl<'a> Esplora<'a> {
             store,
             cfg,
             metrics: None,
+            mempool: None,
+            node: None,
+            utxo: None,
         }
     }
 
@@ -119,7 +129,25 @@ impl<'a> Esplora<'a> {
             store,
             cfg,
             metrics: Some(metrics),
+            mempool: None,
+            node: None,
+            utxo: None,
         }
+    }
+
+    pub fn with_mempool(mut self, mempool: Option<&'a Mempool>) -> Self {
+        self.mempool = mempool;
+        self
+    }
+
+    pub fn with_node(mut self, node: Option<&'a NodeClient>) -> Self {
+        self.node = node;
+        self
+    }
+
+    pub fn with_utxo(mut self, utxo: Option<&'a dyn PrevoutLookup>) -> Self {
+        self.utxo = utxo;
+        self
     }
 
     fn note_address_not_found(&self) {
@@ -141,13 +169,21 @@ impl<'a> Esplora<'a> {
             return Ok(None);
         }
         let sh = store::parse_hex32(&segment.to_ascii_lowercase())?;
-        match self.store.resolve_scripthash(&sh)? {
-            Some((_st, address_hash)) => Ok(Some(ResolvedTarget::Known {
+        if let Some((_st, address_hash)) = self.store.resolve_scripthash(&sh)? {
+            return Ok(Some(ResolvedTarget::Known {
                 address_hash,
                 is_scripthash: true,
-            })),
-            None => Ok(Some(ResolvedTarget::UnusedScripthash)),
+            }));
         }
+        if let Some(mp) = self.mempool {
+            if let Some((_st, address_hash)) = mp.resolve_scripthash(&sh) {
+                return Ok(Some(ResolvedTarget::Known {
+                    address_hash,
+                    is_scripthash: true,
+                }));
+            }
+        }
+        Ok(Some(ResolvedTarget::UnusedScripthash))
     }
 
     /// Resolve an `/address/:addr` segment (address string, or 64-hex scripthash
@@ -387,12 +423,24 @@ impl<'a> Esplora<'a> {
         } else {
             "address"
         };
+        let mp_stats = self
+            .mempool
+            .map(|mp| mp.address_stats(&address_hash))
+            .unwrap_or_default();
+        let mp_json = json!({
+            "funded_txo_count": mp_stats.funded_txo_count,
+            "funded_txo_sum": mp_stats.funded_txo_sum,
+            "spent_txo_count": mp_stats.spent_txo_count,
+            "spent_txo_sum": mp_stats.spent_txo_sum,
+            "tx_count": mp_stats.tx_count,
+        });
         if let Some(s) = stats {
             let tx_count = match self.store.address_tx_count(&address_hash) {
                 Ok(c) => c,
                 Err(e) => return Response::from_store_error(e),
             };
-            if s.funded_count == 0 && s.spent_count == 0 && tx_count == 0 {
+            if s.funded_count == 0 && s.spent_count == 0 && tx_count == 0 && mp_stats.tx_count == 0
+            {
                 self.note_address_not_found();
             }
             Response::ok(json!({
@@ -404,17 +452,23 @@ impl<'a> Esplora<'a> {
                     "spent_txo_sum": s.spent_sum,
                     "tx_count": tx_count,
                 },
-                "mempool_stats": {
+                "mempool_stats": mp_json,
+            }))
+        } else {
+            if mp_stats.tx_count == 0 {
+                self.note_address_not_found();
+            }
+            Response::ok(json!({
+                key: label,
+                "chain_stats": {
                     "funded_txo_count": 0,
                     "funded_txo_sum": 0,
                     "spent_txo_count": 0,
                     "spent_txo_sum": 0,
                     "tx_count": 0,
                 },
+                "mempool_stats": mp_json,
             }))
-        } else {
-            self.note_address_not_found();
-            Response::ok(empty_stats_json(label, is_scripthash))
         }
     }
 
@@ -447,40 +501,105 @@ impl<'a> Esplora<'a> {
             Ok(r) => r,
             Err(e) => return Response::from_store_error(e),
         };
-        let out: Vec<Value> = rows
+        let mut out: Vec<Value> = Vec::with_capacity(rows.len());
+        for u in &rows {
+            if let Some(mp) = self.mempool {
+                if let Ok(txid_wire) = store::parse_hex32(&u.txid) {
+                    if mp.outpoint_spend(&txid_wire, u.output_index).is_some() {
+                        continue;
+                    }
+                }
+            }
+            let block_hash = store::reverse_hex(&u.block_hash).unwrap_or_default();
+            out.push(json!({
+                "txid": store::reverse_hex(&u.txid).unwrap_or_else(|_| u.txid.clone()),
+                "vout": u.output_index,
+                "status": {
+                    "confirmed": true,
+                    "block_height": u.height,
+                    "block_hash": block_hash,
+                    "block_time": u.block_time,
+                },
+                "value": u.value_sat,
+            }));
+        }
+        if let Some(mp) = self.mempool {
+            for mu in mp.address_unspent_outputs(&address_hash) {
+                if out.len() >= limit as usize {
+                    break;
+                }
+                out.push(json!({
+                    "txid": display_hex(&mu.txid),
+                    "vout": mu.vout,
+                    "status": { "confirmed": false },
+                    "value": mu.value_sat,
+                }));
+            }
+        }
+        Response::ok(json!(out))
+    }
+
+    /// `GET /address/:addr/txs/mempool` → unconfirmed transactions touching `addr`.
+    pub fn address_txs_mempool(&self, segment: &str) -> Response {
+        let target = match self.resolve_address_seg(segment) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Response::bad_request("invalid address or scripthash"),
+            Err(e) => return Response::from_store_error(e),
+        };
+        self.mempool_txs_response(target)
+    }
+
+    /// `GET /scripthash/:hash/txs/mempool` → unconfirmed transactions touching `hash`.
+    pub fn scripthash_txs_mempool(&self, segment: &str) -> Response {
+        let target = match self.resolve_scripthash_seg(segment) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Response::bad_request("invalid scripthash"),
+            Err(e) => return Response::from_store_error(e),
+        };
+        self.mempool_txs_response(target)
+    }
+
+    fn mempool_txs_response(&self, target: ResolvedTarget) -> Response {
+        let address_hash = match target {
+            ResolvedTarget::Known { address_hash, .. } => address_hash,
+            ResolvedTarget::UnusedScripthash => return Response::ok(json!([])),
+        };
+        let Some(mp) = self.mempool else {
+            return Response::ok(json!([]));
+        };
+        let net = self.network();
+        let out: Vec<Value> = mp
+            .address_txs(&address_hash)
             .iter()
-            .map(|u| {
-                let block_hash = store::reverse_hex(&u.block_hash).unwrap_or_default();
-                json!({
-                    "txid": store::reverse_hex(&u.txid).unwrap_or_else(|_| u.txid.clone()),
-                    "vout": u.output_index,
-                    "status": {
-                        "confirmed": true,
-                        "block_height": u.height,
-                        "block_hash": block_hash,
-                        "block_time": u.block_time,
-                    },
-                    "value": u.value_sat,
-                })
-            })
+            .map(|tx| render_mempool_tx_value(net, tx))
             .collect();
         Response::ok(json!(out))
     }
 
-    /// `GET /address/:addr/txs` or `/address/:addr/txs/chain[/:last_seen_txid]` →
-    /// up to 25 full transaction objects ordered newest block first.
+    /// `GET /address/:addr/txs` (prepends unconfirmed txs when `include_mempool` and `last_seen_txid.is_none()`)
+    /// or `/address/:addr/txs/chain[/:last_seen_txid]`.
     pub fn address_txs(
         &self,
         segment: &str,
         last_seen_txid: Option<&str>,
         limit: u32,
     ) -> Response {
+        self.address_txs_opts(segment, last_seen_txid, limit, last_seen_txid.is_none())
+    }
+
+    pub fn address_txs_opts(
+        &self,
+        segment: &str,
+        last_seen_txid: Option<&str>,
+        limit: u32,
+        include_mempool: bool,
+    ) -> Response {
         let target = match self.resolve_address_seg(segment) {
             Ok(Some(t)) => t,
             Ok(None) => return Response::bad_request("invalid address or scripthash"),
             Err(e) => return Response::from_store_error(e),
         };
-        self.txs_response(target, last_seen_txid, limit)
+        self.txs_response(target, last_seen_txid, limit, include_mempool)
     }
 
     /// `GET /scripthash/:hash/txs` or `/scripthash/:hash/txs/chain[/:last_seen_txid]`.
@@ -490,12 +609,22 @@ impl<'a> Esplora<'a> {
         last_seen_txid: Option<&str>,
         limit: u32,
     ) -> Response {
+        self.scripthash_txs_opts(segment, last_seen_txid, limit, last_seen_txid.is_none())
+    }
+
+    pub fn scripthash_txs_opts(
+        &self,
+        segment: &str,
+        last_seen_txid: Option<&str>,
+        limit: u32,
+        include_mempool: bool,
+    ) -> Response {
         let target = match self.resolve_scripthash_seg(segment) {
             Ok(Some(t)) => t,
             Ok(None) => return Response::bad_request("invalid scripthash"),
             Err(e) => return Response::from_store_error(e),
         };
-        self.txs_response(target, last_seen_txid, limit)
+        self.txs_response(target, last_seen_txid, limit, include_mempool)
     }
 
     fn txs_response(
@@ -503,6 +632,7 @@ impl<'a> Esplora<'a> {
         target: ResolvedTarget,
         last_seen_txid: Option<&str>,
         limit: u32,
+        include_mempool: bool,
     ) -> Response {
         let cursor = if let Some(txid_str) = last_seen_txid {
             let Some(wire) = parse_display_hash32(txid_str) else {
@@ -520,6 +650,15 @@ impl<'a> Esplora<'a> {
             ResolvedTarget::Known { address_hash, .. } => address_hash,
             ResolvedTarget::UnusedScripthash => return Response::ok(json!([])),
         };
+        let mut out = Vec::new();
+        if include_mempool && cursor.is_none() {
+            if let Some(mp) = self.mempool {
+                let net = self.network();
+                for mtx in mp.address_txs(&address_hash) {
+                    out.push(render_mempool_tx_value(net, &mtx));
+                }
+            }
+        }
         let page_limit = limit.min(CHAIN_TXS_PER_PAGE);
         let positions = match self
             .store
@@ -528,7 +667,7 @@ impl<'a> Esplora<'a> {
             Ok(p) => p,
             Err(e) => return Response::from_store_error(e),
         };
-        let mut out = Vec::with_capacity(positions.len());
+        out.reserve(positions.len());
         // Cache block headers encountered on this page so txs in the same block
         // don't re-query `blocks`.
         let mut block_cache = std::collections::BTreeMap::<u32, (String, u32)>::new();
@@ -553,14 +692,22 @@ impl<'a> Esplora<'a> {
         Response::ok(json!(out))
     }
 
-    /// `GET /tx/:txid` → full transaction detail with `vin`/`vout` and `status`.
+    /// `GET /tx/:txid` → full transaction detail with `vin`/`vout` and `status`
+    /// (serves unconfirmed mempool transactions when not yet confirmed on chain).
     pub fn tx(&self, txid_display: &str) -> Response {
         let Some(wire) = parse_display_hash32(txid_display) else {
             return Response::bad_request("malformed txid");
         };
         let tx = match self.store.tx(&wire) {
             Ok(Some(t)) => t,
-            Ok(None) => return Response::not_found("transaction not found"),
+            Ok(None) => {
+                if let Some(mp) = self.mempool {
+                    if let Some(mtx) = mp.get_tx(&wire) {
+                        return Response::ok(render_mempool_tx_value(self.network(), &mtx));
+                    }
+                }
+                return Response::not_found("transaction not found");
+            }
             Err(e) => return Response::from_store_error(e),
         };
         let (block_hash, block_time) = self.block_status_fields(tx.height);
@@ -568,6 +715,120 @@ impl<'a> Esplora<'a> {
             Ok(v) => Response::ok(v),
             Err(e) => Response::from_store_error(e),
         }
+    }
+
+    /// `GET /tx/:txid/hex` → raw transaction hex (`text/plain`).
+    pub fn tx_hex(&self, txid_display: &str) -> Response {
+        let Some(wire) = parse_display_hash32(txid_display) else {
+            return Response::bad_request("malformed txid");
+        };
+        if let Some(mp) = self.mempool {
+            if let Some(mtx) = mp.get_tx(&wire) {
+                return Response::ok_text(store::to_hex(&mtx.raw));
+            }
+        }
+        let Some(node) = self.node else {
+            return Response::not_found("transaction raw hex unavailable (no node RPC configured)");
+        };
+        match node.get_raw_transaction(&bidx_core::Hash32(wire)) {
+            Ok(raw) => Response::ok_text(store::to_hex(&raw)),
+            Err(bidx_live::RpcError::Rpc { code: -5, .. }) => {
+                Response::not_found("transaction not found")
+            }
+            Err(e) => Response::server_error(&e.to_string()),
+        }
+    }
+
+    /// `POST /tx` → broadcast a hex-encoded raw transaction via Bitcoin Core RPC
+    /// and return its display-order txid as `text/plain`. If `mempool` and `utxo`
+    /// are attached, optimistically admits the transaction into the mempool immediately.
+    pub fn post_tx(&self, raw_hex_body: &str) -> Response {
+        let trimmed = raw_hex_body.trim();
+        if trimmed.is_empty() || trimmed.len() % 2 != 0 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Response::bad_request("invalid raw transaction hex");
+        }
+        let Ok(raw_bytes) = store::hex_to_bytes(trimmed) else {
+            return Response::bad_request("invalid raw transaction hex"); // coverage-exempt — guarded by even-len + is_ascii_hexdigit above
+        };
+        let Some(node) = self.node else {
+            return Response::server_error("broadcast unavailable: no Bitcoin Core RPC configured");
+        };
+        match node.send_raw_transaction(trimmed) {
+            Ok(txid_disp) => {
+                if let (Some(mp), Some(utxo)) = (self.mempool, self.utxo) {
+                    let _ = mp.insert_raw_tx(&raw_bytes, utxo);
+                }
+                Response::ok_text(txid_disp)
+            }
+            Err(bidx_live::RpcError::Rpc { message, .. }) => Response::bad_request(&message),
+            Err(e) => Response::server_error(&e.to_string()),
+        }
+    }
+
+    /// `GET /mempool` → `{ count, vsize, total_fee, fee_histogram }`.
+    pub fn mempool_info(&self) -> Response {
+        let info = self.mempool.map(|mp| mp.info()).unwrap_or(bidx_live::MempoolInfo {
+            count: 0,
+            vsize: 0,
+            total_fee: 0,
+            fee_histogram: Vec::new(),
+        });
+        let hist: Vec<Value> = info
+            .fee_histogram
+            .into_iter()
+            .map(|(rate, vs)| json!([rate, vs]))
+            .collect();
+        Response::ok(json!({
+            "count": info.count,
+            "vsize": info.vsize,
+            "total_fee": info.total_fee,
+            "fee_histogram": hist,
+        }))
+    }
+
+    /// `GET /mempool/txids` → JSON array of unconfirmed display-order txids.
+    pub fn mempool_txids(&self) -> Response {
+        let txids: Vec<String> = self
+            .mempool
+            .map(|mp| mp.txids().into_iter().map(|t| display_hex(&t)).collect())
+            .unwrap_or_default();
+        Response::ok(json!(txids))
+    }
+
+    /// `GET /mempool/recent` → up to 10 most recent mempool transactions.
+    pub fn mempool_recent(&self) -> Response {
+        let recent: Vec<Value> = self
+            .mempool
+            .map(|mp| {
+                mp.recent_txs()
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "txid": display_hex(&r.txid),
+                            "fee": r.fee,
+                            "vsize": r.vsize,
+                            "value": r.value,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Response::ok(json!(recent))
+    }
+
+    /// `GET /fee-estimates` → `{ "1": sat_vb, ..., "1008": sat_vb }`.
+    pub fn fee_estimates(&self) -> Response {
+        let mut obj = serde_json::Map::with_capacity(FEE_TARGETS.len());
+        if let Some(mp) = self.mempool {
+            for (target, rate) in mp.fee_estimates_map() {
+                obj.insert(target.to_string(), json!(rate));
+            }
+        } else {
+            for &target in FEE_TARGETS {
+                obj.insert(target.to_string(), json!(MIN_RELAY_FEE_SAT_VB));
+            }
+        }
+        Response::ok(Value::Object(obj))
     }
 
     /// `GET /tx/:txid/status` → confirmation status of a transaction.
@@ -662,7 +923,27 @@ impl<'a> Esplora<'a> {
         };
         let tx = match self.store.tx(&wire) {
             Ok(Some(t)) => t,
-            Ok(None) => return Response::not_found("transaction not found"),
+            Ok(None) => {
+                if let Some(mp) = self.mempool {
+                    if let Some(mtx) = mp.get_tx(&wire) {
+                        let mut out = Vec::with_capacity(mtx.outputs.len());
+                        for o in &mtx.outputs {
+                            if let Some(ms) = mp.outpoint_spend(&wire, o.vout) {
+                                out.push(json!({
+                                    "spent": true,
+                                    "txid": display_hex(&ms.spending_txid),
+                                    "vin": ms.spending_vin,
+                                    "status": { "confirmed": false },
+                                }));
+                            } else {
+                                out.push(json!({ "spent": false }));
+                            }
+                        }
+                        return Response::ok(json!(out));
+                    }
+                }
+                return Response::not_found("transaction not found");
+            }
             Err(e) => return Response::from_store_error(e),
         };
         let spends = match self.store.tx_outspends(&wire) {
@@ -686,6 +967,13 @@ impl<'a> Esplora<'a> {
                         "block_hash": store::reverse_hex(&s.block_hash).unwrap_or_default(),
                         "block_time": s.block_time,
                     },
+                }));
+            } else if let Some(ms) = self.mempool.and_then(|mp| mp.outpoint_spend(&wire, vout)) {
+                out.push(json!({
+                    "spent": true,
+                    "txid": display_hex(&ms.spending_txid),
+                    "vin": ms.spending_vin,
+                    "status": { "confirmed": false },
                 }));
             } else {
                 out.push(json!({ "spent": false }));
@@ -711,6 +999,94 @@ impl<'a> Esplora<'a> {
 fn parse_display_hash32(display_hex: &str) -> Option<[u8; 32]> {
     let wire = store::reverse_hex(display_hex).ok()?;
     store::parse_hex32(&wire).ok()
+}
+
+fn display_hex(wire: &[u8; 32]) -> String {
+    let mut rev = *wire;
+    rev.reverse();
+    store::to_hex(&rev)
+}
+
+fn render_mempool_tx_value(net: bidx_core::Network, tx: &MempoolTx) -> Value {
+    let vin: Vec<Value> = tx
+        .inputs
+        .iter()
+        .map(|i| {
+            let prevout = if i.is_coinbase {
+                Value::Null
+            } else if let Some(p) = &i.prevout {
+                render_txout_bytes(net, p.script_type, &p.address_hash, None, p.value_sat)
+            } else {
+                Value::Null
+            };
+            json!({
+                "txid": display_hex(&i.prev_txid),
+                "vout": i.prev_vout,
+                "prevout": prevout,
+                "scriptsig": "",
+                "scriptsig_asm": "",
+                "is_coinbase": i.is_coinbase,
+                "sequence": i.sequence,
+            })
+        })
+        .collect();
+
+    let vout: Vec<Value> = tx
+        .outputs
+        .iter()
+        .map(|o| {
+            render_txout_bytes(
+                net,
+                o.script_type,
+                &o.address_hash,
+                Some(&o.script_pubkey),
+                o.value_sat,
+            )
+        })
+        .collect();
+
+    json!({
+        "txid": display_hex(&tx.txid),
+        "version": tx.version,
+        "locktime": tx.locktime,
+        "vin": vin,
+        "vout": vout,
+        "size": tx.size,
+        "weight": tx.weight,
+        "fee": tx.fee,
+        "status": {
+            "confirmed": false,
+        },
+    })
+}
+
+fn render_txout_bytes(
+    net: bidx_core::Network,
+    script_type: u8,
+    address_hash: &[u8; 32],
+    raw_spk: Option<&[u8]>,
+    value_sat: u64,
+) -> Value {
+    let spk_hex = match raw_spk {
+        Some(raw) => store::to_hex(raw),
+        None => address::script_pubkey(script_type, address_hash)
+            .map(|b| store::to_hex(&b))
+            .unwrap_or_default(),
+    };
+    let spk_asm = address::script_pubkey_asm(script_type, address_hash);
+    let addr = address::render_address(net, script_type, address_hash);
+    let mut obj = serde_json::Map::with_capacity(5);
+    obj.insert("scriptpubkey".into(), Value::String(spk_hex));
+    obj.insert("scriptpubkey_asm".into(), Value::String(spk_asm));
+    obj.insert(
+        "scriptpubkey_type".into(),
+        Value::String(address::esplora_script_type(script_type).to_string()),
+    );
+    if let Some(a) = addr {
+        obj.insert("scriptpubkey_address".into(), Value::String(a));
+    }
+    obj.insert("value".into(), json!(value_sat));
+    Value::Object(obj)
 }
 
 fn empty_stats_json(label: &str, is_scripthash: bool) -> Value {

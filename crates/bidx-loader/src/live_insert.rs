@@ -20,46 +20,54 @@
 //! becomes visible only after the block's transactions and derived indexes are
 //! committed.
 
+use crate::driver::{NativeHttpDriver, SharedTransport};
 use crate::rowbinary as rb;
 use crate::{ChConfig, LoadError};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 
 /// Default per-table `RowBinary` buffer threshold (`8 MiB`) before a bulk
-/// `--direct-clickhouse` pipe flushes to `clickhouse-client` stdin.
+/// `--direct-clickhouse` pipe flushes to ClickHouse.
 pub const BULK_PIPE_FLUSH_BYTES: usize = 8 << 20;
 
-/// A single `INSERT ... FORMAT RowBinary` sink to one ClickHouse table.
-///
-/// In bulk mode (`commit_on_flush == false`), a single long-lived
-/// `clickhouse-client` child is kept open across writes until [`Pipe::finish`].
-/// In live per-block mode (`commit_on_flush == true`), each [`Pipe::flush`]
-/// spawns, writes, closes `stdin` (EOF), and waits for `clickhouse-client` to
-/// commit so the block's rows and materialized views are immediately visible to
-/// readers.
+enum PipeBackend {
+    /// Pure-Rust pooled HTTP `RowBinary` sink (zero subprocesses).
+    Transport {
+        transport: SharedTransport,
+        sql: String,
+    },
+    /// Legacy `clickhouse-client` stdin pipe when an explicit client binary is given.
+    Cli {
+        client: PathBuf,
+        args: Vec<String>,
+        commit_on_flush: bool,
+        child: Option<Child>,
+        stdin: Option<ChildStdin>,
+    },
+}
+
 struct Pipe {
-    client: PathBuf,
-    args: Vec<String>,
+    backend: PipeBackend,
     table: &'static str,
-    commit_on_flush: bool,
-    child: Option<Child>,
-    /// `Option` so `finish` can drop the stdin handle before calling
-    /// `wait`, while `Drop` still reaps any un-waited child on an early error.
-    stdin: Option<ChildStdin>,
-    /// Rows buffered prior to writing to `stdin` on `flush`.
+    /// Rows buffered prior to flushing to ClickHouse.
     buf: Vec<u8>,
 }
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        // Close stdin first so an un-reaped child sees EOF, then kill + wait
-        // so failed `open_with_flush_threshold` or `finish` calls never leak
-        // zombie `clickhouse-client` processes.
-        let _ = self.stdin.take();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let PipeBackend::Cli {
+            ref mut stdin,
+            ref mut child,
+            ..
+        } = self.backend
+        {
+            let _ = stdin.take();
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
     }
 }
@@ -67,17 +75,31 @@ impl Drop for Pipe {
 impl Pipe {
     fn new(
         client: &PathBuf,
+        transport: Option<&SharedTransport>,
         cfg: &ChConfig,
         table: &'static str,
         cols: &str,
         buf_cap: usize,
         commit_on_flush: bool,
     ) -> Result<Self, LoadError> {
-        let mut args = cfg.client_args();
-        args.push(format!(
-            "--query=INSERT INTO {db}.{table} ({cols}) FORMAT RowBinary",
+        let sql = format!(
+            "INSERT INTO {db}.{table} ({cols}) FORMAT RowBinary",
             db = cfg.database,
-        ));
+        );
+        if client.as_os_str().is_empty() {
+            let tr = match transport {
+                Some(t) => Arc::clone(t),
+                None => Arc::new(NativeHttpDriver::new(cfg)?) as SharedTransport,
+            };
+            return Ok(Pipe {
+                backend: PipeBackend::Transport { transport: tr, sql },
+                table,
+                buf: Vec::with_capacity(buf_cap),
+            });
+        }
+
+        let mut args = cfg.client_args();
+        args.push(format!("--query={sql}"));
         let (child, stdin) = if commit_on_flush {
             (None, None)
         } else {
@@ -85,12 +107,14 @@ impl Pipe {
             (Some(c), Some(s))
         };
         Ok(Pipe {
-            client: client.clone(),
-            args,
+            backend: PipeBackend::Cli {
+                client: client.clone(),
+                args,
+                commit_on_flush,
+                child,
+                stdin,
+            },
             table,
-            commit_on_flush,
-            child,
-            stdin,
             buf: Vec::with_capacity(buf_cap),
         })
     }
@@ -108,8 +132,6 @@ impl Pipe {
             .spawn()?;
         // coverage-exempt — unreachable: the child is spawned with
         // `Stdio::piped()` for stdin, so `take()` always yields `Some`.
-        // Kept as a defensive `ok_or_else` rather than `.unwrap()` (no
-        // panics in production paths).
         let Some(stdin) = child.stdin.take() else {
             return Err(LoadError::Client(format!(
                 "could not open stdin for table {table}"
@@ -140,24 +162,41 @@ impl Pipe {
         if self.buf.is_empty() {
             return Ok(());
         }
-        if self.commit_on_flush {
-            let (child, mut stdin) = Self::spawn_process(&self.client, &self.args, self.table)?;
-            let write_res = stdin
-                .write_all(&self.buf)
-                .map_err(|e| LoadError::Client(format!("write to {} failed: {e}", self.table)));
-            drop(stdin);
-            self.buf.clear();
-            let reap_res = Self::reap_child(child, self.table);
-            write_res?;
-            return reap_res;
+        match &mut self.backend {
+            PipeBackend::Transport { transport, sql } => {
+                let res = transport
+                    .insert_bytes(sql, &self.buf)
+                    .map_err(|e| LoadError::Client(format!("insert into {} failed: {e}", self.table)));
+                self.buf.clear();
+                res
+            }
+            PipeBackend::Cli {
+                client,
+                args,
+                commit_on_flush,
+                stdin,
+                ..
+            } => {
+                if *commit_on_flush {
+                    let (child, mut pipe_in) = Self::spawn_process(client, args, self.table)?;
+                    let write_res = pipe_in
+                        .write_all(&self.buf)
+                        .map_err(|e| LoadError::Client(format!("write to {} failed: {e}", self.table)));
+                    drop(pipe_in);
+                    self.buf.clear();
+                    let reap_res = Self::reap_child(child, self.table);
+                    write_res?;
+                    return reap_res;
+                }
+                if let Some(pipe_in) = stdin.as_mut() {
+                    pipe_in
+                        .write_all(&self.buf)
+                        .map_err(|e| LoadError::Client(format!("write to {} failed: {e}", self.table)))?;
+                }
+                self.buf.clear();
+                Ok(())
+            }
         }
-        if let Some(stdin) = self.stdin.as_mut() {
-            stdin
-                .write_all(&self.buf)
-                .map_err(|e| LoadError::Client(format!("write to {} failed: {e}", self.table)))?;
-        }
-        self.buf.clear();
-        Ok(())
     }
 
     #[inline]
@@ -171,10 +210,16 @@ impl Pipe {
     /// Flush, close stdin (EOF ends the insert), and reap any open child.
     fn finish(mut self) -> Result<(), LoadError> {
         self.flush()?;
-        // Drop the stdin handle so any bulk-mode client sees EOF and finishes.
-        drop(self.stdin.take());
-        if let Some(child) = self.child.take() {
-            Self::reap_child(child, self.table)?;
+        if let PipeBackend::Cli {
+            ref mut stdin,
+            ref mut child,
+            ..
+        } = self.backend
+        {
+            drop(stdin.take());
+            if let Some(c) = child.take() {
+                Self::reap_child(c, self.table)?;
+            }
         }
         Ok(())
     }
@@ -196,10 +241,19 @@ pub struct LiveChWriter {
 
 impl LiveChWriter {
     /// Open one `RowBinary` insert pipe per base table (plus `address_prefix`)
-    /// for per-block live mode. `capture_witness` also opens the optional
-    /// `witnesses` pipe.
+    /// for per-block live mode. When `client` is empty, uses the built-in native
+    /// Rust HTTP driver (`NativeHttpDriver`).
     pub fn open(cfg: &ChConfig, client: PathBuf, capture_witness: bool) -> Result<Self, LoadError> {
-        Self::open_inner(cfg, client, capture_witness, true, 0)
+        Self::open_inner(cfg, client, None, capture_witness, true, 0)
+    }
+
+    /// Open `LiveChWriter` directly over a shared [`SharedTransport`] (no subprocesses).
+    pub fn open_transport(
+        cfg: &ChConfig,
+        transport: SharedTransport,
+        capture_witness: bool,
+    ) -> Result<Self, LoadError> {
+        Self::open_inner(cfg, PathBuf::new(), Some(transport), capture_witness, true, 0)
     }
 
     /// Open `RowBinary` insert pipes configured for high-throughput bulk ingest
@@ -221,12 +275,13 @@ impl LiveChWriter {
         capture_witness: bool,
         flush_threshold: usize,
     ) -> Result<Self, LoadError> {
-        Self::open_inner(cfg, client, capture_witness, false, flush_threshold)
+        Self::open_inner(cfg, client, None, capture_witness, false, flush_threshold)
     }
 
     fn open_inner(
         cfg: &ChConfig,
         client: PathBuf,
+        transport: Option<SharedTransport>,
         capture_witness: bool,
         include_address_prefix: bool,
         flush_threshold: usize,
@@ -235,9 +290,19 @@ impl LiveChWriter {
         // readers observe tip updates immediately; bulk mode streams continuously.
         let commit_on_flush = include_address_prefix;
         let cap = flush_threshold.min(BULK_PIPE_FLUSH_BYTES);
+        let shared = if client.as_os_str().is_empty() {
+            Some(match transport {
+                Some(t) => t,
+                None => Arc::new(NativeHttpDriver::new(cfg)?) as SharedTransport,
+            })
+        } else {
+            None
+        };
+        let tr_ref = shared.as_ref();
         let witnesses = if capture_witness {
             Some(Pipe::new(
                 &client,
+                tr_ref,
                 cfg,
                 "witnesses",
                 rb::WITNESSES_COLS,
@@ -250,6 +315,7 @@ impl LiveChWriter {
         let address_prefix = if include_address_prefix {
             Some(Pipe::new(
                 &client,
+                tr_ref,
                 cfg,
                 "address_prefix",
                 rb::ADDRESS_PREFIX_COLS,
@@ -262,15 +328,16 @@ impl LiveChWriter {
         Ok(LiveChWriter {
             blocks: Pipe::new(
                 &client,
+                tr_ref,
                 cfg,
                 "blocks",
                 rb::BLOCKS_COLS,
                 cap.min(1 << 20),
                 commit_on_flush,
             )?,
-            txs: Pipe::new(&client, cfg, "transactions", rb::TXS_COLS, cap, commit_on_flush)?,
-            inputs: Pipe::new(&client, cfg, "inputs", rb::INPUTS_COLS, cap, commit_on_flush)?,
-            outputs: Pipe::new(&client, cfg, "outputs", rb::OUTPUTS_COLS, cap, commit_on_flush)?,
+            txs: Pipe::new(&client, tr_ref, cfg, "transactions", rb::TXS_COLS, cap, commit_on_flush)?,
+            inputs: Pipe::new(&client, tr_ref, cfg, "inputs", rb::INPUTS_COLS, cap, commit_on_flush)?,
+            outputs: Pipe::new(&client, tr_ref, cfg, "outputs", rb::OUTPUTS_COLS, cap, commit_on_flush)?,
             witnesses,
             address_prefix,
             flush_threshold,
@@ -645,6 +712,7 @@ mod tests {
         let cfg = ChConfig {
             host: "ch.example".into(),
             port: 9440,
+            http_port: None,
             user: "reader".into(),
             password: Some("s3cr3t".into()),
             database: "btc".into(),
@@ -703,7 +771,11 @@ mod tests {
         let mut w = LiveChWriter::open_bulk(&ChConfig::default(), path.clone(), false).unwrap();
         // Poll until `blocks.child` has exited (typically <5ms) instead of sleeping 300ms.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while let Some(ref mut c) = w.blocks.child {
+        while let PipeBackend::Cli {
+            child: Some(ref mut c),
+            ..
+        } = w.blocks.backend
+        {
             if c.try_wait().unwrap().is_some() {
                 break;
             }
@@ -788,5 +860,91 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}.{t}.out", client.display()));
         }
         let _ = std::fs::remove_file(&client);
+    }
+
+    struct MemTransport {
+        inserts: parking_lot::Mutex<Vec<(String, Vec<u8>)>>,
+        fail: bool,
+    }
+
+    impl crate::driver::ChTransport for MemTransport {
+        // coverage-exempt — `LiveChWriter` only invokes `insert_bytes`.
+        fn execute(&self, _sql: &str) -> Result<(), LoadError> {
+            Ok(())
+        }
+        // coverage-exempt — `LiveChWriter` only invokes `insert_bytes`.
+        fn query_scalar(&self, _sql: &str) -> Result<String, LoadError> {
+            Ok(String::new())
+        }
+        // coverage-exempt — `LiveChWriter` only invokes `insert_bytes`.
+        fn query_stream(&self, _sql: &str) -> Result<Box<dyn std::io::Read + Send>, LoadError> {
+            Ok(Box::new(std::io::empty()))
+        }
+        fn insert_bytes(&self, sql: &str, payload: &[u8]) -> Result<(), LoadError> {
+            if self.fail {
+                return Err(LoadError::Client("mem transport fail".into()));
+            }
+            self.inserts.lock().push((sql.to_string(), payload.to_vec()));
+            Ok(())
+        }
+        // coverage-exempt — `LiveChWriter` only invokes `insert_bytes`.
+        fn insert_file(&self, _sql: &str, _path: &std::path::Path) -> Result<(), LoadError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_transport_backend_streams_and_surfaces_errors_without_subprocesses() {
+        let mem = Arc::new(MemTransport {
+            inserts: parking_lot::Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let cfg = ChConfig::default();
+        let mut w = LiveChWriter::open_transport(&cfg, mem.clone(), true).unwrap();
+        w.write_block(&sample_block());
+        w.write_tx(&sample_tx());
+        w.write_input(&sample_input());
+        w.write_output(&sample_output());
+        w.write_address_prefix("bc1qtest", 4, &[0x11; 32]);
+        w.write_witness(&bidx_core::WitnessRow {
+            height: 42,
+            tx_index: 0,
+            input_index: 0,
+            item_index: 0,
+            item_len: 1,
+            item_bytes: vec![0x99],
+        });
+        w.flush().unwrap();
+        w.finish().unwrap();
+        let recorded = mem.inserts.lock();
+        assert_eq!(recorded.len(), 6);
+        // Dependency order: transactions -> outputs -> inputs -> witnesses -> address_prefix -> blocks.
+        assert!(recorded[0].0.contains("bitcoin.transactions"));
+        assert!(recorded[5].0.contains("bitcoin.blocks"));
+        drop(recorded);
+
+        // Also test default `PathBuf::new()` opening a `NativeHttpDriver` (no subprocess) and failing on unreachable port.
+        let dead_cfg = ChConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            ..ChConfig::default()
+        };
+        let mut dead_w = LiveChWriter::open(&dead_cfg, PathBuf::new(), false).unwrap();
+        dead_w.write_block(&sample_block());
+        assert!(dead_w.flush().is_err());
+
+        // Failing shared transport surfaces table name in error.
+        let bad_mem = Arc::new(MemTransport {
+            inserts: parking_lot::Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let mut bad_w = LiveChWriter::open_transport(&cfg, bad_mem, false).unwrap();
+        bad_w.write_block(&sample_block());
+        let err = bad_w.flush().unwrap_err();
+        assert!(err.to_string().contains("insert into blocks failed"));
+
+        // Exercise Pipe::new with `client = ""` and `transport = None` directly via Pipe::new fallback.
+        let p = Pipe::new(&PathBuf::new(), None, &dead_cfg, "blocks", rb::BLOCKS_COLS, 64, true).unwrap();
+        assert!(p.finish().is_ok());
     }
 }

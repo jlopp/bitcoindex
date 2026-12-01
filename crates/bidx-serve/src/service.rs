@@ -240,6 +240,9 @@ pub struct Service {
     pub cfg: Arc<Config>,
     pub metrics: Arc<Metrics>,
     pub health: Arc<Health>,
+    pub mempool: Option<Arc<bidx_live::Mempool>>,
+    pub node: Option<Arc<bidx_live::NodeClient>>,
+    pub utxo: Option<Arc<dyn bidx_live::PrevoutLookup>>,
     limiter: Limiter,
     cache: Option<ResponseCache>,
 }
@@ -261,9 +264,58 @@ impl Service {
             cfg,
             metrics,
             health,
+            mempool: None,
+            node: None,
+            utxo: None,
             limiter,
             cache,
         }
+    }
+
+    pub fn with_mempool(mut self, mempool: Option<Arc<bidx_live::Mempool>>) -> Self {
+        self.mempool = mempool;
+        self
+    }
+
+    pub fn with_node(mut self, node: Option<Arc<bidx_live::NodeClient>>) -> Self {
+        self.node = node;
+        self
+    }
+
+    pub fn with_utxo(mut self, utxo: Option<Arc<dyn bidx_live::PrevoutLookup>>) -> Self {
+        self.utxo = utxo;
+        self
+    }
+
+    /// Clear all cached HTTP responses immediately (called when a new block
+    /// arrives or a chain reorg occurs so tip/address/tx queries never serve
+    /// stale cached answers).
+    pub fn invalidate_cache_all(&self) {
+        if let Some(cache) = &self.cache {
+            cache.clear();
+        }
+    }
+
+    /// Evict cached HTTP responses matching any of `prefixes` (called on
+    /// mempool updates for touched `/mempool`, `/fee-estimates`, `/address/...`,
+    /// `/scripthash/...`, and `/tx/...` routes).
+    pub fn invalidate_cache_prefixes(&self, prefixes: &[String]) {
+        if let Some(cache) = &self.cache {
+            cache.invalidate_prefixes(prefixes);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clone_for_test(&self, mempool: Option<Arc<bidx_live::Mempool>>) -> Arc<Service> {
+        Arc::new(
+            Service::new(
+                self.store.clone(),
+                self.cfg.clone(),
+                self.metrics.clone(),
+                self.health.clone(),
+            )
+            .with_mempool(mempool),
+        )
     }
 
     /// Refresh health/metrics from the store (and, if configured, the node).
@@ -345,6 +397,23 @@ impl Service {
         // Everything else is the Esplora REST surface.
         if !self.cfg.esplora_enabled {
             return (HttpResponse::json(404, err_body("esplora disabled")), "ops");
+        }
+        if req.method == "POST" && req.path == "/tx" {
+            let e = Esplora::with_metrics(&self.store, &self.cfg, &self.metrics)
+                .with_mempool(self.mempool.as_deref())
+                .with_node(self.node.as_deref())
+                .with_utxo(self.utxo.as_deref());
+            let r = e.post_tx(&req.body);
+            if r.status == 200 {
+                self.invalidate_cache_prefixes(&[
+                    "/mempool".to_string(),
+                    "/fee-estimates".to_string(),
+                    "/address/".to_string(),
+                    "/scripthash/".to_string(),
+                    "/tx/".to_string(),
+                ]);
+            }
+            return (render_esplora(r), "esplora");
         }
         if req.method != "GET" {
             return (
@@ -466,7 +535,10 @@ impl Service {
     }
 
     fn esplora_route(&self, req: &Request) -> (HttpResponse, Freshness) {
-        let e = Esplora::with_metrics(&self.store, &self.cfg, &self.metrics);
+        let e = Esplora::with_metrics(&self.store, &self.cfg, &self.metrics)
+            .with_mempool(self.mempool.as_deref())
+            .with_node(self.node.as_deref())
+            .with_utxo(self.utxo.as_deref());
         let segs: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
         let limit = req
             .query_param("limit")
@@ -504,22 +576,38 @@ impl Service {
                     Freshness::NoCache,
                 ),
             },
+            ["mempool"] => (e.mempool_info(), Freshness::Tip),
+            ["mempool", "txids"] => (e.mempool_txids(), Freshness::Tip),
+            ["mempool", "recent"] => (e.mempool_recent(), Freshness::Tip),
+            ["fee-estimates"] => (e.fee_estimates(), Freshness::Tip),
             ["address", seg] => (e.address(seg), Freshness::Address),
             ["address", seg, "utxo"] => (e.address_utxo(seg, limit), Freshness::Address),
-            ["address", seg, "txs"] | ["address", seg, "txs", "chain"] => {
-                (e.address_txs(seg, None, txs_limit), Freshness::Address)
+            ["address", seg, "txs"] => {
+                (e.address_txs_opts(seg, None, txs_limit, true), Freshness::Address)
+            }
+            ["address", seg, "txs", "mempool"] => {
+                (e.address_txs_mempool(seg), Freshness::Address)
+            }
+            ["address", seg, "txs", "chain"] => {
+                (e.address_txs_opts(seg, None, txs_limit, false), Freshness::Address)
             }
             ["address", seg, "txs", "chain", last_seen] => (
-                e.address_txs(seg, Some(last_seen), txs_limit),
+                e.address_txs_opts(seg, Some(last_seen), txs_limit, false),
                 Freshness::Address,
             ),
             ["scripthash", seg] => (e.scripthash(seg), Freshness::Address),
             ["scripthash", seg, "utxo"] => (e.scripthash_utxo(seg, limit), Freshness::Address),
-            ["scripthash", seg, "txs"] | ["scripthash", seg, "txs", "chain"] => {
-                (e.scripthash_txs(seg, None, txs_limit), Freshness::Address)
+            ["scripthash", seg, "txs"] => {
+                (e.scripthash_txs_opts(seg, None, txs_limit, true), Freshness::Address)
+            }
+            ["scripthash", seg, "txs", "mempool"] => {
+                (e.scripthash_txs_mempool(seg), Freshness::Address)
+            }
+            ["scripthash", seg, "txs", "chain"] => {
+                (e.scripthash_txs_opts(seg, None, txs_limit, false), Freshness::Address)
             }
             ["scripthash", seg, "txs", "chain", last_seen] => (
-                e.scripthash_txs(seg, Some(last_seen), txs_limit),
+                e.scripthash_txs_opts(seg, Some(last_seen), txs_limit, false),
                 Freshness::Address,
             ),
             ["tx", txid] => {
@@ -527,6 +615,7 @@ impl Service {
                 let f = height_freshness(r.body.get("status").and_then(|s| s.get("block_height")));
                 (r, f)
             }
+            ["tx", txid, "hex"] => (e.tx_hex(txid), Freshness::Tip),
             ["tx", txid, "status"] => (e.tx_status(txid), Freshness::Tip),
             // Outspends change when a previously unspent output is spent.
             ["tx", txid, "outspends"] => (e.tx_outspends(txid), Freshness::Address),
@@ -553,7 +642,10 @@ impl Service {
                 )
             }
         };
-        let el = Electrum::new(&self.store, &self.cfg);
+        let el = Electrum::new(&self.store, &self.cfg)
+            .with_mempool(self.mempool.as_deref())
+            .with_node(self.node.as_deref())
+            .with_utxo(self.utxo.as_deref());
         let id = parsed.get("id").cloned().unwrap_or(serde_json::Value::Null);
         let method = match parsed.get("method").and_then(|m| m.as_str()) {
             Some(m) => m,

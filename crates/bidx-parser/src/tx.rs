@@ -22,6 +22,54 @@ pub enum TxParseError {
     BadValue(u64),
     #[error("invalid segwit marker/flag at tx {tx_index}")]
     BadSegwitFlag { tx_index: u32 },
+    #[error("trailing bytes in standalone tx: consumed {consumed} of {total}")]
+    TrailingBytes { consumed: usize, total: usize },
+}
+
+/// Parsed standalone transaction (for mempool ingestion and broadcast verification).
+#[derive(Debug, Clone)]
+pub struct ParsedTx {
+    pub tx: TxRow,
+    pub inputs: Vec<InputRow>,
+    pub outputs: Vec<OutputRow>,
+    /// Exact raw `scriptPubKey` bytes for each output (needed to compute forward
+    /// `SHA256(scriptPubKey)` Electrum scripthashes even for non-reconstructable scripts).
+    pub output_scripts: Vec<Vec<u8>>,
+}
+
+/// Parse a standalone raw transaction (BIP144 witness or legacy serialization)
+/// and reject trailing garbage bytes.
+pub fn parse_raw_tx(raw: &[u8]) -> Result<ParsedTx, TxParseError> {
+    let mut c = Cursor::new(raw);
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    let mut witnesses = Vec::new();
+    let mut output_scripts = Vec::new();
+    let tx = parse_tx_inner(
+        &mut c,
+        raw,
+        0,
+        0,
+        ParseOptions {
+            capture_witness: false,
+        },
+        &mut inputs,
+        &mut outputs,
+        &mut witnesses,
+        Some(&mut output_scripts),
+    )?;
+    if c.pos() != raw.len() {
+        return Err(TxParseError::TrailingBytes {
+            consumed: c.pos(),
+            total: raw.len(),
+        });
+    }
+    Ok(ParsedTx {
+        tx,
+        inputs,
+        outputs,
+        output_scripts,
+    })
 }
 
 const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
@@ -204,6 +252,23 @@ fn parse_tx<'a>(
     outputs: &mut Vec<OutputRow>,
     witnesses: &mut Vec<bidx_core::WitnessRow>,
 ) -> Result<TxRow, TxParseError> {
+    parse_tx_inner(
+        c, block, height, tx_index, opts, inputs, outputs, witnesses, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_tx_inner<'a>(
+    c: &mut Cursor<'a>,
+    block: &'a [u8],
+    height: u32,
+    tx_index: u32,
+    opts: ParseOptions,
+    inputs: &mut Vec<InputRow>,
+    outputs: &mut Vec<OutputRow>,
+    witnesses: &mut Vec<bidx_core::WitnessRow>,
+    mut out_scripts: Option<&mut Vec<Vec<u8>>>,
+) -> Result<TxRow, TxParseError> {
     let abs_start = c.pos();
     let version = c.read_i32()?;
 
@@ -274,6 +339,9 @@ fn parse_tx<'a>(
         }
         let spk_len = c.read_count()?;
         let spk = c.read_bytes(spk_len as usize)?;
+        if let Some(scripts) = out_scripts.as_deref_mut() {
+            scripts.push(spk.to_vec());
+        }
         let (script_type, address_hash) = bidx_core::classify_script(spk);
         outputs.push(OutputRow {
             height,
@@ -892,5 +960,45 @@ mod tests {
         let hash = dsha256(&payload[..80]);
         let block = parse_block_full(&payload, 1, hash, &header_for(1)).unwrap();
         assert_eq!(block.block_row.weight, (tx.len() * 4 + (80 + 3) * 4) as u32);
+    }
+
+    #[test]
+    fn parse_raw_tx_extracts_scripts_and_rejects_trailing_or_truncated_bytes() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2i32.to_le_bytes());
+        raw.push(1u8); // 1 input
+        raw.extend_from_slice(&[0xCDu8; 32]);
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.push(0u8); // scriptSig len
+        raw.extend_from_slice(&0xffff_fffdu32.to_le_bytes());
+        raw.push(1u8); // 1 output
+        raw.extend_from_slice(&12_345u64.to_le_bytes());
+        let mut spk = vec![0x00, 0x14];
+        spk.extend_from_slice(&[0x55u8; 20]);
+        raw.push(spk.len() as u8);
+        raw.extend_from_slice(&spk);
+        raw.extend_from_slice(&0u32.to_le_bytes()); // locktime
+
+        let parsed = parse_raw_tx(&raw).unwrap();
+        assert_eq!(parsed.tx.txid, *dsha256(&raw).as_bytes());
+        assert_eq!(parsed.inputs.len(), 1);
+        assert_eq!(parsed.inputs[0].prev_txid, [0xCDu8; 32]);
+        assert_eq!(parsed.inputs[0].prev_vout, 3);
+        assert_eq!(parsed.outputs.len(), 1);
+        assert_eq!(parsed.outputs[0].value_sat, 12_345);
+        assert_eq!(parsed.output_scripts, vec![spk]);
+
+        // Trailing byte rejected.
+        let mut trailing = raw.clone();
+        trailing.push(0x99);
+        let err = parse_raw_tx(&trailing).unwrap_err();
+        assert!(
+            matches!(err, TxParseError::TrailingBytes { consumed, total } if consumed == raw.len() && total == trailing.len()),
+            "got {err:?}"
+        );
+        assert!(err.to_string().contains("trailing bytes"));
+
+        // Truncated rejected.
+        assert!(parse_raw_tx(&raw[..10]).is_err());
     }
 }
