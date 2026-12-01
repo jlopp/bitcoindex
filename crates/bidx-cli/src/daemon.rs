@@ -1653,6 +1653,7 @@ mod tests {
                 docker_bin: "/nonexistent/bidx-docker-not-invoked".into(),
                 service: "clickhouse".into(),
                 timeout: Duration::from_millis(50),
+                ..Default::default()
             }),
         };
 
@@ -1710,6 +1711,7 @@ mod tests {
                 docker_bin: "/nonexistent/bidx-docker-xyz".into(),
                 service: "clickhouse".into(),
                 timeout: Duration::from_millis(50),
+                ..Default::default()
             }),
         };
 

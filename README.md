@@ -30,10 +30,10 @@ cargo install --git https://github.com/jlopp/bitcoindex --locked --bin bidx     
 Initializes ClickHouse, bulk-syncs from `blk*.dat`, tracks live blocks + mempool over ZMQ/RPC, handles reorgs, and serves Esplora REST (`:8432`) + Electrum (`:50001`) + Prometheus metrics (`:9101`) in one command:
 
 ```bash
-bidx run --utxo ./utxo-db
+bidx run --utxo ./utxo-db --start-clickhouse
 ```
 
-(`--blocks-dir`, `--cookie`, `--rpc-url`, and ZMQ endpoints are auto-discovered from `~/.bitcoin/bitcoin.conf`.)
+(`--start-clickhouse` launches a tuned local `clickhouse` server or Docker Compose if ClickHouse isn't already running; `--blocks-dir`, `--cookie`, `--rpc-url`, and ZMQ endpoints are auto-discovered from `~/.bitcoin/bitcoin.conf`.)
 
 #### Option B: Maximum-speed bulk load into ClickHouse (`--use-rev-files --direct-clickhouse`)
 Streams enriched blocks in parallel directly from `blk*.dat` + `rev*.dat` into ClickHouse over compressed `RowBinary` with zero RocksDB or Parquet disk I/O, then starts the API server:

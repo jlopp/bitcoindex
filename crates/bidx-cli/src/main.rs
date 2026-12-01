@@ -524,14 +524,21 @@ enum Cmd {
         /// Skip startup pre-flight checks.
         #[arg(long)]
         skip_preflight: bool,
-        /// If ClickHouse is unreachable at startup, bring it up with
-        /// `docker compose up -d <service>` and wait until it answers.
+        /// If ClickHouse is unreachable at startup, launch a local ClickHouse server
+        /// automatically (prefers native `clickhouse` binary on PATH with tuned config;
+        /// falls back to `docker compose up -d <service>`) and wait until it answers.
         #[arg(long)]
         start_clickhouse: bool,
-        /// Compose service to start with `--start-clickhouse` (default `clickhouse`).
+        /// Explicit native `clickhouse` server binary path for `--start-clickhouse`.
+        #[arg(long)]
+        clickhouse_bin: Option<PathBuf>,
+        /// Data & generated-config directory for native `--start-clickhouse`.
+        #[arg(long, default_value = crate::clickhouse::DEFAULT_CLICKHOUSE_DATA_DIR)]
+        clickhouse_data_dir: PathBuf,
+        /// Compose service to start when `--start-clickhouse` uses Docker Compose.
         #[arg(long, default_value = crate::clickhouse::DEFAULT_COMPOSE_SERVICE)]
         clickhouse_service: String,
-        /// Explicit compose file for `--start-clickhouse` (default: discovered in the cwd).
+        /// Explicit compose file for `--start-clickhouse` (forces the Docker Compose backend).
         #[arg(long)]
         clickhouse_compose_file: Option<PathBuf>,
         #[command(flatten)]
@@ -966,6 +973,8 @@ fn run(cli: Cli) -> Result<()> {
             skip_disk_check,
             skip_preflight,
             start_clickhouse,
+            clickhouse_bin,
+            clickhouse_data_dir,
             clickhouse_service,
             clickhouse_compose_file,
             ch,
@@ -990,6 +999,23 @@ fn run(cli: Cli) -> Result<()> {
                     home.as_deref(),
                 )
             });
+            let ch_cfg: bidx_loader::ChConfig = ch.into();
+            let resolved_http_port = bidx_loader::driver::resolve_http_port(
+                ch_cfg.port,
+                ch_cfg.secure,
+                ch_cfg.http_port,
+            );
+            let autostart = start_clickhouse.then(|| clickhouse::StartOptions {
+                clickhouse_bin,
+                data_dir: clickhouse_data_dir,
+                http_port: resolved_http_port,
+                tcp_port: ch_cfg.port,
+                user: ch_cfg.user.clone(),
+                password: ch_cfg.password.clone(),
+                compose_file: clickhouse_compose_file,
+                service: clickhouse_service,
+                ..Default::default()
+            });
             daemon::run_daemon(daemon::DaemonConfig {
                 blocks_dir,
                 utxo_dir: utxo,
@@ -1000,7 +1026,7 @@ fn run(cli: Cli) -> Result<()> {
                     password: rpc_password.or(params.rpc_password),
                 },
                 zmq_endpoint: zmq.or(params.zmq_hashblock),
-                ch: ch.into(),
+                ch: ch_cfg,
                 serve_cfg,
                 network: net,
                 index_profile: index_profile.into(),
@@ -1013,11 +1039,7 @@ fn run(cli: Cli) -> Result<()> {
                 skip_disk_check: skip_disk_check || skip_preflight,
                 mempool_poll_interval: std::time::Duration::from_millis(mempool_poll_ms.max(10)),
                 max_live_ticks: None,
-                clickhouse_autostart: start_clickhouse.then(|| clickhouse::StartOptions {
-                    compose_file: clickhouse_compose_file,
-                    service: clickhouse_service,
-                    ..Default::default()
-                }),
+                clickhouse_autostart: autostart,
             })?;
         }
 
@@ -1278,11 +1300,18 @@ mod tests {
         match c.cmd {
             Cmd::Run {
                 start_clickhouse,
+                clickhouse_bin,
+                clickhouse_data_dir,
                 clickhouse_service,
                 clickhouse_compose_file,
                 ..
             } => {
                 assert!(!start_clickhouse);
+                assert!(clickhouse_bin.is_none());
+                assert_eq!(
+                    clickhouse_data_dir,
+                    std::path::Path::new(crate::clickhouse::DEFAULT_CLICKHOUSE_DATA_DIR)
+                );
                 assert_eq!(clickhouse_service, crate::clickhouse::DEFAULT_COMPOSE_SERVICE);
                 assert!(clickhouse_compose_file.is_none());
             }
@@ -1296,6 +1325,10 @@ mod tests {
             "--utxo",
             "/tmp/z",
             "--start-clickhouse",
+            "--clickhouse-bin",
+            "/usr/bin/clickhouse",
+            "--clickhouse-data-dir",
+            "/var/lib/bidx-ch",
             "--clickhouse-service",
             "ch",
             "--clickhouse-compose-file",
@@ -1304,11 +1337,21 @@ mod tests {
         match c.cmd {
             Cmd::Run {
                 start_clickhouse,
+                clickhouse_bin,
+                clickhouse_data_dir,
                 clickhouse_service,
                 clickhouse_compose_file,
                 ..
             } => {
                 assert!(start_clickhouse);
+                assert_eq!(
+                    clickhouse_bin.as_deref(),
+                    Some(std::path::Path::new("/usr/bin/clickhouse"))
+                );
+                assert_eq!(
+                    clickhouse_data_dir,
+                    std::path::Path::new("/var/lib/bidx-ch")
+                );
                 assert_eq!(clickhouse_service, "ch");
                 assert_eq!(
                     clickhouse_compose_file.as_deref(),

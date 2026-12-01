@@ -99,7 +99,7 @@ in one process.
 
 ```bash
 bidx run --utxo ./utxo-db
-# Auto-start ClickHouse from the repo's compose file first:
+# Or auto-start a native ClickHouse server (falling back to Docker Compose) if not running:
 bidx run --utxo ./utxo-db --start-clickhouse
 ```
 
@@ -111,15 +111,20 @@ bidx run --utxo ./utxo-db --start-clickhouse
 | `--rpc-url <URL>` / `--cookie <PATH>` / `--rpc-user` / `--rpc-password` | auto | Node RPC. |
 | `--zmq <ENDPOINT>` | auto-detected | ZMQ `hashblock` endpoint. |
 | `--index-profile <P>` | `serving` | `serving` or `full` derived-index set. |
-| `--start-clickhouse` | off | If ClickHouse is unreachable at startup, bring it up with `docker compose up -d <service>` and wait until it answers. |
-| `--clickhouse-service <NAME>` | `clickhouse` | Compose service to start with `--start-clickhouse`. |
-| `--clickhouse-compose-file <PATH>` | discovered in cwd | Compose file for `--start-clickhouse` (looks for `docker-compose.yml`/`.yaml`, `compose.yml`/`.yaml`). |
+| `--start-clickhouse` | off | If ClickHouse is unreachable at startup, launch a local server automatically (prefers native `clickhouse` binary on `PATH` with a tuned config; falls back to `docker compose up -d <service>`) and wait until it answers. |
+| `--clickhouse-bin <PATH>` | auto on `PATH` | Explicit native `clickhouse` / `clickhouse-server` binary path for `--start-clickhouse`. |
+| `--clickhouse-data-dir <PATH>` | `./data/clickhouse-native` | Data, config, and log directory for the native `--start-clickhouse` backend. |
+| `--clickhouse-service <NAME>` | `clickhouse` | Compose service to start when `--start-clickhouse` falls back to Docker Compose. |
+| `--clickhouse-compose-file <PATH>` | discovered in cwd | Explicit compose file for `--start-clickhouse` (forces the Docker Compose backend). |
 | `--skip-preflight` | off | Skip the startup pre-flight suite, including the ClickHouse connectivity probe. |
 
 `--start-clickhouse` is opt-in; without it, `bidx run` fails fast with an
 actionable message naming the resolved `http(s)://host:port` when ClickHouse is
-unreachable. It requires the Docker Compose plugin (`docker compose`, not the
-legacy `docker-compose`).
+unreachable. When `clickhouse` (or `clickhouse-server`) is found on `PATH`,
+`bidx run` writes a performance-tuned loopback configuration (`max_open_files =
+262144`, `mark_cache_size = 5 GiB`, `uncompressed_cache_size = 2 GiB`, no heavy
+system telemetry tables) under `--clickhouse-data-dir` and starts the native
+daemon directly in ~200 ms with zero container NAT overhead.
 
 ---
 
