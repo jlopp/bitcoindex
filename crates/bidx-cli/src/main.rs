@@ -88,6 +88,7 @@ impl From<ChArgs> for bidx_loader::ChConfig {
 }
 
 mod bench;
+mod clickhouse;
 mod daemon;
 mod diskguard;
 mod interval_stats;
@@ -523,6 +524,16 @@ enum Cmd {
         /// Skip startup pre-flight checks.
         #[arg(long)]
         skip_preflight: bool,
+        /// If ClickHouse is unreachable at startup, bring it up with
+        /// `docker compose up -d <service>` and wait until it answers.
+        #[arg(long)]
+        start_clickhouse: bool,
+        /// Compose service to start with `--start-clickhouse` (default `clickhouse`).
+        #[arg(long, default_value = crate::clickhouse::DEFAULT_COMPOSE_SERVICE)]
+        clickhouse_service: String,
+        /// Explicit compose file for `--start-clickhouse` (default: discovered in the cwd).
+        #[arg(long)]
+        clickhouse_compose_file: Option<PathBuf>,
         #[command(flatten)]
         ch: ChArgs,
     },
@@ -954,6 +965,9 @@ fn run(cli: Cli) -> Result<()> {
             mempool_poll_ms,
             skip_disk_check,
             skip_preflight,
+            start_clickhouse,
+            clickhouse_service,
+            clickhouse_compose_file,
             ch,
         } => {
             let serve_cfg =
@@ -999,6 +1013,11 @@ fn run(cli: Cli) -> Result<()> {
                 skip_disk_check: skip_disk_check || skip_preflight,
                 mempool_poll_interval: std::time::Duration::from_millis(mempool_poll_ms.max(10)),
                 max_live_ticks: None,
+                clickhouse_autostart: start_clickhouse.then(|| clickhouse::StartOptions {
+                    compose_file: clickhouse_compose_file,
+                    service: clickhouse_service,
+                    ..Default::default()
+                }),
             })?;
         }
 
@@ -1250,6 +1269,54 @@ mod tests {
 
     fn cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).unwrap()
+    }
+
+    #[test]
+    fn run_command_parses_clickhouse_autostart_flags() {
+        // Defaults: auto-start off, service defaults to `clickhouse`.
+        let c = cli(&["bidx", "run", "--utxo", "/tmp/z"]);
+        match c.cmd {
+            Cmd::Run {
+                start_clickhouse,
+                clickhouse_service,
+                clickhouse_compose_file,
+                ..
+            } => {
+                assert!(!start_clickhouse);
+                assert_eq!(clickhouse_service, crate::clickhouse::DEFAULT_COMPOSE_SERVICE);
+                assert!(clickhouse_compose_file.is_none());
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // Explicit values round-trip.
+        let c = cli(&[
+            "bidx",
+            "run",
+            "--utxo",
+            "/tmp/z",
+            "--start-clickhouse",
+            "--clickhouse-service",
+            "ch",
+            "--clickhouse-compose-file",
+            "/etc/bidx/compose.yml",
+        ]);
+        match c.cmd {
+            Cmd::Run {
+                start_clickhouse,
+                clickhouse_service,
+                clickhouse_compose_file,
+                ..
+            } => {
+                assert!(start_clickhouse);
+                assert_eq!(clickhouse_service, "ch");
+                assert_eq!(
+                    clickhouse_compose_file.as_deref(),
+                    Some(std::path::Path::new("/etc/bidx/compose.yml"))
+                );
+            }
+            _ => panic!("expected Run"),
+        }
     }
 
     #[test]

@@ -78,6 +78,9 @@ pub struct DaemonConfig {
     /// Optional bound on live loop iterations (used by deterministic integration
     /// tests; `None` runs until `Shutdown::is_stopping()`).
     pub max_live_ticks: Option<usize>,
+    /// When set, `bidx run` auto-starts a local ClickHouse via `docker compose`
+    /// when it is unreachable at startup (`--start-clickhouse`).
+    pub clickhouse_autostart: Option<crate::clickhouse::StartOptions>,
 }
 
 /// Reconcile ClickHouse's `_bidx_sync_state` and base-table heights against
@@ -256,7 +259,16 @@ where
     }
 
     let loader = ChLoader::new(cfg.ch.clone()).context("init ClickHouse loader")?;
-    if !cfg.skip_preflight {
+    if let Some(opts) = &cfg.clickhouse_autostart {
+        let mut probe = || {
+            loader
+                .check_connectivity()
+                .map_err(|e| format!("{e}"))
+        };
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        crate::clickhouse::ensure_clickhouse(&cwd, &mut probe, opts)
+            .context("auto-start ClickHouse (`--start-clickhouse`)")?;
+    } else if !cfg.skip_preflight {
         crate::preflight::check_clickhouse_connectivity(&loader)?;
     }
     info!(db = %cfg.ch.database, "ensuring ClickHouse schema & _bidx_sync_state");
@@ -1442,6 +1454,7 @@ mod tests {
             skip_disk_check: true,
             mempool_poll_interval: Duration::from_millis(10),
             max_live_ticks: Some(2),
+            clickhouse_autostart: None,
         };
 
         run_daemon_with_clients(
@@ -1536,6 +1549,7 @@ mod tests {
             skip_disk_check: true,
             mempool_poll_interval: Duration::from_millis(10),
             max_live_ticks: Some(1),
+            clickhouse_autostart: None,
         };
 
         run_daemon_with_clients(
@@ -1553,6 +1567,161 @@ mod tests {
             .any(|q| q.contains("SELECT 1")));
         let store = UtxoStore::open_live(&utxo_dir).unwrap();
         assert_eq!(store.tip().unwrap().unwrap().height, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_daemon_autostarts_clickhouse_when_configured_and_already_reachable() {
+        let ch = MiniChServer::start();
+        let dir = temp_dir("autostart");
+        let utxo_dir = dir.join("utxo");
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend_from_slice(&[0x77u8; 20]);
+        let (b0_raw, b0_hash) = build_raw_block(Hash32::ZERO, 0, &p2wpkh);
+        {
+            let store = UtxoStore::open_live(&utxo_dir).unwrap();
+            let hdr = bidx_core::BlockHeader::parse(b0_raw[..80].try_into().unwrap());
+            let mut fb = bidx_parser::parse_block_full(&b0_raw, 0, b0_hash, &hdr).unwrap();
+            store
+                .apply_block_in_place(0, &mut fb.block_row, &mut fb.txs, &mut fb.inputs, &fb.outputs)
+                .unwrap();
+            store
+                .set_tip(&TipState {
+                    height: 0,
+                    hash: b0_hash,
+                })
+                .unwrap();
+        }
+
+        #[derive(Clone)]
+        struct TipNode {
+            b0_hash: Hash32,
+        }
+        impl RpcTransport for TipNode {
+            fn roundtrip(&self, body: &Value) -> Result<Value, bidx_live::RpcError> {
+                let res = match body["method"].as_str().unwrap_or("") {
+                    "getblockcount" => json!(0u32),
+                    "getblockhash" => json!(self.b0_hash.to_hex()),
+                    "getrawmempool" => json!([]),
+                    _ => json!(null),
+                };
+                Ok(json!({ "result": res, "error": null }))
+            }
+        }
+        let node = TipNode { b0_hash };
+
+        let mut serve_cfg = ServeConfig {
+            api_addr: "127.0.0.1:0".into(),
+            metrics_addr: "localhost:0".into(),
+            ..ServeConfig::default()
+        };
+        serve_cfg.clickhouse.host = "127.0.0.1".into();
+        serve_cfg.clickhouse.http_port = ch.port;
+        serve_cfg.electrum_server.tcp_addr = Some("127.0.0.1:0".into());
+
+        let daemon_cfg = DaemonConfig {
+            blocks_dir,
+            utxo_dir: utxo_dir.clone(),
+            rpc: RpcConfig {
+                url: "http://127.0.0.1:8332".into(),
+                cookie_path: None,
+                user: Some("u".into()),
+                password: Some("p".into()),
+            },
+            zmq_endpoint: None,
+            ch: ch.ch_config(),
+            serve_cfg,
+            network: Network::Mainnet,
+            index_profile: IndexProfile::Serving,
+            threads: Some(2),
+            block_cache_mb: Some(16),
+            utxo_cache_mb: Some(8),
+            capture_witness: true,
+            max_reorg_depth: 10,
+            skip_preflight: true,
+            skip_disk_check: true,
+            mempool_poll_interval: Duration::from_millis(10),
+            max_live_ticks: Some(1),
+            // `--start-clickhouse`: ClickHouse is already reachable, so the probe
+            // succeeds and the (deliberately broken) docker binary is never run.
+            clickhouse_autostart: Some(crate::clickhouse::StartOptions {
+                compose_file: Some(dir.join("docker-compose.yml")),
+                docker_bin: "/nonexistent/bidx-docker-not-invoked".into(),
+                service: "clickhouse".into(),
+                timeout: Duration::from_millis(50),
+            }),
+        };
+
+        run_daemon_with_clients(
+            daemon_cfg,
+            |_| Ok(NodeClient::with_transport(Box::new(node.clone()))),
+            None,
+        )
+        .unwrap();
+
+        // The auto-start path still probes connectivity (SELECT 1) before init.
+        assert!(ch.queries.lock().iter().any(|q| q.contains("SELECT 1")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_daemon_autostart_failure_surfaces_cleanly() {
+        let dir = temp_dir("autostart-fail");
+        let daemon_cfg = DaemonConfig {
+            blocks_dir: dir.join("blocks"),
+            utxo_dir: dir.join("utxo"),
+            rpc: RpcConfig {
+                url: "http://127.0.0.1:1".into(),
+                cookie_path: None,
+                user: None,
+                password: None,
+            },
+            zmq_endpoint: None,
+            // Port 1 has nothing listening -> the connectivity probe fails and
+            // the auto-start then tries (and fails) to spawn the docker binary.
+            ch: ChConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                http_port: Some(1),
+                user: "default".into(),
+                password: None,
+                database: "bitcoin".into(),
+                secure: false,
+            },
+            serve_cfg: ServeConfig::default(),
+            network: Network::Mainnet,
+            index_profile: IndexProfile::Serving,
+            threads: Some(1),
+            block_cache_mb: None,
+            utxo_cache_mb: None,
+            capture_witness: false,
+            max_reorg_depth: 10,
+            skip_preflight: true,
+            skip_disk_check: true,
+            mempool_poll_interval: Duration::from_millis(10),
+            max_live_ticks: Some(1),
+            clickhouse_autostart: Some(crate::clickhouse::StartOptions {
+                compose_file: Some(dir.join("docker-compose.yml")),
+                docker_bin: "/nonexistent/bidx-docker-xyz".into(),
+                service: "clickhouse".into(),
+                timeout: Duration::from_millis(50),
+            }),
+        };
+
+        let err = run_daemon_with_clients(
+            daemon_cfg,
+            |_| Err(anyhow::anyhow!("node must not be constructed")),
+            None,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("auto-start ClickHouse"), "got: {msg}");
+        assert!(msg.contains("failed to run"), "got: {msg}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

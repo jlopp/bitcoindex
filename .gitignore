@@ -15,6 +15,9 @@ out/
 *.parquet
 utxo-db/
 
+# Docker Compose stack data (ClickHouse store, Parquet out, UTXO, blocks bind).
+data/
+
 # Benchmark scratch output (default --utxo-dir/--out-dir). These are large:
 # a full-chain run writes ~10 GB of Parquet plus a multi-GB UTXO store.
 bidx-perf/

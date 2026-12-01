@@ -15,6 +15,7 @@ verbose library logs, e.g. `bidx --log bidx=debug parse ...`.
 
 - [`headers`](#headers)
 - [`parse`](#parse)
+- [`run`](#run)
 - [`live`](#live)
 - [`init-db`](#init-db)
 - [`load`](#load)
@@ -86,6 +87,39 @@ Notes:
   parallel. See [architecture.md](architecture.md).
 - When the pre-flight succeeds it also fetches the node's orphaned-block hashes
   and skips them during parse.
+
+---
+
+## run
+
+Unified single-command daemon: initializes the ClickHouse schema, bulk-syncs
+from `blk*.dat` (direct `RowBinary`), then tracks live blocks + mempool over
+ZMQ/RPC, handles reorgs, and serves Esplora REST + Electrum + Prometheus metrics
+in one process.
+
+```bash
+bidx run --utxo ./utxo-db
+# Auto-start ClickHouse from the repo's compose file first:
+bidx run --utxo ./utxo-db --start-clickhouse
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--utxo <PATH>` | *(required)* | RocksDB UTXO store path. |
+| `--config <PATH>` | *(none)* | TOML config for the serving layer (Esplora/Electrum/metrics). |
+| `--blocks-dir <PATH>` | auto from `bitcoin.conf` | Bitcoin Core blocks directory. |
+| `--rpc-url <URL>` / `--cookie <PATH>` / `--rpc-user` / `--rpc-password` | auto | Node RPC. |
+| `--zmq <ENDPOINT>` | auto-detected | ZMQ `hashblock` endpoint. |
+| `--index-profile <P>` | `serving` | `serving` or `full` derived-index set. |
+| `--start-clickhouse` | off | If ClickHouse is unreachable at startup, bring it up with `docker compose up -d <service>` and wait until it answers. |
+| `--clickhouse-service <NAME>` | `clickhouse` | Compose service to start with `--start-clickhouse`. |
+| `--clickhouse-compose-file <PATH>` | discovered in cwd | Compose file for `--start-clickhouse` (looks for `docker-compose.yml`/`.yaml`, `compose.yml`/`.yaml`). |
+| `--skip-preflight` | off | Skip the startup pre-flight suite, including the ClickHouse connectivity probe. |
+
+`--start-clickhouse` is opt-in; without it, `bidx run` fails fast with an
+actionable message naming the resolved `http(s)://host:port` when ClickHouse is
+unreachable. It requires the Docker Compose plugin (`docker compose`, not the
+legacy `docker-compose`).
 
 ---
 
