@@ -1134,10 +1134,27 @@ pub fn drop_materialized_views(db: &str) -> Vec<String> {
 /// `scripthash_map` entry is not the raw MV body: it `SELECT DISTINCT`s, so it
 /// writes one row per distinct script rather than one per output, which is a
 /// large reduction on a full chain.
+/// Height span of one base-table partition (`intDiv(height, 10000)`).
+///
+/// Range-sliced backfills align their boundaries to this so each
+/// `address_history` partition is written by exactly one insert, avoiding
+/// duplicate parts from overlapping slice ranges.
+pub const BASE_PARTITION_BLOCKS: u32 = 10_000;
+
+/// Default height span per sliced `address_history` backfill insert.
+///
+/// Ten base partitions per slice keeps the slice count modest (~9 for
+/// mainnet) while splitting the single giant joined `UNION ALL` tail across
+/// the Wave 1 worker pool.
+pub const ADDRESS_HISTORY_SLICE_BLOCKS: u32 = 100_000;
+
 /// Two-wave `[TRUNCATE TABLE ..., INSERT INTO ...]` backfill plan:
 /// * **Wave 1** populates disjoint derived index tables from the base tables in
 ///   parallel (optionally skipping `utxos_by_address` when streamed directly
 ///   from `UtxoStore` and `scripthash_map` when fused with `address_prefix`).
+///   The single `address_history` group may be expanded into disjoint
+///   height-range inserts by [`address_history_range_inserts`] after the
+///   caller has run its `TRUNCATE` barrier.
 /// * **Wave 2** aggregates `address_stats` **in primary-key order**
 ///   (`optimize_aggregation_in_order = 1`) directly from `address_history`
 ///   (`ORDER BY (address_hash, height, tx_index)`), bounding ClickHouse RAM to
@@ -1211,22 +1228,11 @@ pub fn backfill_derived_index_waves(
     }
 
     // 6. address_history (fund + spend) — single `UNION ALL` insert.
+    // The caller may expand this group into disjoint height-range inserts
+    // after running the leading `TRUNCATE` as a barrier.
     wave1.push(vec![
         format!("TRUNCATE TABLE {db}.address_history"),
-        format!(
-            "INSERT INTO {db}.address_history (address_hash, height, tx_index, txid, value_sat, kind) \
-             SELECT o.address_hash, o.height, o.tx_index, t.txid, toInt64(o.value_sat) AS value_sat, toUInt8(0) AS kind \
-             FROM {db}.outputs AS o \
-             INNER JOIN {db}.transactions AS t ON o.height = t.height AND o.tx_index = t.tx_index \
-             WHERE o.script_type != {SCRIPT_TYPE_OP_RETURN} \
-             UNION ALL \
-             SELECT i.spent_address_hash AS address_hash, i.height, i.tx_index, \
-                    t.txid, toInt64(-i.spent_value_sat) AS value_sat, toUInt8(1) AS kind \
-             FROM {db}.inputs AS i \
-             INNER JOIN {db}.transactions AS t ON i.height = t.height AND i.tx_index = t.tx_index \
-             WHERE i.is_coinbase = 0 AND i.spent_script_type != {SCRIPT_TYPE_OP_RETURN} \
-             SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'"
-        ),
+        address_history_insert(db, None),
     ]);
 
     // 7. utxos_by_address (fund BEFORE spend: CollapsingMergeTree requires +1
@@ -1304,6 +1310,84 @@ pub fn backfill_derived_index_waves(
     ]];
 
     [wave1, wave2]
+}
+
+/// One `address_history` `INSERT ... SELECT` covering an optional
+/// `[lo, hi)` height range.
+///
+/// The base tables are ordered by `(height, tx_index)` and partitioned by
+/// `intDiv(height, 10000)`, so a height predicate prunes whole partitions and
+/// uses the primary-key prefix. `None` reproduces the original full-chain
+/// statement (used by the unsliced fallback and tests).
+fn address_history_insert(db: &str, range: Option<(u32, u32)>) -> String {
+    let (fund_pred, spend_pred, fund_join, spend_join) = match range {
+        Some((lo, hi)) => (
+            format!("o.height >= {lo} AND o.height < {hi} AND "),
+            format!("i.height >= {lo} AND i.height < {hi} AND "),
+            // Repeat the height bound on the joined `transactions` side so
+            // both primary-key prefixes/partitions are pruned.
+            format!(" AND t.height >= {lo} AND t.height < {hi}"),
+            format!(" AND t.height >= {lo} AND t.height < {hi}"),
+        ),
+        None => (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
+    };
+    format!(
+        "INSERT INTO {db}.address_history (address_hash, height, tx_index, txid, value_sat, kind) \
+         SELECT o.address_hash, o.height, o.tx_index, t.txid, toInt64(o.value_sat) AS value_sat, toUInt8(0) AS kind \
+         FROM {db}.outputs AS o \
+         INNER JOIN {db}.transactions AS t ON o.height = t.height AND o.tx_index = t.tx_index{fund_join} \
+         WHERE {fund_pred}o.script_type != {SCRIPT_TYPE_OP_RETURN} \
+         UNION ALL \
+         SELECT i.spent_address_hash AS address_hash, i.height, i.tx_index, \
+                t.txid, toInt64(-i.spent_value_sat) AS value_sat, toUInt8(1) AS kind \
+         FROM {db}.inputs AS i \
+         INNER JOIN {db}.transactions AS t ON i.height = t.height AND i.tx_index = t.tx_index{spend_join} \
+         WHERE {spend_pred}i.is_coinbase = 0 AND i.spent_script_type != {SCRIPT_TYPE_OP_RETURN} \
+         SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'"
+    )
+}
+
+/// Disjoint height-range insert statements for the `address_history` backfill.
+///
+/// The boundaries are aligned up to [`BASE_PARTITION_BLOCKS`] so each target
+/// `address_history` partition (also `intDiv(height, 10000)`) receives rows
+/// from exactly one insert. Returns an empty vector when `max_height == 0`
+/// (nothing loaded) and the single full-chain insert when the range fits in
+/// one slice. `slice_blocks` is clamped to at least one base partition.
+pub fn address_history_range_inserts(
+    db: &str,
+    max_height: u32,
+    slice_blocks: u32,
+) -> Vec<String> {
+    if max_height == 0 {
+        return Vec::new();
+    }
+    let slice = slice_blocks
+        .max(BASE_PARTITION_BLOCKS)
+        .div_ceil(BASE_PARTITION_BLOCKS)
+        * BASE_PARTITION_BLOCKS;
+    let end = max_height.saturating_add(1);
+    let mut starts = Vec::new();
+    let mut lo = 0u32;
+    while lo < end {
+        starts.push(lo);
+        lo = lo.saturating_add(slice);
+    }
+    if starts.len() == 1 {
+        return vec![address_history_insert(db, None)];
+    }
+    starts
+        .into_iter()
+        .map(|lo| {
+            let hi = lo.saturating_add(slice).min(end);
+            address_history_insert(db, Some((lo, hi)))
+        })
+        .collect()
 }
 
 /// Independent `[TRUNCATE TABLE ..., INSERT INTO ...]` statement pairs for all
@@ -2074,6 +2158,65 @@ mod tests {
         assert!(body.contains("SELECT DISTINCT"));
         assert!(body.contains("unhex('76a914')"));
         assert!(body.contains("WHERE script_type IN (2, 3, 4, 5, 6)"));
+    }
+
+    /// Improvement 9: `address_history_range_inserts` must produce disjoint,
+    /// partition-aligned ranges that cover `[0, max_height]` exactly, each
+    /// pruning both the base-table and joined `transactions` sides.
+    #[test]
+    fn address_history_range_inserts_are_disjoint_partition_aligned_and_covering() {
+        // Empty chain: no work.
+        assert!(address_history_range_inserts("db", 0, ADDRESS_HISTORY_SLICE_BLOCKS).is_empty());
+
+        // Tiny chain: one full-chain insert, no range predicates.
+        let one = address_history_range_inserts("db", 5, ADDRESS_HISTORY_SLICE_BLOCKS);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].contains("INSERT INTO db.address_history "));
+        assert!(one[0].contains("UNION ALL"));
+        assert!(!one[0].contains("o.height >="));
+        assert!(!one[0].contains("i.height >="));
+
+        // Mainnet-scale: 100k slices aligned to 10k partitions, last slice
+        // clamped to max_height + 1.
+        let max_height = 840_123u32;
+        let stmts =
+            address_history_range_inserts("db", max_height, ADDRESS_HISTORY_SLICE_BLOCKS);
+        assert_eq!(stmts.len(), 9);
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let lo = idx as u32 * ADDRESS_HISTORY_SLICE_BLOCKS;
+            let hi = ((idx as u32 + 1) * ADDRESS_HISTORY_SLICE_BLOCKS).min(max_height + 1);
+            assert!(stmt.contains(&format!("o.height >= {lo} AND o.height < {hi} AND ")), "{stmt}");
+            assert!(stmt.contains(&format!("i.height >= {lo} AND i.height < {hi} AND ")), "{stmt}");
+            assert!(
+                stmt.contains(&format!(
+                    "ON o.height = t.height AND o.tx_index = t.tx_index AND t.height >= {lo} AND t.height < {hi}"
+                )),
+                "fund join must prune transactions: {stmt}"
+            );
+            assert!(
+                stmt.contains(&format!(
+                    "ON i.height = t.height AND i.tx_index = t.tx_index AND t.height >= {lo} AND t.height < {hi}"
+                )),
+                "spend join must prune transactions: {stmt}"
+            );
+            assert!(stmt.contains("UNION ALL"), "{stmt}");
+            assert_eq!(lo % BASE_PARTITION_BLOCKS, 0, "slice start must be partition aligned");
+            assert!(hi <= max_height + 1);
+        }
+
+        // Sub-partition slice requests are clamped up to one partition.
+        let clamped = address_history_range_inserts("db", 25_000, 1);
+        assert_eq!(clamped.len(), 3);
+        assert!(clamped[0].contains("o.height >= 0 AND o.height < 10000 AND "));
+        assert!(clamped[1].contains("o.height >= 10000 AND o.height < 20000 AND "));
+        assert!(clamped[2].contains("o.height >= 20000 AND o.height < 25001 AND "));
+
+        // Unaligned slice sizes round up to whole partitions.
+        let rounded = address_history_range_inserts("db", 50_000, 12_345);
+        assert_eq!(rounded.len(), 3);
+        assert!(rounded[0].contains("o.height >= 0 AND o.height < 20000 AND "));
+        assert!(rounded[1].contains("o.height >= 20000 AND o.height < 40000 AND "));
+        assert!(rounded[2].contains("o.height >= 40000 AND o.height < 50001 AND "));
     }
 
     #[test]

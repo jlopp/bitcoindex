@@ -605,6 +605,11 @@ impl ChLoader {
     /// left disabled so callers can run independent post-load lanes (live UTXO
     /// export, fused address/scripthash rebuild) concurrently before
     /// [`Self::recreate_materialized_views`].
+    ///
+    /// The `address_history` backfill is split into disjoint height-range
+    /// inserts (Improvement 9) so the single giant joined `UNION ALL` no
+    /// longer serializes the Wave 1 tail. Its `TRUNCATE` runs as a barrier
+    /// before the sliced inserts enter the worker pool.
     pub fn build_derived_indexes(&self, opts: BulkLoadOptions) -> Result<(), LoadError> {
         tracing::info!(?opts, "restoring projections and building derived index tables in parallel");
         let [mut wave1, wave2] = schema::backfill_derived_index_waves(
@@ -613,9 +618,44 @@ impl ChLoader {
             opts.skip_utxos_by_address,
             opts.skip_scripthash_map,
         );
+        let address_history_truncate =
+            format!("TRUNCATE TABLE {}.address_history", self.cfg.database);
+        let address_history_group = wave1
+            .iter()
+            .position(|grp| grp.first() == Some(&address_history_truncate))
+            .map(|idx| wave1.remove(idx));
         let mut stage1 =
             schema::restore_bulk_projection_groups_for_profile(&self.cfg.database, opts.profile);
         stage1.append(&mut wave1);
+
+        if let Some(mut group) = address_history_group {
+            let max_height = self.max_any_base_height()?;
+            let slices = max_height
+                .map(|h| {
+                    schema::address_history_range_inserts(
+                        &self.cfg.database,
+                        h,
+                        schema::ADDRESS_HISTORY_SLICE_BLOCKS,
+                    )
+                })
+                .unwrap_or_default();
+            if slices.len() > 1 {
+                // Barrier: slices must not race the shared TRUNCATE.
+                self.run_query(&group[0])?;
+                tracing::info!(
+                    slices = slices.len(),
+                    max_height,
+                    "sliced address_history Wave 1 backfill"
+                );
+                stage1.extend(slices.into_iter().map(|sql| vec![sql]));
+            } else {
+                // Empty/tiny chain or single slice: keep the original
+                // truncate+insert group atomic in one worker.
+                group.truncate(2);
+                stage1.push(group);
+            }
+        }
+
         let stage1_count = stage1.len();
         let t_wave1 = Instant::now();
         run_parallel(stage1, Self::BACKFILL_CONCURRENCY, |grp| {
@@ -2644,6 +2684,8 @@ mod tests {
     #[test]
     fn build_derived_indexes_leaves_mvs_disabled_until_recreate() {
         let _g = fork_guard();
+        // Empty-chain probe: no base rows, so address_history keeps the
+        // original single insert and the TRUNCATE stays grouped with it.
         let client = logging_client("lane-split", false);
         let loader = loader_with(client.clone());
         let opts = BulkLoadOptions {
@@ -2657,6 +2699,8 @@ mod tests {
         assert!(build_log.contains("INSERT INTO db.address_history "));
         assert!(build_log.contains("INSERT INTO db.address_stats "));
         assert!(!build_log.contains("CREATE MATERIALIZED VIEW"));
+        // Single-insert fallback: no range predicates.
+        assert!(!build_log.contains("o.height >= 0 AND o.height <"));
         // Serving profile omits the full-only analytical objects.
         assert!(!build_log.contains("INSERT INTO db.blocks_by_miner "));
         assert!(!build_log.contains("MATERIALIZE PROJECTION blocks_by_time"));
@@ -2674,6 +2718,94 @@ mod tests {
         assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.inputs_by_prev_output_mv"));
         assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.outputs_by_address_mv"));
         assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.spends_by_address_mv"));
+        let _ = std::fs::remove_file(&client);
+        let _ = std::fs::remove_file(format!("{}.log", client.display()));
+    }
+
+    /// A fake client that reports a populated base chain at `max_height` for
+    /// the derived-wave slicing probe (`greatest(count())` then
+    /// `greatest(max(height))`), while logging every query.
+    fn slicing_client(tag: &str, max_height: u32) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("bidx-slice-ch-{tag}-{}", std::process::id()));
+        let body = format!(
+            "#!/bin/sh\n\
+             q=''\n\
+             for a in \"$@\"; do case \"$a\" in --query=*) q=\"$a\";; esac; done\n\
+             echo \"$q\" >> \"$0.log\"\n\
+             case \"$q\" in\n\
+               *greatest*count*) echo '1' ;;\n\
+               *greatest*max*height*) echo '{max_height}' ;;\n\
+             esac\n\
+             exit 0\n"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "bidx-slice-ch-{tag}-{}-tmp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, body).unwrap();
+        let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&tmp, perms).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        path
+    }
+
+    /// Improvement 9: a populated chain splits `address_history` into
+    /// disjoint range inserts, and the shared `TRUNCATE` executes as a barrier
+    /// before any slice.
+    #[test]
+    fn build_derived_indexes_slices_address_history_by_height_range() {
+        let _g = fork_guard();
+        let client = slicing_client("range", 840_123);
+        let loader = loader_with(client.clone());
+        let opts = BulkLoadOptions {
+            profile: schema::IndexProfile::Serving,
+            skip_utxos_by_address: true,
+            skip_scripthash_map: true,
+        };
+        loader.build_derived_indexes(opts).unwrap();
+        let log = read_log(&client);
+
+        // 9 disjoint slices for heights 0..=840123 at 100k blocks each.
+        // Slices run concurrently, so compare the set of ranges rather than
+        // their log order.
+        let slice_lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("INSERT INTO db.address_history "))
+            .collect();
+        assert_eq!(slice_lines.len(), 9, "expected 9 slices, got {slice_lines:#?}");
+        for idx in 0..9u32 {
+            let lo = idx * schema::ADDRESS_HISTORY_SLICE_BLOCKS;
+            let hi = ((idx + 1) * schema::ADDRESS_HISTORY_SLICE_BLOCKS).min(840_124);
+            let fund = format!("o.height >= {lo} AND o.height < {hi} AND ");
+            let spend = format!("i.height >= {lo} AND i.height < {hi} AND ");
+            let line = slice_lines
+                .iter()
+                .find(|l| l.contains(&fund))
+                .unwrap_or_else(|| panic!("missing fund slice {fund} in {slice_lines:#?}"));
+            assert!(line.contains(&spend), "{line}");
+        }
+        // Barrier: the one TRUNCATE precedes every slice.
+        let truncate_at = log
+            .find("TRUNCATE TABLE db.address_history")
+            .expect("address_history must be truncated");
+        let first_slice_at = log
+            .find("o.height >= 0 AND o.height <")
+            .expect("first slice missing");
+        assert!(
+            truncate_at < first_slice_at,
+            "TRUNCATE must run before sliced inserts"
+        );
+        assert_eq!(
+            log.matches("TRUNCATE TABLE db.address_history").count(),
+            1,
+            "address_history must be truncated exactly once"
+        );
+        // Wave 2 still aggregates from the fully rebuilt table.
+        assert!(log.contains("INSERT INTO db.address_stats "));
+        assert!(log.contains("FROM db.address_history"));
         let _ = std::fs::remove_file(&client);
         let _ = std::fs::remove_file(format!("{}.log", client.display()));
     }
