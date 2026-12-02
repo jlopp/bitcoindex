@@ -331,6 +331,22 @@ struct TrialReport {
     cache_evictions: u64,
     #[serde(default)]
     cache_bypasses: u64,
+    /// Pass-3 enrichment + fee finalization (window engine only).
+    #[serde(default)]
+    enrich_nanos: u64,
+    /// Sparse resolved-slot clear cost (window engine only).
+    #[serde(default)]
+    resolved_clear_nanos: u64,
+    /// Sharded engine: slowest shard parallel-pass wall time.
+    #[serde(default)]
+    shard_max_nanos: u64,
+    /// Sharded engine: sum of shard parallel-pass wall times.
+    #[serde(default)]
+    shard_total_nanos: u64,
+    #[serde(default)]
+    shard_max_inputs: u64,
+    #[serde(default)]
+    shard_total_inputs: u64,
     #[serde(default)]
     apply_windows: u64,
     /// Live UTXOs observed after the final flush/scan. For `flat` this is the
@@ -564,6 +580,12 @@ struct BenchCounters {
     cache_inserts: AtomicU64,
     cache_evictions: AtomicU64,
     cache_bypasses: AtomicU64,
+    enrich_nanos: AtomicU64,
+    resolved_clear_nanos: AtomicU64,
+    shard_max_nanos: AtomicU64,
+    shard_total_nanos: AtomicU64,
+    shard_max_inputs: AtomicU64,
+    shard_total_inputs: AtomicU64,
     apply_windows: AtomicU64,
     sink_wall: AtomicU64,
     utxo_wall: AtomicU64,
@@ -593,6 +615,18 @@ impl BenchCounters {
             .fetch_add(stats.cache_evictions, Ordering::Relaxed);
         self.cache_bypasses
             .fetch_add(stats.cache_bypasses, Ordering::Relaxed);
+        self.enrich_nanos
+            .fetch_add(stats.enrich_nanos, Ordering::Relaxed);
+        self.resolved_clear_nanos
+            .fetch_add(stats.resolved_clear_nanos, Ordering::Relaxed);
+        self.shard_max_nanos
+            .fetch_max(stats.shard_max_nanos, Ordering::Relaxed);
+        self.shard_total_nanos
+            .fetch_add(stats.shard_total_nanos, Ordering::Relaxed);
+        self.shard_max_inputs
+            .fetch_max(stats.shard_max_inputs, Ordering::Relaxed);
+        self.shard_total_inputs
+            .fetch_add(stats.shard_total_inputs, Ordering::Relaxed);
         self.apply_windows.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -841,6 +875,12 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
             cache_inserts: 0,
             cache_evictions: 0,
             cache_bypasses: 0,
+            enrich_nanos: 0,
+            resolved_clear_nanos: 0,
+            shard_max_nanos: 0,
+            shard_total_nanos: 0,
+            shard_max_inputs: 0,
+            shard_total_inputs: 0,
             apply_windows: 0,
             live_utxos: 0,
             utxo_scan_secs: 0.0,
@@ -1297,6 +1337,12 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         cache_inserts: counters.cache_inserts.load(Ordering::Relaxed),
         cache_evictions: counters.cache_evictions.load(Ordering::Relaxed),
         cache_bypasses: counters.cache_bypasses.load(Ordering::Relaxed),
+        enrich_nanos: counters.enrich_nanos.load(Ordering::Relaxed),
+        resolved_clear_nanos: counters.resolved_clear_nanos.load(Ordering::Relaxed),
+        shard_max_nanos: counters.shard_max_nanos.load(Ordering::Relaxed),
+        shard_total_nanos: counters.shard_total_nanos.load(Ordering::Relaxed),
+        shard_max_inputs: counters.shard_max_inputs.load(Ordering::Relaxed),
+        shard_total_inputs: counters.shard_total_inputs.load(Ordering::Relaxed),
         apply_windows: counters.apply_windows.load(Ordering::Relaxed),
         stages,
         parse_latency: LatencyReport::from_samples(parse_samples),
@@ -3874,6 +3920,12 @@ mod tests {
             cache_inserts: 0,
             cache_evictions: 0,
             cache_bypasses: 0,
+            enrich_nanos: 0,
+            resolved_clear_nanos: 0,
+            shard_max_nanos: 0,
+            shard_total_nanos: 0,
+            shard_max_inputs: 0,
+            shard_total_inputs: 0,
             apply_windows: 0,
             live_utxos: 0,
             utxo_scan_secs: 0.0,
@@ -3955,6 +4007,12 @@ mod tests {
             cache_inserts: 0,
             cache_evictions: 0,
             cache_bypasses: 0,
+            enrich_nanos: 0,
+            resolved_clear_nanos: 0,
+            shard_max_nanos: 0,
+            shard_total_nanos: 0,
+            shard_max_inputs: 0,
+            shard_total_inputs: 0,
             apply_windows: 0,
             live_utxos: 0,
             utxo_scan_secs: 0.0,
@@ -4080,6 +4138,12 @@ mod tests {
             cache_inserts: 0,
             cache_evictions: 0,
             cache_bypasses: 0,
+            enrich_nanos: 0,
+            resolved_clear_nanos: 0,
+            shard_max_nanos: 0,
+            shard_total_nanos: 0,
+            shard_max_inputs: 0,
+            shard_total_inputs: 0,
             apply_windows: 0,
             live_utxos: 0,
             utxo_scan_secs: 0.0,
@@ -4143,6 +4207,12 @@ mod tests {
             cache_inserts: 0,
             cache_evictions: 0,
             cache_bypasses: 0,
+            enrich_nanos: 0,
+            resolved_clear_nanos: 0,
+            shard_max_nanos: 0,
+            shard_total_nanos: 0,
+            shard_max_inputs: 0,
+            shard_total_inputs: 0,
             apply_windows: 0,
             live_utxos: 0,
             utxo_scan_secs: 0.0,
@@ -4473,6 +4543,12 @@ mod tests {
             cache_inserts: 10,
             cache_evictions: 2,
             cache_bypasses: 1,
+            enrich_nanos: 0,
+            resolved_clear_nanos: 0,
+            shard_max_nanos: 0,
+            shard_total_nanos: 0,
+            shard_max_inputs: 0,
+            shard_total_inputs: 0,
             apply_windows: 2,
             live_utxos: 0,
             utxo_scan_secs: 0.0,
@@ -4517,6 +4593,12 @@ mod tests {
             cache_inserts: 0,
             cache_evictions: 0,
             cache_bypasses: 0,
+            enrich_nanos: 0,
+            resolved_clear_nanos: 0,
+            shard_max_nanos: 0,
+            shard_total_nanos: 0,
+            shard_max_inputs: 0,
+            shard_total_inputs: 0,
             apply_windows: 0,
             live_utxos: 0,
             utxo_scan_secs: 0.0,

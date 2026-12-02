@@ -200,12 +200,45 @@ struct ShardWindowWork {
     cache_inserts: u64,
     cache_evictions: u64,
     cache_bypasses: u64,
+    /// Wall time this shard spent in the parallel pass; the spread across
+    /// shards reveals partition skew / lock contention.
+    work_nanos: u64,
+    /// Inputs assigned to this shard (for skew analysis).
+    inputs: u64,
+}
+
+/// Per-window reusable buffers for [`ShardedUtxoEngine::apply_window_parallel`].
+///
+/// The engine is driven by the single ordered consumer, so one scratch set
+/// behind a `Mutex` is uncontended in practice and avoids re-allocating the
+/// per-shard partition vectors every window.
+#[derive(Default)]
+struct ShardApplyScratch {
+    shard_outputs: Vec<Vec<TaggedOutput>>,
+    shard_inputs: Vec<Vec<TaggedInput>>,
+    block_in_offsets: Vec<usize>,
+    resolved_flat: Vec<Option<UtxoValue>>,
+    all_db_misses: Vec<([u8; 36], u32)>,
+    all_db_puts: Vec<([u8; 36], UtxoValue)>,
+    /// Flat input indices written into `resolved_flat` this window, cleared
+    /// (not the whole vector) at the start of the next one.
+    resolved_touched: Vec<u32>,
+}
+
+/// Per-Rayon-worker fee accumulator buffers reused across every block.
+#[derive(Default)]
+struct FeeScratch {
+    in_sum: Vec<u64>,
+    out_sum: Vec<u64>,
+    unresolved: Vec<bool>,
+    is_coinbase: Vec<bool>,
 }
 
 /// 64-shard parallel UTXO engine backed by a shared RocksDB store.
 pub struct ShardedUtxoEngine {
     shards: Vec<Mutex<ShardCache>>,
     backing: UtxoStore,
+    scratch: Mutex<ShardApplyScratch>,
 }
 
 impl ShardedUtxoEngine {
@@ -267,7 +300,16 @@ impl ShardedUtxoEngine {
         let shards = (0..NUM_UTXO_SHARDS)
             .map(|_| Mutex::new(ShardCache::new(per_shard)))
             .collect();
-        Ok(Self { shards, backing })
+        let scratch = ShardApplyScratch {
+            shard_outputs: (0..NUM_UTXO_SHARDS).map(|_| Vec::new()).collect(),
+            shard_inputs: (0..NUM_UTXO_SHARDS).map(|_| Vec::new()).collect(),
+            ..ShardApplyScratch::default()
+        };
+        Ok(Self {
+            shards,
+            backing,
+            scratch: Mutex::new(scratch),
+        })
     }
 
     /// Borrow the underlying [`UtxoStore`] (e.g. for metrics, compaction, or live UTXO export after [`Self::flush`]).
@@ -450,14 +492,36 @@ impl ShardedUtxoEngine {
         }
         let t_lookup = std::time::Instant::now();
 
+        // Reuse the per-engine scratch buffers. This is the only consumer of
+        // the engine, so the lock is uncontended; the alternative is 128 fresh
+        // `Vec`s plus four per-block fee vectors allocated every window.
+        let mut scratch = self.scratch.lock();
+        let ShardApplyScratch {
+            shard_outputs,
+            shard_inputs,
+            block_in_offsets,
+            resolved_flat,
+            all_db_misses,
+            all_db_puts,
+            resolved_touched,
+        } = &mut *scratch;
+        for &i in resolved_touched.iter() {
+            resolved_flat[i as usize] = None;
+        }
+        resolved_touched.clear();
+        for v in shard_outputs.iter_mut() {
+            v.clear();
+        }
+        for v in shard_inputs.iter_mut() {
+            v.clear();
+        }
+        block_in_offsets.clear();
+        all_db_misses.clear();
+        all_db_puts.clear();
+
         // Partition all outputs and non-coinbase inputs across the 64 shards,
         // preserving strict intra-window causal ordering `ord` so same-tx / same-window
         // outputs created before an input are cancelled in memory.
-        let mut shard_outputs: Vec<Vec<TaggedOutput>> =
-            (0..NUM_UTXO_SHARDS).map(|_| Vec::new()).collect();
-        let mut shard_inputs: Vec<Vec<TaggedInput>> =
-            (0..NUM_UTXO_SHARDS).map(|_| Vec::new()).collect();
-        let mut block_in_offsets = Vec::with_capacity(window.len() + 1);
         block_in_offsets.push(0usize);
 
         let mut flat_in = 0u32;
@@ -519,6 +583,7 @@ impl ShardedUtxoEngine {
         let shard_results: Vec<ShardWindowWork> = (0..NUM_UTXO_SHARDS)
             .into_par_iter()
             .map(|s| {
+                let t_shard = std::time::Instant::now();
                 let outs = &shard_outputs[s];
                 let ins = &shard_inputs[s];
                 if outs.is_empty() && ins.is_empty() {
@@ -526,6 +591,7 @@ impl ShardedUtxoEngine {
                 }
                 let mut work = ShardWindowWork {
                     resolved: Vec::with_capacity(ins.len()),
+                    inputs: ins.len() as u64,
                     ..ShardWindowWork::default()
                 };
                 let mut pending: FxHashMap<[u8; 36], TaggedOutput> =
@@ -573,6 +639,7 @@ impl ShardedUtxoEngine {
                         }
                     }
                 }
+                work.work_nanos = t_shard.elapsed().as_nanos() as u64;
                 work
             })
             .collect();
@@ -580,9 +647,9 @@ impl ShardedUtxoEngine {
         let lookup_nanos = t_lookup.elapsed().as_nanos() as u64;
 
         // Gather resolved values and collect any cold RocksDB misses.
-        let mut resolved_flat: Vec<Option<UtxoValue>> = vec![None; total_inputs];
-        let mut all_db_misses: Vec<([u8; 36], u32)> = Vec::new();
-        let mut all_db_puts: Vec<([u8; 36], UtxoValue)> = Vec::new();
+        if resolved_flat.len() < total_inputs {
+            resolved_flat.resize(total_inputs, None);
+        }
         let mut stats = WindowStats {
             lookup_nanos,
             ..WindowStats::default()
@@ -594,8 +661,13 @@ impl ShardedUtxoEngine {
             stats.cache_inserts += sw.cache_inserts;
             stats.cache_evictions += sw.cache_evictions;
             stats.cache_bypasses += sw.cache_bypasses;
+            stats.shard_max_nanos = stats.shard_max_nanos.max(sw.work_nanos);
+            stats.shard_total_nanos = stats.shard_total_nanos.saturating_add(sw.work_nanos);
+            stats.shard_max_inputs = stats.shard_max_inputs.max(sw.inputs);
+            stats.shard_total_inputs = stats.shard_total_inputs.saturating_add(sw.inputs);
             for (idx, val) in sw.resolved {
                 resolved_flat[idx as usize] = Some(val);
+                resolved_touched.push(idx);
             }
             all_db_misses.extend(sw.db_misses);
             all_db_puts.extend(sw.db_puts);
@@ -607,11 +679,15 @@ impl ShardedUtxoEngine {
             let t_db = std::time::Instant::now();
             all_db_misses.sort_unstable_by_key(|a| a.0);
             stats.db_lookups = all_db_misses.len() as u64;
-            let keys: Vec<[u8; 36]> = all_db_misses.iter().map(|(k, _)| *k).collect();
-            let fetched = self.backing.multi_get_raw_keys(&keys)?;
-            for ((key, flat_idx), maybe_val) in all_db_misses.into_iter().zip(fetched) {
+            // No intermediate `keys` copy: `multi_get_raw_keys_iter` reads the
+            // 36-byte keys straight out of the miss tuples.
+            let fetched = self
+                .backing
+                .multi_get_raw_keys_iter(all_db_misses.iter().map(|(k, _)| k))?;
+            for ((key, flat_idx), maybe_val) in all_db_misses.drain(..).zip(fetched) {
                 if let Some(v) = maybe_val {
                     resolved_flat[flat_idx as usize] = Some(v);
+                    resolved_touched.push(flat_idx);
                     cold_deletes.push(key);
                 } else {
                     stats.missing += 1;
@@ -621,22 +697,29 @@ impl ShardedUtxoEngine {
         }
 
         // Populate `InputRow.spent_*`, `TxRow.fee`, and `BlockRow.total_fee` / `coinbase_value`
-        // across the blocks in `window` in parallel!
+        // across the blocks in `window` in parallel! Per-worker `FeeScratch`
+        // buffers are reused across every block, replacing four fresh
+        // `txs.len()`-sized `Vec` allocations per block.
         window
             .par_iter_mut()
             .enumerate()
-            .for_each(|(b_idx, wb)| {
+            .try_for_each_init(FeeScratch::default, |fs, (b_idx, wb)| {
                 let start = block_in_offsets[b_idx];
                 let slice = &resolved_flat[start..start + wb.inputs.len()];
-
-                let mut tx_in_sum = vec![0u64; wb.txs.len()];
-                let mut tx_unresolved = vec![false; wb.txs.len()];
-                let mut tx_is_cb = vec![false; wb.txs.len()];
+                let n_txs = wb.txs.len();
+                fs.in_sum.clear();
+                fs.in_sum.resize(n_txs, 0);
+                fs.out_sum.clear();
+                fs.out_sum.resize(n_txs, 0);
+                fs.unresolved.clear();
+                fs.unresolved.resize(n_txs, false);
+                fs.is_coinbase.clear();
+                fs.is_coinbase.resize(n_txs, false);
 
                 for (inp, res) in wb.inputs.iter_mut().zip(slice.iter()) {
                     let txi = inp.tx_index as usize;
                     if inp.is_coinbase {
-                        tx_is_cb[txi] = true;
+                        fs.is_coinbase[txi] = true;
                         continue;
                     }
                     if let Some(v) = res {
@@ -644,35 +727,34 @@ impl ShardedUtxoEngine {
                         inp.spent_script_type = v.script_type;
                         inp.spent_address_hash = v.address_hash;
                         inp.spent_height = v.height;
-                        tx_in_sum[txi] = tx_in_sum[txi].saturating_add(v.value_sat);
+                        fs.in_sum[txi] = fs.in_sum[txi].saturating_add(v.value_sat);
                     } else {
-                        tx_unresolved[txi] = true;
+                        fs.unresolved[txi] = true;
                     }
                 }
-
-                let mut tx_out_sum = vec![0u64; wb.txs.len()];
                 for out in wb.outputs.iter() {
                     let txi = out.tx_index as usize;
-                    tx_out_sum[txi] = tx_out_sum[txi].saturating_add(out.value_sat);
+                    fs.out_sum[txi] = fs.out_sum[txi].saturating_add(out.value_sat);
                 }
 
                 let mut block_fee = 0u64;
                 let mut cb_val = 0u64;
                 for (txi, tx) in wb.txs.iter_mut().enumerate() {
-                    if tx_is_cb[txi] || txi == 0 && wb.inputs.is_empty() {
-                        cb_val = cb_val.saturating_add(tx_out_sum[txi]);
+                    if fs.is_coinbase[txi] || txi == 0 && wb.inputs.is_empty() {
+                        cb_val = cb_val.saturating_add(fs.out_sum[txi]);
                         tx.fee = 0;
-                    } else if tx_unresolved[txi] {
+                    } else if fs.unresolved[txi] {
                         tx.fee = 0;
                     } else {
-                        let fee = tx_in_sum[txi].saturating_sub(tx_out_sum[txi]);
+                        let fee = fs.in_sum[txi].saturating_sub(fs.out_sum[txi]);
                         tx.fee = fee;
                         block_fee = block_fee.saturating_add(fee);
                     }
                 }
                 wb.block_row.total_fee = block_fee;
                 wb.block_row.coinbase_value = cb_val;
-            });
+                Ok::<(), UtxoError>(())
+            })?;
 
         // Commit cold deletes, evicted/bypassed puts, and tip update in one
         // atomic WriteBatch. `submit_raw_puts_and_deletes` pipelines the commit
@@ -684,7 +766,7 @@ impl ShardedUtxoEngine {
             hash: Hash32(last.block_row.hash),
         };
         stats.db_write_nanos = self.backing.submit_raw_puts_and_deletes(
-            all_db_puts.into_iter(),
+            all_db_puts.drain(..),
             cold_deletes.into_iter(),
             Some(tip),
         )?;
@@ -1065,6 +1147,139 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
+    /// Regression: `resolved_flat` is cleared sparsely (only slots written by
+    /// the previous window). A later window that reuses the same flat input
+    /// indices must not observe stale resolved values from an earlier window.
+    #[test]
+    fn sharded_engine_reused_scratch_does_not_leak_resolved_slots_across_windows() {
+        let dir = temp_dir("scratch_reuse");
+        let engine =
+            ShardedUtxoEngine::open(&dir, 8 << 20, NUM_UTXO_SHARDS * SHARD_ENTRY_BYTES * 64)
+                .unwrap();
+
+        // Window 1: one coinbase output at flat input index 0 (coinbase) and a
+        // funded tx at index 1.
+        let cb0 = [0x10u8; 32];
+        let spend_txid = [0x11u8; 32];
+        let mut row0 = BlockRow {
+            height: 0,
+            hash: [0xB0; 32],
+            ..BlockRow::default()
+        };
+        let mut txs0 = vec![
+            TxRow {
+                height: 0,
+                tx_index: 0,
+                txid: cb0,
+                output_count: 1,
+                ..TxRow::default()
+            },
+            TxRow {
+                height: 0,
+                tx_index: 1,
+                txid: spend_txid,
+                output_count: 1,
+                ..TxRow::default()
+            },
+        ];
+        let mut ins0 = vec![InputRow {
+            height: 0,
+            tx_index: 0,
+            input_index: 0,
+            is_coinbase: true,
+            ..InputRow::default()
+        }];
+        let outs0 = vec![OutputRow {
+            height: 0,
+            tx_index: 0,
+            output_index: 0,
+            value_sat: 1_000_000,
+            script_type: ScriptType::P2PKH as u8,
+            ..OutputRow::default()
+        }];
+        {
+            let mut win = [WindowBlock {
+                height: 0,
+                block_row: &mut row0,
+                txs: &mut txs0,
+                inputs: &mut ins0,
+                outputs: &outs0,
+            }];
+            let st = engine.apply_window_parallel(&mut win).unwrap();
+            // Coinbase inputs are not partitioned to shards, but the shard
+            // owning the coinbase output still performs admission work.
+            assert_eq!(st.shard_total_inputs, 0);
+            assert_eq!(st.shard_max_inputs, 0);
+            assert!(st.shard_max_nanos > 0);
+            assert!(st.shard_total_nanos >= st.shard_max_nanos);
+        }
+
+        // Window 2: flat input index 1 (same slot that held window 1's
+        // resolved spend) now spends a *missing* outpoint. If the previous
+        // window's resolved slot leaked, this input would be incorrectly
+        // enriched and `missing` would be 0.
+        let mut row1 = BlockRow {
+            height: 1,
+            hash: [0xB1; 32],
+            ..BlockRow::default()
+        };
+        let mut txs1 = vec![
+            TxRow {
+                height: 1,
+                tx_index: 0,
+                txid: [0x12u8; 32],
+                output_count: 0,
+                ..TxRow::default()
+            },
+            TxRow {
+                height: 1,
+                tx_index: 1,
+                txid: [0x13u8; 32],
+                output_count: 0,
+                ..TxRow::default()
+            },
+        ];
+        let mut ins1 = vec![
+            InputRow {
+                height: 1,
+                tx_index: 0,
+                input_index: 0,
+                is_coinbase: true,
+                ..InputRow::default()
+            },
+            InputRow {
+                height: 1,
+                tx_index: 1,
+                input_index: 0,
+                prev_txid: [0xEE; 32],
+                prev_vout: 7,
+                ..InputRow::default()
+            },
+        ];
+        {
+            let mut win = [WindowBlock {
+                height: 1,
+                block_row: &mut row1,
+                txs: &mut txs1,
+                inputs: &mut ins1,
+                outputs: &[],
+            }];
+            let st = engine.apply_window_parallel(&mut win).unwrap();
+            assert_eq!(st.missing, 1, "stale resolved slot leaked across windows");
+            assert_eq!(st.db_lookups, 1);
+            // Non-coinbase input is partitioned to one shard.
+            assert_eq!(st.shard_total_inputs, 1);
+            assert_eq!(st.shard_max_inputs, 1);
+            assert!(st.shard_max_nanos > 0);
+            assert!(st.shard_total_nanos >= st.shard_max_nanos);
+        }
+        assert_eq!(ins1[1].spent_value_sat, 0);
+        assert_eq!(txs1[1].fee, 0);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sharded_engine_relieve_pressure_evicts_and_reclaims_shard_cache() {
         let dir = temp_dir("shard_pressure");

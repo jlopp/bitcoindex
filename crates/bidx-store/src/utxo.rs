@@ -1222,6 +1222,20 @@ pub struct WindowStats {
     /// Cold/dust/nonstandard outputs that bypassed `RecentUtxoCache` directly
     /// to RocksDB.
     pub cache_bypasses: u64,
+    /// Sharded engine only: slowest shard's parallel-pass wall time.
+    pub shard_max_nanos: u64,
+    /// Sharded engine only: sum of all shards' parallel-pass wall time.
+    pub shard_total_nanos: u64,
+    /// Sharded engine only: inputs handled by the busiest shard.
+    pub shard_max_inputs: u64,
+    /// Sharded engine only: total inputs across all shards.
+    pub shard_total_inputs: u64,
+    /// Pass-3 time (input enrichment + fee finalization). Split from
+    /// `lookup_nanos` so future runs can decide whether the per-block fee pass
+    /// is worth parallelizing/restructuring.
+    pub enrich_nanos: u64,
+    /// Time spent clearing the previous window's resolved-input slots.
+    pub resolved_clear_nanos: u64,
 }
 
 /// Minimum key count in a window's sorted DB misses before fanning
@@ -1254,7 +1268,15 @@ struct ApplyScratch {
     /// Multi-block window misses: `(key, block_idx, flat_input_idx)`.
     window_misses: Vec<([u8; 36], u16, u32)>,
     /// Flattened resolved `UtxoValue`s across all inputs in a window.
+    ///
+    /// Only slots recorded in [`Self::resolved_touched`] are reset between
+    /// windows; a full `resize(total_inputs, None)` memset every window costs
+    /// ~1.2 MB of stores for a 64-block/150k-input window on the consumer
+    /// thread.
     window_resolved: Vec<Option<UtxoValue>>,
+    /// Flat input indices written into `window_resolved` this window, so the
+    /// next window can clear only those slots instead of the whole vector.
+    resolved_touched: Vec<u32>,
     /// Starting flat-input offset per block in `window_resolved`.
     window_offsets: Vec<usize>,
     /// Pending inputs awaiting batched `RecentUtxoCache` lookup with 2-stage
@@ -2506,6 +2528,12 @@ impl UtxoStore {
             cache_inserts,
             cache_evictions,
             cache_bypasses,
+            shard_max_nanos: 0,
+            shard_total_nanos: 0,
+            shard_max_inputs: 0,
+            shard_total_inputs: 0,
+            enrich_nanos: 0,
+            resolved_clear_nanos: 0,
         })
     }
 
@@ -2549,15 +2577,25 @@ impl UtxoStore {
             pending,
             window_misses,
             window_resolved,
+            resolved_touched,
             window_offsets,
             cache_probes,
             commit_staged,
             ..
         } = &mut *scratch;
+        let t_clear = std::time::Instant::now();
         pending.clear();
         window_misses.clear();
         window_offsets.clear();
         cache_probes.clear();
+        // Clear only slots written by the previous window. The vector grows
+        // monotonically to the high-water input count, so first-use slots are
+        // already `None`.
+        for &i in resolved_touched.iter() {
+            window_resolved[i as usize] = None;
+        }
+        resolved_touched.clear();
+        let resolved_clear_nanos = t_clear.elapsed().as_nanos() as u64;
 
         let mut total_inputs = 0usize;
         for b in window.iter_mut() {
@@ -2567,8 +2605,9 @@ impl UtxoStore {
                 tx.fee = 0;
             }
         }
-        window_resolved.clear();
-        window_resolved.resize(total_inputs, None);
+        if window_resolved.len() < total_inputs {
+            window_resolved.resize(total_inputs, None);
+        }
 
         let mut stats = WindowStats::default();
 
@@ -2616,6 +2655,7 @@ impl UtxoStore {
                 if let Some((v, _)) = pending.remove(&hk) {
                     stats.pending_hits += 1;
                     window_resolved[flat_idx] = Some(v);
+                    resolved_touched.push(flat_idx as u32);
                 } else if has_recent {
                     cache_probes.push((hk.key, hk.hash, b_idx as u16, flat_idx as u32));
                 } else {
@@ -2643,6 +2683,7 @@ impl UtxoStore {
                 if let Some(v) = c.remove_hashed(&key, h) {
                     stats.cache_hits += 1;
                     window_resolved[flat_idx as usize] = Some(v);
+                    resolved_touched.push(flat_idx);
                 } else {
                     window_misses.push((key, b_idx, flat_idx));
                 }
@@ -2688,6 +2729,7 @@ impl UtxoStore {
                     Some(v) => {
                         batch.delete(key);
                         window_resolved[flat_idx as usize] = Some(v);
+                        resolved_touched.push(flat_idx);
                         prev_resolved_key = Some(key);
                     }
                     None => stats.missing += 1,
@@ -2697,6 +2739,7 @@ impl UtxoStore {
 
         // Pass 3: enrich inputs + populate per-block fees in place, then commit
         // surviving `pending` entries in one `WriteBatch`.
+        let t_enrich = std::time::Instant::now();
         for (b_idx, b) in window.iter_mut().enumerate() {
             let base = window_offsets[b_idx];
             for (inp_idx, inp) in b.inputs.iter_mut().enumerate() {
@@ -2706,6 +2749,7 @@ impl UtxoStore {
             }
             finalize_block_fees(b.block_row, b.txs, b.inputs, b.outputs);
         }
+        let enrich_nanos = t_enrich.elapsed().as_nanos() as u64;
 
         let t_commit = std::time::Instant::now();
         let (cache_inserts, cache_evictions, cache_bypasses) =
@@ -2714,6 +2758,8 @@ impl UtxoStore {
         stats.cache_inserts = cache_inserts;
         stats.cache_evictions = cache_evictions;
         stats.cache_bypasses = cache_bypasses;
+        stats.enrich_nanos = enrich_nanos;
+        stats.resolved_clear_nanos = resolved_clear_nanos;
 
         if !batch.is_empty() {
             if let Some(ref bg) = self.bg_writer {
@@ -2916,21 +2962,45 @@ impl UtxoStore {
 
     /// Sorted batched `MultiGet` over 36-byte outpoint keys against RocksDB (`CF_UTXO`).
     /// Caller should pre-sort `keys` for SST block coalescing (`keys` may contain duplicates).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn multi_get_raw_keys(
         &self,
         keys: &[[u8; 36]],
     ) -> Result<Vec<Option<UtxoValue>>, UtxoError> {
-        self.sync_bg_writer()?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let sorted_unique = keys.windows(2).all(|w| w[0] < w[1]);
+        self.multi_get_raw_keys_iter(keys.iter())
+    }
+
+    /// Iterator form of [`Self::multi_get_raw_keys`] that reads keys straight
+    /// out of the caller's storage (e.g. the sharded engine's
+    /// `(key, flat_idx)` miss tuples) without materializing a second contiguous
+    /// `Vec<[u8; 36]>`. The iterator is cloned once to check sortedness.
+    pub(crate) fn multi_get_raw_keys_iter<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a [u8; 36]> + Clone,
+    ) -> Result<Vec<Option<UtxoValue>>, UtxoError> {
+        self.sync_bg_writer()?;
+        let mut probe = keys.clone();
+        let Some(mut prev) = probe.next() else {
+            return Ok(Vec::new());
+        };
+        let mut sorted_unique = true;
+        let mut len = 1usize;
+        for k in probe {
+            if prev >= k {
+                sorted_unique = false;
+            }
+            prev = k;
+            len += 1;
+        }
         let cf = self.cf_utxo();
         let ro = build_utxo_read_options(self.undo_enabled, false);
         let raw_results = self
             .db
-            .batched_multi_get_cf_opt(&cf, keys.iter(), sorted_unique, &ro);
-        let mut out = Vec::with_capacity(keys.len());
+            .batched_multi_get_cf_opt(&cf, keys, sorted_unique, &ro);
+        let mut out = Vec::with_capacity(len);
         for res in raw_results {
             let opt = res?;
             out.push(opt.as_deref().and_then(UtxoValue::decode));
@@ -5429,6 +5499,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_reopen);
     }
 
+    /// Regression: `window_resolved` uses sparse clearing. Reusing a flat
+    /// input index across two windows must not leak the first window's
+    /// resolved value into the second.
+    #[test]
+    fn apply_window_sparse_resolved_clear_does_not_leak_across_windows() {
+        let dir = tmp_path("win_sparse_clear");
+        let store = UtxoStore::open_cached(&dir, 4 << 20).unwrap();
+
+        let fund = [0x71u8; 32];
+        let spender = [0x72u8; 32];
+        // Window 1 (2 blocks so the windowed path runs): fund at h=1, spend at h=2.
+        let mut w1_row = bidx_core::BlockRow {
+            height: 1,
+            ..Default::default()
+        };
+        let mut w1_txs = vec![tx_row(1, 0, fund)];
+        let mut w1_ins = vec![inp_row(1, 0, 0, fund, [0u8; 32], 0xFFFF_FFFF, true)];
+        let w1_outs = vec![out_row(1, 0, 0, fund, 50_000)];
+        let mut w2_row = bidx_core::BlockRow {
+            height: 2,
+            ..Default::default()
+        };
+        let mut w2_txs = vec![tx_row(2, 0, spender)];
+        let mut w2_ins = vec![inp_row(2, 0, 0, spender, fund, 0, false)];
+        let w2_outs = vec![out_row(2, 0, 0, spender, 49_000)];
+        {
+            let mut win = [
+                WindowBlock {
+                    height: 1,
+                    block_row: &mut w1_row,
+                    txs: &mut w1_txs,
+                    inputs: &mut w1_ins,
+                    outputs: &w1_outs,
+                },
+                WindowBlock {
+                    height: 2,
+                    block_row: &mut w2_row,
+                    txs: &mut w2_txs,
+                    inputs: &mut w2_ins,
+                    outputs: &w2_outs,
+                },
+            ];
+            let st = store.apply_window_in_place(&mut win).unwrap();
+            assert_eq!(st.pending_hits, 1);
+            assert_eq!(st.missing, 0);
+        }
+        assert_eq!(w2_ins[0].spent_value_sat, 50_000);
+
+        // Window 2 reuses flat index 0 for a *missing* outpoint. The slot must
+        // have been cleared; otherwise the stale 50k value would enrich it.
+        let spender2 = [0x73u8; 32];
+        let mut w3_row = bidx_core::BlockRow {
+            height: 3,
+            ..Default::default()
+        };
+        let mut w3_txs = vec![tx_row(3, 0, spender2)];
+        let mut w3_ins = vec![inp_row(3, 0, 0, spender2, [0xAB; 32], 3, false)];
+        let mut w4_row = bidx_core::BlockRow {
+            height: 4,
+            ..Default::default()
+        };
+        let mut w4_txs = vec![tx_row(4, 0, [0x74u8; 32])];
+        let mut w4_ins = vec![inp_row(4, 0, 0, [0x74u8; 32], fund, 0, false)];
+        {
+            let mut win = [
+                WindowBlock {
+                    height: 3,
+                    block_row: &mut w3_row,
+                    txs: &mut w3_txs,
+                    inputs: &mut w3_ins,
+                    outputs: &[],
+                },
+                WindowBlock {
+                    height: 4,
+                    block_row: &mut w4_row,
+                    txs: &mut w4_txs,
+                    inputs: &mut w4_ins,
+                    outputs: &[],
+                },
+            ];
+            let st = store.apply_window_in_place(&mut win).unwrap();
+            assert_eq!(st.missing, 2);
+            assert!(st.enrich_nanos > 0);
+            assert!(st.resolved_clear_nanos <= st.lookup_nanos);
+        }
+        assert_eq!(w3_ins[0].spent_value_sat, 0);
+        assert_eq!(w3_txs[0].fee, 0);
+        // The already-spent `fund:0` in the same window must also be missing
+        // (its slot was cleared too).
+        assert_eq!(w4_ins[0].spent_value_sat, 0);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn apply_window_in_place_and_live_utxo_iterator_match_sequential_apply() {
         let dir_win = tmp_path("win_apply");
@@ -6330,6 +6495,91 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
             "/proc/self/nonexistent/bidx"
         )));
         let _ = std::fs::remove_dir_all(&probe_dir);
+    }
+
+    #[test]
+    fn multi_get_raw_keys_iter_sorted_unsorted_and_empty() {
+        let dir = tmp_path("multi_get_iter");
+        let store = UtxoStore::open(&dir).unwrap();
+        let keys: Vec<[u8; 36]> = (0..8u8).map(|i| make_key(&[i; 32], i as u32)).collect();
+        let vals: Vec<UtxoValue> = (0..8u8)
+            .map(|i| UtxoValue {
+                value_sat: 100 + i as u64,
+                script_type: 1,
+                address_hash: [i; 32],
+                height: 1,
+            })
+            .collect();
+        let mut batch = WriteBatch::default();
+        for (k, v) in keys.iter().zip(&vals) {
+            batch.put(k, v.encode());
+        }
+        store.db.write(batch).unwrap();
+
+        // Sorted keys: `sorted_unique = true` path.
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        let got = store.multi_get_raw_keys_iter(sorted.iter()).unwrap();
+        assert_eq!(got.len(), 8);
+        for (k, g) in sorted.iter().zip(&got) {
+            assert_eq!(*g, Some(vals[k[0] as usize]));
+        }
+
+        // Unsorted + duplicate keys: `sorted_unique = false` path.
+        let unsorted = [keys[3], keys[1], keys[3]];
+        let got = store.multi_get_raw_keys_iter(unsorted.iter()).unwrap();
+        assert_eq!(got, vec![Some(vals[3]), Some(vals[1]), Some(vals[3])]);
+
+        // Missing key decodes to `None`.
+        let missing_key = [make_key(&[0xFF; 32], 0)];
+        assert_eq!(
+            store.multi_get_raw_keys_iter(missing_key.iter()).unwrap(),
+            vec![None]
+        );
+
+        // Empty iterator: early return.
+        let empty: Vec<[u8; 36]> = Vec::new();
+        assert!(store
+            .multi_get_raw_keys_iter(empty.iter())
+            .unwrap()
+            .is_empty());
+
+        // Slice wrapper: non-empty delegation and empty short-circuit.
+        let got = store.multi_get_raw_keys(&sorted[..3]).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], Some(vals[sorted[0][0] as usize]));
+        assert!(store.multi_get_raw_keys(&[]).unwrap().is_empty());
+
+        // `write_utxo_batch`: empty no-op + populated write.
+        store.write_utxo_batch(&[]).unwrap();
+        let batch_key = make_key(&[0xAB; 32], 1);
+        store
+            .write_utxo_batch(&[(batch_key, vals[0])])
+            .unwrap();
+        assert_eq!(store.get_raw_key(&batch_key).unwrap(), Some(vals[0]));
+
+        // `write_raw_puts_and_deletes`: puts, deletes, and tip in one batch.
+        let put_key = make_key(&[0xCD; 32], 2);
+        let del_key = make_key(&[0xCD; 32], 3);
+        store
+            .write_raw_puts_and_deletes(
+                std::iter::once((put_key, vals[1])),
+                std::iter::once(del_key),
+                Some(TipState {
+                    height: 9,
+                    hash: Hash32([0xEF; 32]),
+                }),
+            )
+            .unwrap();
+        assert_eq!(store.get_raw_key(&put_key).unwrap(), Some(vals[1]));
+        assert_eq!(store.tip().unwrap().unwrap().height, 9);
+        // Empty batch (no puts/deletes/tip) is a no-op.
+        store
+            .write_raw_puts_and_deletes(std::iter::empty(), std::iter::empty(), None)
+            .unwrap();
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

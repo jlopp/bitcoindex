@@ -1220,6 +1220,10 @@ fn run_parse_parallel_partitions(
     let part_parse_nanos = AtomicU64::new(0);
     let part_rev_nanos = AtomicU64::new(0);
     let part_sink_nanos = AtomicU64::new(0);
+    // Per-part wall time: exposes LPT/static-partition skew so future runs can
+    // decide whether dynamic part scheduling is worth implementing.
+    let part_walls: parking_lot::Mutex<Vec<(u32, u64, u64)>> =
+        parking_lot::Mutex::new(Vec::new());
     let parse_opts = bidx_parser::ParseOptions {
         capture_witness: cfg.capture_witness,
     };
@@ -1233,6 +1237,7 @@ fn run_parse_parallel_partitions(
     let t_part_stream = std::time::Instant::now();
     let part_res: Result<()> = pool.install(|| {
         parts.par_iter().try_for_each(|&part_id| -> Result<()> {
+            let t_part = std::time::Instant::now();
             let p_start = (part_id * blocks_per_part).max(start);
             let p_end = ((part_id + 1).saturating_mul(blocks_per_part)).min(end);
             let mut block = FullBlock::default();
@@ -1376,6 +1381,13 @@ fn run_parse_parallel_partitions(
             part_rev_nanos.fetch_add(local_rev_ns, Ordering::Relaxed);
             part_sink_nanos.fetch_add(local_sink_ns, Ordering::Relaxed);
             parsed.fetch_add(part_parsed, Ordering::Relaxed);
+            part_walls
+                .lock()
+                .push((
+                    part_id,
+                    (p_end - p_start) as u64,
+                    t_part.elapsed().as_nanos() as u64,
+                ));
             progress.inc(part_bytes);
             Ok(())
         })
@@ -1416,6 +1428,7 @@ fn run_parse_parallel_partitions(
         worker_sink_cpu_ms = part_sink_nanos.load(Ordering::Relaxed) / 1_000_000,
         "parallel partition parse phase complete"
     );
+    log_part_skew(&part_walls.lock(), part_workers);
 
     let t_ch_wait = std::time::Instant::now();
     let ch_finalize = if let Some(h) = ch_part_handle.take() {
@@ -1450,6 +1463,43 @@ fn run_parse_parallel_partitions(
         println!("skipped {} orphaned (stale) blocks", skipped);
     }
     Ok(())
+}
+
+/// Emit one log line summarizing static-partition worker skew.
+///
+/// `part_walls` is `(part_id, blocks_in_part, wall_nanos)`. A high
+/// `max/mean` ratio means the slowest part gates the whole parallel phase and
+/// dynamic part scheduling would help; a ratio near 1.0 means LPT/static
+/// partitioning is already balanced.
+fn log_part_skew(part_walls: &[(u32, u64, u64)], part_workers: usize) {
+    if part_walls.is_empty() {
+        return;
+    }
+    let walls: Vec<u64> = part_walls.iter().map(|&(_, _, ns)| ns).collect();
+    let total: u64 = walls.iter().sum();
+    let mean = total / walls.len() as u64;
+    let max = walls.iter().copied().max().unwrap_or(0);
+    let min = walls.iter().copied().min().unwrap_or(0);
+    let max_part = part_walls
+        .iter()
+        .max_by_key(|&&(_, _, ns)| ns)
+        .map(|&(id, _, _)| id)
+        .unwrap_or(0);
+    let skew_milli = if mean > 0 {
+        (max.saturating_mul(1000) / mean) as u32
+    } else {
+        0
+    };
+    info!(
+        parts = walls.len(),
+        part_workers,
+        mean_ms = mean / 1_000_000,
+        max_ms = max / 1_000_000,
+        min_ms = min / 1_000_000,
+        max_part,
+        max_over_mean_milli = skew_milli,
+        "parallel partition worker skew (max/mean; 1000 = perfectly balanced)"
+    );
 }
 
 #[derive(Debug)]
@@ -2908,6 +2958,24 @@ mod tests {
     use super::*;
     use bidx_core::{BlockLocation, BLOCK_HEADER_LEN};
     use std::fs;
+
+    #[test]
+    fn part_skew_reports_balance_and_handles_empty() {
+        // Empty partition list is a no-op (no panic, no divide-by-zero).
+        log_part_skew(&[], 4);
+
+        // Perfectly balanced parts: max/mean == 1.0 (1000 milli).
+        let balanced = [(0u32, 100u64, 1_000_000u64), (1, 100, 1_000_000)];
+        log_part_skew(&balanced, 2);
+
+        // Skewed: one part 4x slower than the other.
+        let skewed = [(0u32, 100u64, 4_000_000u64), (1, 100, 1_000_000)];
+        log_part_skew(&skewed, 2);
+
+        // Zero-duration parts exercise the `mean == 0` guard.
+        let zero = [(0u32, 0u64, 0u64)];
+        log_part_skew(&zero, 1);
+    }
 
     /// Build a synthetic blocks dir with a single blk file containing N
     /// coinbase-only blocks. Returns (dir, [heights]).

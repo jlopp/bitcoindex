@@ -39,6 +39,21 @@ pub struct CheckpointReport {
     pub cache_inserts: u64,
     pub cache_evictions: u64,
     pub cache_bypasses: u64,
+    /// Pass-3 input enrichment + fee finalization (window engine).
+    #[serde(default)]
+    pub enrich_secs: f64,
+    /// Resolved-slot clear cost (sparse clear; previously a full memset).
+    #[serde(default)]
+    pub resolved_clear_secs: f64,
+    /// Sharded engine only: slowest-shard parallel pass wall time.
+    #[serde(default)]
+    pub shard_max_secs: f64,
+    /// Sharded engine only: mean shard busy fraction (total/max).
+    #[serde(default)]
+    pub shard_parallel_efficiency: f64,
+    /// Sharded engine only: busiest shard's input share (skew).
+    #[serde(default)]
+    pub shard_max_input_pct: f64,
     pub rss_mb: f64,
     pub peak_rss_mb: f64,
     #[serde(default)]
@@ -76,10 +91,10 @@ impl CheckpointReport {
             self.level_files[6],
         );
         format!(
-            "[stats h={}..{}] {:>6.1} blk/s ({:.1}s) | apply {:.1}s (lkp {:.1}s db {:.1}s {:.1}us/k cmt {:.1}s wr {:.1}s win {:.1}) sink {:.1}s | \
+            "[stats h={}..{}] {:>6.1} blk/s ({:.1}s) | apply {:.1}s (lkp {:.1}s db {:.1}s {:.1}us/k cmt {:.1}s wr {:.1}s win {:.1} enr {:.1}s clr {:.2}s) sink {:.1}s | \
              hits: pend {} cache {} ({:.1}%/{:.1}%) db {} (ins {} ev {} byp {})\n\
              [stats h={}..{}] rss {:.0}MB (peak {:.0}MB, swap {:.0}MB) | ucache {:.0}/{:.0}MB ({:.0}%, {}k) bcache {:.0}/{:.0}MB (pin {:.0}MB) | \
-             sst {:.0}MB keys {:.1}M pend_cmp {:.0}MB comp {} {}",
+             sst {:.0}MB keys {:.1}M pend_cmp {:.0}MB comp {} {} | shard max {:.1}s eff {:.0}% skew {:.1}%",
             self.height_start,
             self.height_end,
             self.blocks_per_sec,
@@ -91,6 +106,8 @@ impl CheckpointReport {
             self.commit_cache_secs,
             self.db_write_secs,
             self.avg_window_blocks,
+            self.enrich_secs,
+            self.resolved_clear_secs,
             self.sink_secs,
             self.pending_hits,
             self.cache_hits,
@@ -117,6 +134,9 @@ impl CheckpointReport {
             self.pending_compaction_mb,
             self.running_compactions,
             levels,
+            self.shard_max_secs,
+            self.shard_parallel_efficiency * 100.0,
+            self.shard_max_input_pct,
         )
     }
 
@@ -147,6 +167,12 @@ pub struct IntervalStatsTracker {
     cache_inserts: u64,
     cache_evictions: u64,
     cache_bypasses: u64,
+    enrich_nanos: u64,
+    resolved_clear_nanos: u64,
+    shard_max_nanos: u64,
+    shard_total_nanos: u64,
+    shard_max_inputs: u64,
+    shard_total_inputs: u64,
     reports: Vec<CheckpointReport>,
 }
 
@@ -179,6 +205,12 @@ impl IntervalStatsTracker {
             cache_inserts: 0,
             cache_evictions: 0,
             cache_bypasses: 0,
+            enrich_nanos: 0,
+            resolved_clear_nanos: 0,
+            shard_max_nanos: 0,
+            shard_total_nanos: 0,
+            shard_max_inputs: 0,
+            shard_total_inputs: 0,
             reports: Vec::new(),
         }
     }
@@ -199,6 +231,14 @@ impl IntervalStatsTracker {
         self.cache_inserts += stats.cache_inserts;
         self.cache_evictions += stats.cache_evictions;
         self.cache_bypasses += stats.cache_bypasses;
+        self.enrich_nanos += stats.enrich_nanos;
+        self.resolved_clear_nanos += stats.resolved_clear_nanos;
+        self.shard_max_nanos = self.shard_max_nanos.max(stats.shard_max_nanos);
+        self.shard_total_nanos = self.shard_total_nanos.saturating_add(stats.shard_total_nanos);
+        self.shard_max_inputs = self.shard_max_inputs.max(stats.shard_max_inputs);
+        self.shard_total_inputs = self
+            .shard_total_inputs
+            .saturating_add(stats.shard_total_inputs);
     }
 
     /// Record blocks processed (and optional sink time) for the current window.
@@ -292,6 +332,19 @@ impl IntervalStatsTracker {
             cache_inserts: self.cache_inserts,
             cache_evictions: self.cache_evictions,
             cache_bypasses: self.cache_bypasses,
+            enrich_secs: self.enrich_nanos as f64 / 1e9,
+            resolved_clear_secs: self.resolved_clear_nanos as f64 / 1e9,
+            shard_max_secs: self.shard_max_nanos as f64 / 1e9,
+            shard_parallel_efficiency: if self.shard_max_nanos > 0 {
+                self.shard_total_nanos as f64 / (self.shard_max_nanos as f64 * 64.0)
+            } else {
+                0.0
+            },
+            shard_max_input_pct: if self.shard_total_inputs > 0 {
+                100.0 * self.shard_max_inputs as f64 / self.shard_total_inputs as f64
+            } else {
+                0.0
+            },
             rss_mb,
             peak_rss_mb,
             swap_mb,
@@ -329,6 +382,12 @@ impl IntervalStatsTracker {
         self.cache_inserts = 0;
         self.cache_evictions = 0;
         self.cache_bypasses = 0;
+        self.enrich_nanos = 0;
+        self.resolved_clear_nanos = 0;
+        self.shard_max_nanos = 0;
+        self.shard_total_nanos = 0;
+        self.shard_max_inputs = 0;
+        self.shard_total_inputs = 0;
 
         report
     }
@@ -422,6 +481,7 @@ mod tests {
                 cache_inserts: 12,
                 cache_evictions: 3,
                 cache_bypasses: 1,
+                ..WindowStats::default()
             },
             25_000,
         );
