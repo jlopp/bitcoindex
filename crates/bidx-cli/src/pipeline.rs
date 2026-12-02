@@ -310,6 +310,22 @@ impl UtxoBackend {
     }
 }
 
+/// Return whether the live UTXO set can be streamed directly into
+/// `utxos_by_address` instead of rebuilt through the full SQL collapse.
+///
+/// `orphan_blocks` does not affect correctness here: skipped stale blocks
+/// never mutate the active-chain UTXO backend, so a store built from genesis
+/// still contains exactly the active UTXO set. Only `RevResolved` lacks a
+/// complete live store to export.
+#[inline]
+pub(crate) fn should_export_live_utxos(
+    start: u32,
+    backend: &UtxoBackend,
+    _orphan_blocks: Option<&FxHashSet<bidx_core::Hash32>>,
+) -> bool {
+    start == 0 && !matches!(backend, UtxoBackend::RevResolved)
+}
+
 /// A parse-stage message: either a fully-parsed block, or a "skipped"
 /// marker for a height whose block hash is in the orphan set (we skip its
 /// data but must still advance the ordered consumer past that height).
@@ -972,7 +988,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         // ClickHouse computes `utxos_by_address` via SQL collapse automatically.
         let skip_utxos_by_address = if prebuilt_export {
             true
-        } else if start == 0 && cfg.orphan_blocks.is_none() {
+        } else if should_export_live_utxos(start, utxo_backend.as_ref(), cfg.orphan_blocks.as_deref()) {
             let t_exp = std::time::Instant::now();
             match utxo_backend.as_ref() {
                 UtxoBackend::Single(store) => {
@@ -5914,4 +5930,34 @@ mod tests {
         let _ = fs::remove_file(&ch_script);
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn direct_utxo_export_allowed_with_orphans_but_not_rev_resolved() {
+        let base = std::env::temp_dir().join(format!("bidx-export-gate-{}", std::process::id()));
+        let single = UtxoBackend::Single(Arc::new(
+            UtxoStore::open_cached(&base.join("single"), 1 << 20).unwrap(),
+        ));
+        let sharded = UtxoBackend::Sharded(Arc::new(
+            ShardedUtxoEngine::open_planned(
+                &base.join("sharded"),
+                &bidx_core::plan_memory_for_host(),
+            )
+            .unwrap(),
+        ));
+        let flat = UtxoBackend::Flat(Arc::new(
+            FlatUtxoEngine::open(&base.join("flat")).unwrap(),
+        ));
+        let rev = UtxoBackend::RevResolved;
+        let mut orphans = FxHashSet::default();
+        orphans.insert(bidx_core::Hash32([0x11; 32]));
+
+        for backend in [&single, &sharded, &flat] {
+            assert!(should_export_live_utxos(0, backend, Some(&orphans)));
+            assert!(!should_export_live_utxos(1, backend, Some(&orphans)));
+            assert!(should_export_live_utxos(0, backend, None));
+        }
+        assert!(!should_export_live_utxos(0, &rev, None));
+        assert!(!should_export_live_utxos(0, &rev, Some(&orphans)));
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }
