@@ -261,6 +261,20 @@ impl UtxoBackend {
         }
     }
 
+    /// Cache-bearing backend the adaptive memory controller can shrink.
+    ///
+    /// `Sharded` owns the 64 write-back shard caches, so it must be the relief
+    /// target even though [`Self::as_utxo_store`] exposes its (cache-disabled)
+    /// RocksDB backing for interval stats. `Flat` manages its own mmap/WAL
+    /// pressure and `RevResolved` has no UTXO cache.
+    fn as_pressure_relief(&self) -> Option<&dyn PressureRelief> {
+        match self {
+            Self::Single(s) => Some(s.as_ref()),
+            Self::Sharded(s) => Some(s.as_ref()),
+            Self::Flat(_) | Self::RevResolved => None,
+        }
+    }
+
     fn apply_window(&self, window: &mut [(u32, FullBlock)]) -> Result<WindowStats> {
         match self {
             Self::Single(utxo) => {
@@ -2248,6 +2262,39 @@ pub(crate) const PRESSURE_RELIEF_COOLDOWN: std::time::Duration = std::time::Dura
 /// across RocksDB flush/compaction waves.
 pub(crate) const PRESSURE_GROW_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Cache-bearing UTXO backends the adaptive memory controller can shrink.
+///
+/// The default `bidx run` path uses [`UtxoBackend::Sharded`], whose 64
+/// shard caches own the bulk write-back RAM budget. Before this trait existed,
+/// `PressureState` only saw the backing `UtxoStore` (whose recent cache is
+/// disabled), so "shedding cache memory" left several GiB pinned in shard
+/// caches and the watchdog aborted a healthy run at the hard ceiling.
+pub(crate) trait PressureRelief {
+    /// Shed cache capacity down to `num/denom` of the current budget, returning
+    /// the bytes of capacity removed.
+    fn relieve_fraction(&self, num: usize, denom: usize) -> Result<usize>;
+    /// Restore previously shed capacity, bounded by `max_add_bytes`.
+    fn reclaim_capacity(&self, max_add_bytes: usize) -> usize;
+}
+
+impl PressureRelief for UtxoStore {
+    fn relieve_fraction(&self, num: usize, denom: usize) -> Result<usize> {
+        Ok(self.relieve_pressure_fraction(num, denom)?)
+    }
+    fn reclaim_capacity(&self, max_add_bytes: usize) -> usize {
+        self.reclaim_headroom(max_add_bytes)
+    }
+}
+
+impl PressureRelief for ShardedUtxoEngine {
+    fn relieve_fraction(&self, num: usize, denom: usize) -> Result<usize> {
+        Ok(self.relieve_pressure(num, denom)?)
+    }
+    fn reclaim_capacity(&self, max_add_bytes: usize) -> usize {
+        self.reclaim_headroom(max_add_bytes)
+    }
+}
+
 /// Bidirectional adaptive memory controller shared by `consume_ordered` and
 /// `bench::bench_consume`.
 ///
@@ -2260,8 +2307,11 @@ pub(crate) const PRESSURE_GROW_COOLDOWN: std::time::Duration = std::time::Durati
 ///      compaction spikes).
 ///    - **Sustained pressure (if `VmRSS` stays pressured across
 ///      [`PRESSURE_RELIEF_COOLDOWN`], or `file_cache_bound` is already at its
-///      `1`-file floor):** trims `RecentUtxoCache` and `HyperClockCache` by 25%
-///      every cooldown step until RSS recovers or all caches hit their floors.
+///      `1`-file floor):** trims the UTXO caches by 25% every cooldown step
+///      until RSS recovers or all caches hit their floors.
+///    - **Emergency band (`rss > emergency_kb`):** skips the cooldown and
+///      sheds 50% per step. A burst this close to the hard ceiling cannot be
+///      outrun by 25% steps 2 s apart.
 /// 2. **Under sustained headroom (`!pressured && headroom_bytes > 0`):** after
 ///    [`PRESSURE_GROW_COOLDOWN`] of continuous low RSS + free host RAM, steps
 ///    previously shed caches back up by 25% (capped by `headroom_bytes` and the
@@ -2291,8 +2341,9 @@ impl PressureState {
         &mut self,
         pressured: bool,
         headroom_bytes: usize,
+        emergency_kb: u64,
         now: std::time::Instant,
-        utxo: Option<&UtxoStore>,
+        utxo: Option<&dyn PressureRelief>,
         file_cache: &ThreadFileCache,
     ) -> Result<usize> {
         if !pressured {
@@ -2309,7 +2360,7 @@ impl PressureState {
             self.headroom_since = Some(now);
             let mut grown = 0usize;
             if let Some(u) = utxo {
-                grown += u.reclaim_headroom(headroom_bytes);
+                grown += u.reclaim_capacity(headroom_bytes);
             }
             let file_step_bytes = (bidx_core::mem::DECODED_FILE_KB as usize) << 10;
             let grew_files = self.file_cache_bound < self.file_cache_max
@@ -2333,17 +2384,29 @@ impl PressureState {
         }
 
         self.headroom_since = None;
-        if let Some(prev) = self.last_relief {
-            if now.saturating_duration_since(prev) < PRESSURE_RELIEF_COOLDOWN {
-                return Ok(0);
+        // Emergency band: one compaction burst from the hard ceiling. Skip the
+        // normal cooldown and shed 50% per step — 25% steps 2 s apart cannot
+        // outrun an Ordinals-era spike, which is how the 839000 run died.
+        let emergency = emergency_kb > 0
+            && crate::bench::metrics::ResourceSample::now().rss_kb > emergency_kb;
+        if !emergency {
+            if let Some(prev) = self.last_relief {
+                if now.saturating_duration_since(prev) < PRESSURE_RELIEF_COOLDOWN {
+                    return Ok(0);
+                }
             }
         }
         self.last_relief = Some(now);
 
-        let next_bound = {
+        let (num, denom) = if emergency {
+            (1usize, 2usize)
+        } else {
             use bidx_core::mem::{SHED_DENOM, SHED_NUM};
+            (SHED_NUM, SHED_DENOM)
+        };
+        let next_bound = {
             if self.file_cache_bound > 1 {
-                (self.file_cache_bound * SHED_NUM / SHED_DENOM)
+                (self.file_cache_bound * num / denom)
                     .min(self.file_cache_bound - 1)
                     .max(1)
             } else {
@@ -2358,8 +2421,9 @@ impl PressureState {
 
         // Stage 0: on the first rising edge when `file_cache_bound > 1`, try
         // shrinking the file LRU + `malloc_trim(0)` first before evicting dirty
-        // UTXOs or dropping warm L6 SST blocks.
-        if !self.gentle_step_taken && shrank_files {
+        // UTXOs or dropping warm L6 SST blocks. Never taken in the emergency
+        // band — there the cache shrink is the point.
+        if !emergency && !self.gentle_step_taken && shrank_files {
             self.gentle_step_taken = true;
             bidx_core::trim_allocator();
             // coverage-exempt: `tracing::warn!` fields only evaluate with a subscriber.
@@ -2374,7 +2438,7 @@ impl PressureState {
         let mut freed = 0;
         if let Some(u) = utxo {
             freed += u
-                .relieve_pressure()
+                .relieve_fraction(num, denom)
                 .context("flush UTXO cache during memory pressure relief")?;
         }
         if shrank_files && freed == 0 {
@@ -2387,6 +2451,7 @@ impl PressureState {
             tracing::warn!(
                 freed_mb = freed / (1 << 20),
                 file_cache_files = self.file_cache_bound,
+                emergency,
                 "watchdog: RSS over soft threshold; shedding cache memory"
             );
         }
@@ -2587,8 +2652,9 @@ fn consume_ordered(
                 pressure.poll(
                     w.is_pressured(),
                     w.headroom_bytes(),
+                    w.emergency_rss_kb(),
                     std::time::Instant::now(),
-                    utxo_backend.as_utxo_store(),
+                    utxo_backend.as_pressure_relief(),
                     file_cache,
                 )?;
                 if w.is_tripped() {
@@ -3876,13 +3942,13 @@ mod tests {
         let t0 = std::time::Instant::now();
 
         // No pressure and zero headroom: nothing changes.
-        assert_eq!(state.poll(false, 0, t0, Some(&store), &cache).unwrap(), 0);
+        assert_eq!(state.poll(false, 0, u64::MAX, t0, Some(&store), &cache).unwrap(), 0);
         assert_eq!(state.file_cache_bound, 8);
 
         // Rising edge (Stage 0 gentle relief): shrinks file bound 8->6 and
         // calls `trim_allocator()` WITHOUT shedding `RecentUtxoCache` or
         // `HyperClockCache` (`freed == 0`).
-        assert_eq!(state.poll(true, 0, t0, Some(&store), &cache).unwrap(), 0);
+        assert_eq!(state.poll(true, 0, u64::MAX, t0, Some(&store), &cache).unwrap(), 0);
         assert_eq!(state.file_cache_bound, 6);
         assert_eq!(store.cache_stats().unwrap().budget_bytes, 64 << 20);
         assert_eq!(store.block_cache_capacity(), 256 << 20);
@@ -3893,6 +3959,7 @@ mod tests {
                 .poll(
                     true,
                     0,
+                    u64::MAX,
                     t0 + std::time::Duration::from_millis(500),
                     Some(&store),
                     &cache,
@@ -3907,7 +3974,7 @@ mod tests {
         // file bound 6->4).
         let t1 = t0 + PRESSURE_RELIEF_COOLDOWN;
         assert_eq!(
-            state.poll(true, 0, t1, Some(&store), &cache).unwrap(),
+            state.poll(true, 0, u64::MAX, t1, Some(&store), &cache).unwrap(),
             (16 << 20) + (64 << 20)
         );
         assert_eq!(state.file_cache_bound, 4);
@@ -3916,7 +3983,7 @@ mod tests {
         // step (48->36 MiB = 12 MiB, 192->144 MiB = 48 MiB; file bound 4->3).
         let t1b = t1 + PRESSURE_RELIEF_COOLDOWN;
         assert_eq!(
-            state.poll(true, 0, t1b, Some(&store), &cache).unwrap(),
+            state.poll(true, 0, u64::MAX, t1b, Some(&store), &cache).unwrap(),
             (12 << 20) + (48 << 20)
         );
         assert_eq!(state.file_cache_bound, 3);
@@ -3925,22 +3992,22 @@ mod tests {
         // pressure spike takes Stage 0 gentle relief first (file bound 3->2),
         // then if sustained past cooldown sheds caches (36->27 MiB = 9 MiB,
         // 144->108 MiB = 36 MiB; file bound 2->1).
-        assert_eq!(state.poll(false, 0, t1b, Some(&store), &cache).unwrap(), 0);
+        assert_eq!(state.poll(false, 0, u64::MAX, t1b, Some(&store), &cache).unwrap(), 0);
         let t2 = t1b + std::time::Duration::from_millis(10);
-        assert_eq!(state.poll(true, 0, t2, Some(&store), &cache).unwrap(), 0);
+        assert_eq!(state.poll(true, 0, u64::MAX, t2, Some(&store), &cache).unwrap(), 0);
         assert_eq!(state.file_cache_bound, 2);
         let t2b = t2 + PRESSURE_RELIEF_COOLDOWN;
         assert_eq!(
-            state.poll(true, 0, t2b, Some(&store), &cache).unwrap(),
+            state.poll(true, 0, u64::MAX, t2b, Some(&store), &cache).unwrap(),
             (9 << 20) + (36 << 20)
         );
         assert_eq!(state.file_cache_bound, 1);
         // Once `file_cache_bound == 1`, a fresh rising edge after recovery
         // cannot shrink files further so it sheds caches immediately.
-        assert_eq!(state.poll(false, 0, t2b, Some(&store), &cache).unwrap(), 0);
+        assert_eq!(state.poll(false, 0, u64::MAX, t2b, Some(&store), &cache).unwrap(), 0);
         let t2c = t2b + std::time::Duration::from_millis(10);
         assert_eq!(
-            state.poll(true, 0, t2c, Some(&store), &cache).unwrap(),
+            state.poll(true, 0, u64::MAX, t2c, Some(&store), &cache).unwrap(),
             ((27 << 20) - (27 << 20) * 3 / 4) + ((108 << 20) - (108 << 20) * 3 / 4)
         );
 
@@ -3949,7 +4016,7 @@ mod tests {
         let t3 = t2c + std::time::Duration::from_secs(1);
         assert_eq!(
             state
-                .poll(false, 2 << 30, t3, Some(&store), &cache)
+                .poll(false, 2 << 30, u64::MAX, t3, Some(&store), &cache)
                 .unwrap(),
             0
         );
@@ -3958,6 +4025,7 @@ mod tests {
                 .poll(
                     false,
                     2 << 30,
+                    u64::MAX,
                     t3 + std::time::Duration::from_secs(5),
                     Some(&store),
                     &cache,
@@ -3972,6 +4040,7 @@ mod tests {
                 .poll(
                     false,
                     0,
+                    u64::MAX,
                     t3 + std::time::Duration::from_secs(6),
                     Some(&store),
                     &cache
@@ -3986,7 +4055,7 @@ mod tests {
         let mut t_grow = t3 + std::time::Duration::from_secs(7);
         assert_eq!(
             state
-                .poll(false, 2 << 30, t_grow, Some(&store), &cache)
+                .poll(false, 2 << 30, u64::MAX, t_grow, Some(&store), &cache)
                 .unwrap(),
             0
         );
@@ -3994,7 +4063,7 @@ mod tests {
             t_grow += PRESSURE_GROW_COOLDOWN;
             assert_eq!(
                 state
-                    .poll(false, 2 << 30, t_grow, Some(&store), &cache)
+                    .poll(false, 2 << 30, u64::MAX, t_grow, Some(&store), &cache)
                     .unwrap(),
                 0
             );
@@ -4006,7 +4075,7 @@ mod tests {
         t_grow += PRESSURE_GROW_COOLDOWN;
         assert_eq!(
             state
-                .poll(false, 2 << 30, t_grow, Some(&store), &cache)
+                .poll(false, 2 << 30, u64::MAX, t_grow, Some(&store), &cache)
                 .unwrap(),
             0
         );
@@ -4014,27 +4083,87 @@ mod tests {
         // With no store (`None`), file-LRU lever still shrinks down to floor 1
         // and recovers back up to max.
         let mut s2 = PressureState::new(3);
-        assert_eq!(s2.poll(true, 0, t0, None, &cache).unwrap(), 0);
+        assert_eq!(s2.poll(true, 0, u64::MAX, t0, None, &cache).unwrap(), 0);
         assert_eq!(s2.file_cache_bound, 2);
         assert_eq!(
-            s2.poll(true, 0, t0 + PRESSURE_RELIEF_COOLDOWN, None, &cache)
+            s2.poll(true, 0, u64::MAX, t0 + PRESSURE_RELIEF_COOLDOWN, None, &cache)
                 .unwrap(),
             0
         );
         assert_eq!(s2.file_cache_bound, 1);
         assert_eq!(
-            s2.poll(true, 0, t0 + PRESSURE_RELIEF_COOLDOWN * 2, None, &cache)
+            s2.poll(true, 0, u64::MAX, t0 + PRESSURE_RELIEF_COOLDOWN * 2, None, &cache)
                 .unwrap(),
             0
         );
         assert_eq!(s2.file_cache_bound, 1);
-        assert_eq!(s2.poll(false, 2 << 30, t0, None, &cache).unwrap(), 0);
+        assert_eq!(s2.poll(false, 2 << 30, u64::MAX, t0, None, &cache).unwrap(), 0);
         assert_eq!(
-            s2.poll(false, 2 << 30, t0 + PRESSURE_GROW_COOLDOWN, None, &cache)
+            s2.poll(false, 2 << 30, u64::MAX, t0 + PRESSURE_GROW_COOLDOWN, None, &cache)
                 .unwrap(),
             0
         );
         assert_eq!(s2.file_cache_bound, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&file_dir);
+    }
+
+    #[test]
+    fn pressure_state_emergency_band_skips_cooldown_and_sheds_half() {
+        // Real process RSS is always > 0 KiB, so an emergency threshold of
+        // 1 KiB forces the emergency band deterministically without
+        // depending on the host's current memory layout.
+        let dir = tmp_utxo_dir("emergency");
+        let store = UtxoStore::open_tuned(&dir, 256 << 20, 64 << 20).unwrap();
+        let file_dir = make_many_blk_files(4);
+        let cache = ThreadFileCache::with_capacity(&file_dir, 4);
+
+        let mut state = PressureState::new(4);
+        let t0 = std::time::Instant::now();
+        // First rising edge: gentle file-LRU trim only.
+        assert_eq!(
+            state.poll(true, 0, u64::MAX, t0, Some(&store), &cache).unwrap(),
+            0
+        );
+        assert_eq!(state.file_cache_bound, 3);
+        assert_eq!(store.cache_stats().unwrap().budget_bytes, 64 << 20);
+
+        // Emergency band: even 1 ms later (well inside the 2 s cooldown) the
+        // controller sheds 50% of both UTXO caches instead of waiting.
+        let freed = state
+            .poll(
+                true,
+                0,
+                1,
+                t0 + std::time::Duration::from_millis(1),
+                Some(&store),
+                &cache,
+            )
+            .unwrap();
+        assert_eq!(
+            freed,
+            ((64 << 20) - (64 << 20) / 2) + ((256 << 20) - (256 << 20) / 2)
+        );
+        assert_eq!(store.cache_stats().unwrap().budget_bytes, 32 << 20);
+        assert_eq!(store.block_cache_capacity(), 128 << 20);
+        assert_eq!(state.file_cache_bound, 1);
+
+        // A second emergency poll immediately sheds another 50% of what
+        // remains — the band intentionally outruns burst growth.
+        let freed2 = state
+            .poll(
+                true,
+                0,
+                1,
+                t0 + std::time::Duration::from_millis(2),
+                Some(&store),
+                &cache,
+            )
+            .unwrap();
+        assert_eq!(freed2, (16 << 20) + (64 << 20));
+        assert_eq!(store.cache_stats().unwrap().budget_bytes, 16 << 20);
+        assert_eq!(store.block_cache_capacity(), 64 << 20);
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&file_dir);

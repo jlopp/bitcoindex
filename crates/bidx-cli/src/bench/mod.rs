@@ -728,6 +728,12 @@ impl<'a> BenchUtxo<'a> {
         }
     }
 
+    /// Cache-bearing backend for the adaptive pressure controller.
+    fn as_pressure_relief(&self) -> Option<&dyn crate::pipeline::PressureRelief> {
+        self.as_rocks()
+            .map(|s| s as &dyn crate::pipeline::PressureRelief)
+    }
+
     fn perf_properties(&self) -> Vec<(String, String)> {
         match self {
             BenchUtxo::Rocks(store) => store.perf_properties(),
@@ -1441,6 +1447,25 @@ fn grow_rss_kb(max_rss_kb: u64) -> u64 {
     max_rss_kb / 100 * bidx_core::mem::GROW_PCT
 }
 
+/// Emergency band as a percentage of the *effective* hard ceiling. Above this
+/// line relief skips the normal cooldown and sheds 50% per step: the process is
+/// one compaction burst away from the hard limit, so gentle 25% steps are too
+/// slow to matter.
+pub(crate) const EMERGENCY_PCT: u64 = 95;
+
+/// Emergency threshold in KiB for a given effective ceiling.
+fn emergency_rss_kb(max_rss_kb: u64) -> u64 {
+    max_rss_kb / 100 * EMERGENCY_PCT
+}
+
+/// Absolute floor for the live dynamic ceiling.
+///
+/// The dynamic ceiling (`rss + MemAvailable - reserve`) collapses toward zero
+/// on a host that is genuinely OOM, which would otherwise make the watchdog
+/// abort at a tiny RSS and produce a misleading "limit 0 MiB" message. Below
+/// this floor the run is already doomed, so clamp rather than thrash.
+pub(crate) const MIN_DYNAMIC_CEILING_KB: u64 = 512 * 1024;
+
 /// Compute safe byte headroom for growing previously shed caches from a live
 /// `(rss_kb, max_rss_kb, host_available_kb, host_total_kb)` sample.
 ///
@@ -1474,6 +1499,36 @@ pub(crate) fn compute_headroom_bytes(
     safe_kb.saturating_mul(1024).min(usize::MAX as u64) as usize
 }
 
+/// Effective hard ceiling for the current sample.
+///
+/// The static plan ceiling is a *startup* estimate; `MemAvailable` includes
+/// reclaimable page cache, so RSS can legitimately exceed it while the host
+/// still has ample free RAM (the height-839000 failure mode). The live ceiling
+/// `rss + MemAvailable - reserve` tracks the actual distance to OOM, so the
+/// watchdog aborts only when continuing would genuinely risk the kernel OOM
+/// killer. The result is floored at the static plan so a transient
+/// `MemAvailable` dip cannot make the watchdog more aggressive than the plan's
+/// own accounting, and at [`MIN_DYNAMIC_CEILING_KB`] so a genuinely OOM host
+/// fails with a sane message rather than a near-zero limit.
+pub(crate) fn effective_ceiling_kb(
+    rss_kb: u64,
+    static_ceiling_kb: u64,
+    host_available_kb: u64,
+    host_total_kb: u64,
+) -> u64 {
+    // Sub-floor ceilings are synthetic test limits, not production plans: the
+    // planner never emits one (`MIN_CEILING_KB`). Keep them fully deterministic
+    // so a 1 KiB test limit trips immediately instead of being rescued by the
+    // live host headroom.
+    if static_ceiling_kb < MIN_DYNAMIC_CEILING_KB {
+        return static_ceiling_kb;
+    }
+    let dynamic = bidx_core::mem::dynamic_ceiling_kb(rss_kb, host_available_kb, host_total_kb);
+    dynamic
+        .max(static_ceiling_kb)
+        .max(MIN_DYNAMIC_CEILING_KB)
+}
+
 /// Decide whether an RSS sample exceeds the ceiling, logging the trip once at
 /// the moment it happens (so the message is present even if the caller is slow
 /// to observe the flag). Split out so the trip branch — including its log line
@@ -1502,6 +1557,7 @@ fn rss_trips(rss_kb: u64, max_rss_kb: u64) -> bool {
 /// been forced out to swap.
 const SWAP_PRESSURE_KB: u64 = 512 * 1024; // 512 MiB
 
+#[cfg(test)]
 fn poll_watchdog_sample(
     rss_kb: u64,
     swap_kb: u64,
@@ -1532,6 +1588,56 @@ fn poll_watchdog_sample(
     rss_trips(rss_kb, max_rss_kb)
 }
 
+/// Live form of [`poll_watchdog_sample`] used by the production watchdog
+/// thread.
+///
+/// The hard ceiling is recomputed every poll from `rss + MemAvailable` rather
+/// than frozen at startup, because `MemAvailable` includes reclaimable page
+/// cache that the indexer itself evicts as it reads `blk*.dat`/SST files. A
+/// static ceiling derived once at startup aborted a healthy run at height
+/// 839000 with 25% of RAM still free; the live ceiling only trips when the
+/// kernel's own available-memory estimate says the process is genuinely about
+/// to OOM.
+///
+/// Soft/recover/grow thresholds stay anchored to the static plan so cache
+/// growth remains conservative; only the hard trip line floats.
+fn poll_watchdog_live(
+    rss_kb: u64,
+    swap_kb: u64,
+    static_ceiling_kb: u64,
+    soft_kb: u64,
+    recover_kb: u64,
+    grow_kb: u64,
+    host_available_kb: u64,
+    host_total_kb: u64,
+    pressured: &std::sync::atomic::AtomicBool,
+    headroom_bytes: &std::sync::atomic::AtomicUsize,
+) -> bool {
+    let footprint_kb = rss_kb.saturating_add(swap_kb);
+    if footprint_kb > soft_kb || swap_kb > SWAP_PRESSURE_KB {
+        pressured.store(true, Ordering::SeqCst);
+        headroom_bytes.store(0, Ordering::Relaxed);
+    } else {
+        if footprint_kb < recover_kb {
+            pressured.store(false, Ordering::SeqCst);
+        }
+        if footprint_kb < grow_kb && swap_kb == 0 {
+            let hb =
+                compute_headroom_bytes(footprint_kb, static_ceiling_kb, host_available_kb, host_total_kb);
+            headroom_bytes.store(hb, Ordering::Relaxed);
+        } else {
+            headroom_bytes.store(0, Ordering::Relaxed);
+        }
+    }
+    let ceiling = effective_ceiling_kb(
+        rss_kb,
+        static_ceiling_kb,
+        host_available_kb,
+        host_total_kb,
+    );
+    rss_trips(rss_kb, ceiling)
+}
+
 impl OomWatchdog {
     /// Start a watchdog that aborts above `max_rss_kb`, signals pressure above
     /// `SOFT_PCT` (or `>512 MiB` `VmSwap`), and computes safe cache-recovery
@@ -1551,13 +1657,17 @@ impl OomWatchdog {
             std::thread::sleep(std::time::Duration::from_millis(200));
             let rss = ResourceSample::now().rss_kb;
             let swap = metrics::vm_swap_kb();
-            if poll_watchdog_sample(
+            // Read `MemAvailable` once per poll: the live ceiling and the
+            // growth-headroom estimate must come from the same sample.
+            let avail = bidx_core::mem::mem_available_kb();
+            if poll_watchdog_live(
                 rss,
                 swap,
                 max_rss_kb,
                 soft_kb,
                 recover_kb,
                 grow_kb,
+                avail,
                 host_total_kb,
                 &p2,
                 &h2,
@@ -1601,6 +1711,28 @@ impl OomWatchdog {
     #[cfg(test)]
     pub(crate) fn recover_rss_kb(&self) -> u64 {
         recover_rss_kb(self.max_rss_kb)
+    }
+
+    /// Emergency threshold (KiB) for the *live* effective ceiling.
+    ///
+    /// The production watchdog floats its hard ceiling with `MemAvailable`, so
+    /// the emergency band must be computed from the same live ceiling each
+    /// call; the consumer passes this to `PressureState` to decide when to skip
+    /// the normal relief cooldown. Sub-floor (test) ceilings are returned as-is
+    /// to stay consistent with [`effective_ceiling_kb`].
+    pub(crate) fn emergency_rss_kb(&self) -> u64 {
+        if self.max_rss_kb < MIN_DYNAMIC_CEILING_KB {
+            return self.max_rss_kb;
+        }
+        let rss = crate::bench::metrics::ResourceSample::now().rss_kb;
+        let avail = bidx_core::mem::mem_available_kb();
+        let total = bidx_core::mem::mem_total_kb();
+        emergency_rss_kb(effective_ceiling_kb(
+            rss,
+            self.max_rss_kb,
+            avail,
+            total,
+        ))
     }
 
     /// Error to return once tripped. Names the caches and the thread count as
@@ -1801,8 +1933,9 @@ fn bench_consume(
                     if let Err(e) = pressure.poll(
                         w.is_pressured(),
                         w.headroom_bytes(),
+                        w.emergency_rss_kb(),
                         std::time::Instant::now(),
-                        utxo.and_then(BenchUtxo::as_rocks),
+                        utxo.and_then(BenchUtxo::as_pressure_relief),
                         file_cache,
                     ) {
                         let _ = finish_sink(&mut sink_tx, &mut sink_handle);

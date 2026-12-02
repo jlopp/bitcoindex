@@ -32,8 +32,14 @@ use std::path::Path;
 pub const NUM_UTXO_SHARDS: usize = 64;
 const SHARD_MASK: usize = NUM_UTXO_SHARDS - 1;
 
-/// Approximate memory cost per resident shard-cache entry (`[u8; 36]` + `UtxoValue` + ring/map overhead).
-const SHARD_ENTRY_BYTES: usize = 128;
+/// Approximate memory cost per resident shard-cache entry.
+///
+/// The shard cache stores each live UTXO twice: once in an `FxHashMap` slot
+/// (`[u8;36]` key + `UtxoValue` + hash, with the map kept at ~87% load) and
+/// once in the FIFO ring (`[u8;36]`, plus a `VecDeque` slot). Counting only the
+/// logical key+value understates RSS by ~20%, which let the planned shard-cache
+/// budget overshoot the watchdog ceiling by ~1.5 GiB on a 7 GiB budget.
+const SHARD_ENTRY_BYTES: usize = 152;
 
 #[inline]
 pub fn shard_for_key(key: &[u8; 36]) -> usize {
@@ -53,6 +59,11 @@ struct ShardCache {
     map: FxHashMap<[u8; 36], UtxoValue>,
     fifo: std::collections::VecDeque<[u8; 36]>,
     max_entries: usize,
+    /// Current byte budget for this shard. Lowered under memory pressure and
+    /// restored by `grow_to`, so cache capacity is no longer a one-way trip.
+    budget_bytes: usize,
+    /// Planned byte budget this shard opened with; growth is clamped here.
+    max_budget_bytes: usize,
     hits: u64,
     misses: u64,
 }
@@ -64,6 +75,8 @@ impl ShardCache {
             map: FxHashMap::with_capacity_and_hasher(max_entries.min(65_536), Default::default()),
             fifo: std::collections::VecDeque::with_capacity(max_entries.min(65_536)),
             max_entries,
+            budget_bytes,
+            max_budget_bytes: budget_bytes,
             hits: 0,
             misses: 0,
         }
@@ -124,6 +137,38 @@ impl ShardCache {
     fn drain_all(&mut self) -> Vec<([u8; 36], UtxoValue)> {
         self.fifo.clear();
         self.map.drain().collect()
+    }
+
+    /// Lower the resident-entry cap, evicting oldest FIFO entries into `evicted`
+    /// so the caller can persist them to RocksDB without losing unspent UTXOs.
+    /// Returns the number of entries evicted.
+    fn shrink_to(&mut self, max_entries: usize, evicted: &mut Vec<([u8; 36], UtxoValue)>) -> usize {
+        let before = self.map.len();
+        self.max_entries = max_entries;
+        while self.map.len() > self.max_entries {
+            let Some(old_key) = self.fifo.pop_front() else {
+                break; // coverage-exempt — every map entry has one fifo slot
+            };
+            if let Some(old_val) = self.map.remove(&old_key) {
+                evicted.push((old_key, old_val));
+            }
+        }
+        // Release ghost-key fifo slots and excess map capacity so the shrink
+        // actually lowers RSS rather than just the logical entry count.
+        if self.fifo.len() > self.map.len().saturating_mul(2).max(1024) {
+            let map_ref = &self.map;
+            self.fifo.retain(|k| map_ref.contains_key(k));
+        }
+        self.fifo.shrink_to_fit();
+        self.map.shrink_to_fit();
+        before - self.map.len()
+    }
+
+    /// Raise the resident-entry cap (memory is committed lazily as outputs are
+    /// admitted), returning the new cap.
+    fn grow_to(&mut self, max_entries: usize) -> usize {
+        self.max_entries = max_entries;
+        self.max_entries
     }
 }
 
@@ -302,6 +347,94 @@ impl ShardedUtxoEngine {
     pub fn into_inner_flushed(self) -> Result<UtxoStore, UtxoError> {
         self.flush()?;
         Ok(self.backing)
+    }
+
+    /// Shed shard-cache memory under watchdog pressure.
+    ///
+    /// The 64 shard caches own the bulk write-back RAM budget on the default
+    /// `bidx run` path, but they were previously invisible to
+    /// `PressureState`: only the backing `UtxoStore` (whose own recent cache is
+    /// disabled) was trimmed, so the process could be aborted at the hard
+    /// ceiling with several GiB still pinned in shard caches. This evicts the
+    /// oldest entries down to `num/denom` of the current per-shard budget,
+    /// persists them to RocksDB in one batch, and shrinks the backing block
+    /// cache by the same factor. Returns the bytes of capacity removed.
+    pub fn relieve_pressure(&self, num: usize, denom: usize) -> Result<usize, UtxoError> {
+        let denom = denom.max(1);
+        let num = num.min(denom);
+        let mut freed = 0usize;
+        let mut evicted: Vec<([u8; 36], UtxoValue)> = Vec::new();
+        for sh in &self.shards {
+            let mut g = sh.lock();
+            let target_bytes = (g.budget_bytes / denom * num).max(SHARD_ENTRY_BYTES);
+            if target_bytes < g.budget_bytes {
+                freed += g.budget_bytes - target_bytes;
+                g.budget_bytes = target_bytes;
+                let target_entries = target_bytes / SHARD_ENTRY_BYTES;
+                g.shrink_to(target_entries, &mut evicted);
+            }
+        }
+        if !evicted.is_empty() {
+            self.backing.write_raw_puts_and_deletes(
+                evicted.into_iter(),
+                std::iter::empty::<[u8; 36]>(),
+                None,
+            )?;
+        }
+        // The backing store's own recent cache is disabled, but its shared
+        // HyperClockCache is the other large RocksDB-side consumer.
+        freed += self.backing.relieve_pressure()?;
+        if freed > 0 {
+            bidx_core::trim_allocator();
+        }
+        Ok(freed)
+    }
+
+    /// Restore previously shed shard-cache budgets toward their planned caps.
+    ///
+    /// Growth is bounded by `max_add_bytes` (the watchdog's live host-headroom
+    /// estimate) and by each shard's initial planned budget. Memory is
+    /// committed lazily as new outputs are admitted, so a growth step never
+    /// itself allocates the whole increment.
+    pub fn reclaim_headroom(&self, max_add_bytes: usize) -> usize {
+        if max_add_bytes == 0 {
+            return 0;
+        }
+        let mut added = 0usize;
+        for sh in &self.shards {
+            if added >= max_add_bytes {
+                break;
+            }
+            let mut g = sh.lock();
+            if g.budget_bytes >= g.max_budget_bytes {
+                continue;
+            }
+            let step = (g.budget_bytes / 4).max(SHARD_ENTRY_BYTES);
+            let target = g
+                .budget_bytes
+                .saturating_add(step)
+                .min(g.max_budget_bytes)
+                .min(g.budget_bytes.saturating_add(max_add_bytes - added));
+            if target > g.budget_bytes {
+                added += target - g.budget_bytes;
+                g.budget_bytes = target;
+                g.grow_to(target / SHARD_ENTRY_BYTES);
+            }
+        }
+        added
+    }
+
+    /// Total byte budget currently assigned across all 64 shard caches.
+    pub fn cache_budget_bytes(&self) -> usize {
+        self.shards.iter().map(|sh| sh.lock().budget_bytes).sum()
+    }
+
+    /// Total planned (pre-pressure) byte budget across all 64 shard caches.
+    pub fn max_cache_budget_bytes(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|sh| sh.lock().max_budget_bytes)
+            .sum()
     }
 
     /// Apply a contiguous window of blocks in parallel across all 64 shards,
@@ -932,6 +1065,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
+    #[test]
+    fn sharded_engine_relieve_pressure_evicts_and_reclaims_shard_cache() {
+        let dir = temp_dir("shard_pressure");
+        // 64 shards * 4 entries each = 256 entries of budget.
+        let per_shard = SHARD_ENTRY_BYTES * 4;
+        let plan = bidx_core::MemoryPlan {
+            ceiling_kb: 64 * 1024,
+            block_cache_bytes: 8 << 20,
+            recent_cache_bytes: NUM_UTXO_SHARDS * per_shard,
+            memtable_budget_bytes: 8 << 20,
+            file_cache_files: 1,
+        };
+        let engine = ShardedUtxoEngine::open_planned_bulk(&dir, &plan).unwrap();
+        let planned = engine.max_cache_budget_bytes();
+        assert_eq!(planned, NUM_UTXO_SHARDS * per_shard);
+        assert_eq!(engine.cache_budget_bytes(), planned);
+
+        // Load 4 entries into every shard via one window of outputs.
+        let mut row = BlockRow {
+            height: 0,
+            hash: [1; 32],
+            ..BlockRow::default()
+        };
+        let mut txs = Vec::new();
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for s in 0..NUM_UTXO_SHARDS {
+            let mut txid = [0u8; 32];
+            txid[0] = s as u8;
+            txid[1] = 0xAA;
+            txs.push(TxRow {
+                height: 0,
+                tx_index: s as u16,
+                txid,
+                output_count: 4,
+                ..TxRow::default()
+            });
+            ins.push(InputRow {
+                height: 0,
+                tx_index: s as u16,
+                input_index: 0,
+                is_coinbase: true,
+                ..InputRow::default()
+            });
+            for v in 0..4u16 {
+                outs.push(OutputRow {
+                    height: 0,
+                    tx_index: s as u16,
+                    output_index: v,
+                    value_sat: 10_000 + v as u64,
+                    script_type: ScriptType::P2WPKH as u8,
+                    address_hash: [s as u8; 32],
+                    ..OutputRow::default()
+                });
+            }
+        }
+        let mut window = [WindowBlock {
+            height: 0,
+            block_row: &mut row,
+            txs: &mut txs,
+            inputs: &mut ins,
+            outputs: &outs,
+        }];
+        let stats = engine.apply_window_parallel(&mut window).unwrap();
+        assert_eq!(stats.missing, 0);
+        let (entries, _, _) = engine.total_cached_entries_and_hits();
+        assert_eq!(entries, NUM_UTXO_SHARDS * 4, "all outputs cached");
+
+        // A 50% emergency shed halves every shard's budget, persists evicted
+        // entries to RocksDB, and reports the removed capacity.
+        let freed = engine.relieve_pressure(1, 2).unwrap();
+        assert_eq!(freed, planned / 2, "half of shard budgets freed");
+        assert_eq!(engine.cache_budget_bytes(), planned / 2);
+        let (entries_after, _, _) = engine.total_cached_entries_and_hits();
+        assert_eq!(entries_after, NUM_UTXO_SHARDS * 2);
+        // Evicted entries are not lost: every one is readable from the backing.
+        for s in 0..NUM_UTXO_SHARDS {
+            let mut txid = [0u8; 32];
+            txid[0] = s as u8;
+            txid[1] = 0xAA;
+            let mut found = 0;
+            for v in 0..4u32 {
+                if engine
+                    .backing()
+                    .get_raw_key(&make_outpoint_key(&txid, v))
+                    .unwrap()
+                    .is_some()
+                {
+                    found += 1;
+                }
+            }
+            assert_eq!(found, 2, "shard {s}: 2 evicted entries must be in RocksDB");
+        }
+
+        // Further shedding continues below 50%: 75%-retain on the remaining
+        // half removes another 1/8 of the planned budget. (The backing block
+        // cache is at its 64 MiB floor here, so it contributes nothing.)
+        let freed2 = engine.relieve_pressure(3, 4).unwrap();
+        assert_eq!(freed2, planned / 8);
+        assert_eq!(engine.cache_budget_bytes(), planned * 3 / 8);
+
+        // Reclaim restores capacity in bounded steps and never exceeds the
+        // planned cap, even with a huge headroom estimate.
+        let mut restored = 0;
+        for _ in 0..16 {
+            restored += engine.reclaim_headroom(usize::MAX / 4);
+        }
+        assert_eq!(engine.cache_budget_bytes(), planned);
+        assert!(restored > 0);
+        assert_eq!(engine.reclaim_headroom(1 << 30), 0, "at cap: no-op");
+
+        // Zero headroom is a no-op.
+        assert_eq!(engine.reclaim_headroom(0), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sharded_engine_bulk_open_selective_admission_and_pipelined_commit() {
         let dir = temp_dir("bulk_parity");

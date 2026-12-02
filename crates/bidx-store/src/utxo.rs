@@ -3134,13 +3134,27 @@ impl UtxoStore {
     /// effect.
     pub fn relieve_pressure(&self) -> Result<usize, UtxoError> {
         use bidx_core::mem::{SHED_DENOM, SHED_NUM};
+        self.relieve_pressure_fraction(SHED_NUM, SHED_DENOM)
+    }
+
+    /// [`Self::relieve_pressure`] with an explicit retention fraction
+    /// (`num / denom`). The watchdog uses `3/4` for normal pressure and `1/2`
+    /// for the emergency band just below the hard ceiling, where a 25% step is
+    /// too slow to outrun a compaction burst.
+    pub fn relieve_pressure_fraction(
+        &self,
+        num: usize,
+        denom: usize,
+    ) -> Result<usize, UtxoError> {
+        let denom = denom.max(1);
+        let num = num.min(denom);
         let mut freed = 0usize;
         if let Some(ref recent) = self.recent {
             let target = {
                 let c = recent.lock();
                 // Never below one entry's worth, so the cache cannot be shrunk
                 // into a state where it holds nothing yet reports as enabled.
-                (c.budget_bytes / SHED_DENOM * SHED_NUM).max(CACHE_ENTRY_COST)
+                (c.budget_bytes / denom * num).max(CACHE_ENTRY_COST)
             };
             self.evict_recent_to(max_entries_for(target))?;
             let mut c = recent.lock();
@@ -3155,7 +3169,7 @@ impl UtxoStore {
             let cur = self
                 .block_cache_bytes
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let target = (cur / SHED_DENOM * SHED_NUM).max(64 << 20); // never below 64 MiB
+            let target = (cur / denom * num).max(64 << 20); // never below 64 MiB
             if target < cur {
                 cache.set_capacity(target);
                 self.block_cache_bytes

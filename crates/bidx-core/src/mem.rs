@@ -106,6 +106,26 @@ pub const SHED_DENOM: usize = 4;
 pub const GROW_NUM: usize = 5;
 pub const GROW_DENOM: usize = 4;
 
+/// Live "distance to OOM" ceiling in KiB.
+///
+/// The static [`MemoryPlan::ceiling_kb`] is derived from `MemAvailable` once at
+/// startup, but `MemAvailable` is not consumed 1:1 by our RSS: as the indexer
+/// reads `blk*.dat`/SST files, reclaimable page cache is dropped, so the host
+/// can still report many GiB available while our RSS is above the static plan.
+/// Aborting on the static number alone killed runs with 25% of RAM free.
+///
+/// `rss + MemAvailable` is the kernel's own estimate of the most this process
+/// could still occupy before the OOM killer fires. Subtracting the OS/runtime
+/// reserve (`total/16 + RUNTIME_RESERVE_KB`) gives a live ceiling that tracks
+/// reality: it rises when page cache is reclaimable and falls when another
+/// process eats RAM.
+pub fn dynamic_ceiling_kb(rss_kb: u64, available_kb: u64, total_kb: u64) -> u64 {
+    let reserve_kb = (total_kb / RESERVE_FRACTION_DENOM).saturating_add(RUNTIME_RESERVE_KB);
+    rss_kb
+        .saturating_add(available_kb)
+        .saturating_sub(reserve_kb)
+}
+
 /// Percentage of the *cache* budget given to the recent-UTXO cache.
 ///
 /// Set to `52%` (leaving `48%` for RocksDB's shared `HyperClockCache`) so on
@@ -532,6 +552,28 @@ mod tests {
             plan_cache_budget(16 * 1024 * 1024, 16 * 1024 * 1024),
             p.caches()
         );
+    }
+
+    #[test]
+    fn dynamic_ceiling_tracks_live_distance_to_oom() {
+        let total = 32 * 1024 * 1024; // 32 GiB
+        let reserve = total / RESERVE_FRACTION_DENOM + RUNTIME_RESERVE_KB;
+
+        // RSS above the static plan but the host still has plenty of
+        // reclaimable/free RAM: the live ceiling keeps the run alive.
+        let rss = 23 * 1024 * 1024; // 23 GiB
+        let avail = 8 * 1024 * 1024; // 8 GiB (25% free)
+        let live = dynamic_ceiling_kb(rss, avail, total);
+        assert_eq!(live, rss + avail - reserve);
+        assert!(live > rss, "live ceiling must leave room to keep running");
+
+        // As another process eats RAM, the live ceiling collapses toward RSS.
+        let tight = dynamic_ceiling_kb(rss, 1024 * 1024, total);
+        assert!(tight < live);
+        assert!(tight <= rss + 1024 * 1024);
+
+        // Zero available memory never underflows into a bogus huge ceiling.
+        assert_eq!(dynamic_ceiling_kb(rss, 0, total), rss.saturating_sub(reserve));
     }
 
     #[test]
