@@ -13,9 +13,10 @@
 //!   1. **Snapshot 1 (Post-Bulk Load)**: ~118 blocks covering `P2PKH`, `P2SH`
 //!      (nested segwit), `P2WPKH`, `P2WSH`, `P2TR`, multi-output fan-out to the
 //!      same address in one tx, partial + full spends, self-spends, `OP_RETURN`,
-//!      >25 txs on a hot address (exercising `/txs/chain/:last_seen_txid`
-//!      pagination), and shared address prefixes (`/address-prefix/:prefix`).
-//!      Indexed via `bidx init-db` -> `bidx parse` -> `bidx load --network regtest`.
+//!      >25 txs on a hot address (exercising
+//!      > `/txs/chain/:last_seen_txid` pagination), and shared address prefixes
+//!      > (`/address-prefix/:prefix`). Indexed via `bidx init-db` ->
+//!      > `bidx parse` -> `bidx load --network regtest`.
 //!   2. **Snapshot 2 (Live Tip Sync)**: ~10 blocks mined live while `bidx live
 //!      --ch-live`, `Blockstream/electrs`, and `spesmilo/electrumx` follow via
 //!      ZMQ/RPC, spending Phase A UTXOs and funding brand-new live addresses.
@@ -621,6 +622,7 @@ struct ScenarioState {
     prefixes: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_convergence(
     label: &str,
     expected_height: u32,

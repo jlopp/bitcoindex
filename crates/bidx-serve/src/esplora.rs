@@ -1035,7 +1035,7 @@ impl<'a> Esplora<'a> {
     ) -> (Response, Option<bidx_live::MempoolUpdate>) {
         let trimmed = raw_hex_body.trim();
         if trimmed.is_empty()
-            || trimmed.len() % 2 != 0
+            || !trimmed.len().is_multiple_of(2)
             || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
         {
             return (Response::bad_request("invalid raw transaction hex"), None);
@@ -2130,9 +2130,7 @@ mod tests {
 
     #[test]
     fn tx_detail_survives_missing_block_and_malformed_txid_fallbacks() {
-        let tx = format!(
-            r#"{{"data":[{{"txid":"zz","height":100,"tx_index":0,"version":1,"locktime":0,"size":100,"weight":400,"fee":"1","output_count":1}}],"rows":1}}"#,
-        );
+        let tx = r#"{"data":[{"txid":"zz","height":100,"tx_index":0,"version":1,"locktime":0,"size":100,"weight":400,"fee":"1","output_count":1}],"rows":1}"#.to_string();
         let spends = r#"{"data":[{"spent_vout":0,"spending_txid":"zz","spending_input_index":0,"height":2,"block_hash":"zz","block_time":5}],"rows":1}"#;
         let inputs = r#"{"data":[{"input_index":0,"prev_txid":"0000000000000000000000000000000000000000000000000000000000000000","prev_vout":4294967295,"sequence":0,"is_coinbase":0,"spent_value_sat":"0","spent_script_type":0,"spent_address_hash":"00"}],"rows":1}"#;
         let (s, _) = store(

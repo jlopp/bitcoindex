@@ -555,7 +555,9 @@ mod tests {
         p
     }
 
-    fn sample_scripts() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    type ScriptSamples = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+    fn sample_scripts() -> ScriptSamples {
         // P2PKH
         let mut p2pkh = vec![0x76, 0xa9, 0x14];
         p2pkh.extend_from_slice(&[0x11; 20]);

@@ -379,6 +379,7 @@ pub(crate) fn should_export_live_utxos(
 /// A parse-stage message: either a fully-parsed block, or a "skipped"
 /// marker for a height whose block hash is in the orphan set (we skip its
 /// data but must still advance the ordered consumer past that height).
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum WorkItem {
     Block { height: u32, block: FullBlock },
     Skipped { height: u32 },
@@ -1248,6 +1249,7 @@ fn run_parse_parallel_partitions(
             let mut local_rev_ns = 0u64;
             let mut local_sink_ns = 0u64;
 
+            #[allow(clippy::large_enum_variant)]
             enum ActivePartSink {
                 Parquet(ParquetSink, Option<Sender<u32>>),
                 Direct(bidx_loader::live_insert::LiveChWriter),
@@ -1485,11 +1487,10 @@ fn log_part_skew(part_walls: &[(u32, u64, u64)], part_workers: usize) {
         .max_by_key(|&&(_, _, ns)| ns)
         .map(|&(id, _, _)| id)
         .unwrap_or(0);
-    let skew_milli = if mean > 0 {
-        (max.saturating_mul(1000) / mean) as u32
-    } else {
-        0
-    };
+    let skew_milli = max
+        .saturating_mul(1000)
+        .checked_div(mean)
+        .unwrap_or(0) as u32;
     info!(
         parts = walls.len(),
         part_workers,
@@ -2113,6 +2114,10 @@ impl ThreadFileCache {
     }
 }
 
+/// Shared LRU of open rev-file handles.
+type RevFileLru =
+    Arc<parking_lot::Mutex<(std::collections::VecDeque<u32>, FxHashMap<u32, Arc<RevFile>>)>>;
+
 /// Thread-safe shared LRU cache of opened [`RevFile`] instances (`revNNNNN.dat`)
 /// for parallel spend resolution when `--use-rev-files` is enabled (Project 5).
 #[derive(Clone)]
@@ -2120,7 +2125,7 @@ pub(crate) struct ThreadRevCache {
     blocks_dir: PathBuf,
     xor_key: Option<[u8; 8]>,
     capacity: usize,
-    inner: Arc<parking_lot::Mutex<(std::collections::VecDeque<u32>, FxHashMap<u32, Arc<RevFile>>)>>,
+    inner: RevFileLru,
 }
 
 impl ThreadRevCache {
@@ -2512,6 +2517,7 @@ impl PressureState {
 /// Sink destination for `consume_ordered`: either local Parquet part files
 /// (optionally streamed to ClickHouse per closed part) or direct `RowBinary`
 /// pipes into ClickHouse (`--direct-clickhouse`).
+#[allow(clippy::large_enum_variant)]
 enum SinkBackend {
     Parquet {
         out_dir: PathBuf,
@@ -2807,6 +2813,7 @@ fn reap_dead_sink(sink_handle: std::thread::JoinHandle<Result<()>>) -> anyhow::E
 }
 
 /// A message from the ordered consumer to the sink thread.
+#[allow(clippy::large_enum_variant)]
 enum SinkMsg {
     /// An enriched block (fees filled, total_fee set, inputs enriched with spent_*).
     Block { block: FullBlock },
@@ -3219,7 +3226,7 @@ mod tests {
     #[test]
     fn inspect_block_out_of_range_returns_err() {
         let (dir, _) = make_chain(2);
-        let e = inspect_block(&dir, 99).err().expect("should error");
+        let e = inspect_block(&dir, 99).expect_err("should error");
         assert!(format!("{:#}", e).contains("out of range"), "got {}", e);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3462,8 +3469,7 @@ mod tests {
             prebuilt_rev_index: None,
             rpc_transport: None,
         })
-        .err()
-        .expect("should error");
+        .expect_err("should error");
         assert!(format!("{:#}", e).contains("empty range"));
         let _ = fs::remove_dir_all(&blocks_dir);
         let _ = fs::remove_dir_all(&out);
@@ -3864,7 +3870,7 @@ mod tests {
                     s.spawn(move || {
                         b.wait();
                         let blk = c.block_bytes(&loc(0)).unwrap();
-                        assert_eq!((&*blk).len() as u32, loc(0).record_len - 8);
+                        assert_eq!(blk.len() as u32, loc(0).record_len - 8);
                         blk.file
                     })
                 })
@@ -3942,7 +3948,7 @@ mod tests {
         // `map.write()` inside `touch` while still holding `map.read()`.
         cache.inner.capacity.store(1, Ordering::Relaxed);
         let blk0 = cache.block_bytes(&loc(0)).unwrap();
-        assert_eq!((&*blk0).len() as u32, loc(0).record_len - 8);
+        assert_eq!(blk0.len() as u32, loc(0).record_len - 8);
         assert_eq!(cache.resident(), 1);
         assert_eq!(cache.inner.lru.lock().len(), 1);
         drop(blk0);
@@ -3970,7 +3976,7 @@ mod tests {
                     for step in 0..400u32 {
                         let fid = (step + t) % n_files;
                         let blk = c.block_bytes(&loc(fid)).unwrap();
-                        assert_eq!((&*blk).len() as u32, loc(fid).record_len - 8);
+                        assert_eq!(blk.len() as u32, loc(fid).record_len - 8);
                     }
                 });
             }
@@ -4776,8 +4782,7 @@ mod tests {
             prebuilt_rev_index: None,
             rpc_transport: None,
         })
-        .err()
-        .expect("missing credentials must fail");
+        .expect_err("missing credentials must fail");
         assert!(format!("{:#}", e).contains("init RPC client"), "got: {e:#}");
         let _ = fs::remove_dir_all(&blocks_dir);
         let _ = fs::remove_dir_all(&out);
@@ -6508,8 +6513,8 @@ mod tests {
         assert_eq!(n1, 64);
         assert_eq!(n4, 64);
         assert_eq!(raw1.len(), raw4.len());
-        let mut rows1: Vec<&[u8]> = raw1.chunks_exact(86).collect();
-        let mut rows4: Vec<&[u8]> = raw4.chunks_exact(86).collect();
+        let mut rows1: Vec<&[u8]> = raw1.as_chunks::<86>().0.iter().map(|c| &c[..]).collect();
+        let mut rows4: Vec<&[u8]> = raw4.as_chunks::<86>().0.iter().map(|c| &c[..]).collect();
         rows1.sort();
         rows4.sort();
         assert_eq!(rows1, rows4, "parallel ranges must export the same rows");

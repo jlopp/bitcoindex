@@ -34,8 +34,8 @@ pub fn get_nofile_limits() -> Option<NofileLimits> {
     let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) };
     if rc == 0 {
         Some(NofileLimits {
-            soft: rlim.rlim_cur as u64,
-            hard: rlim.rlim_max as u64,
+            soft: rlim.rlim_cur,
+            hard: rlim.rlim_max,
         })
     } else {
         // coverage-exempt: getrlimit(RLIMIT_NOFILE) cannot fail with a valid struct pointer on Linux

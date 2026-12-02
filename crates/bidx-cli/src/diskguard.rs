@@ -115,7 +115,7 @@ impl DiskGuardConfig {
 
         if projection_available && free_at_end < min_free_bytes {
             let deficit_bytes = min_free_bytes.saturating_sub(free_at_end);
-            let need_gib = (deficit_bytes + (1 << 30) - 1) / (1 << 30);
+            let need_gib = deficit_bytes.div_ceil(1 << 30);
             anyhow::bail!(
                 "insufficient disk space: projecting the {} index to height {} \
                  needs ~{:.1} GiB more disk than will remain free (projected free at \
@@ -205,11 +205,11 @@ impl DiskRecorder {
     /// call.
     pub fn on_block_applied(&self, height: u32) -> Result<bool> {
         let step = bidx_core::disk::checkpoint_step();
-        if height == 0 || height % step != 0 {
+        if height == 0 || !height.is_multiple_of(step) {
             return Ok(false);
         }
         let mut g = self.state.lock().unwrap();
-        if g.map_or(false, |lh| height <= lh) {
+        if g.is_some_and(|lh| height <= lh) {
             return Ok(false);
         }
         let total = self.cfg.current_total_bytes();
@@ -294,7 +294,7 @@ mod tests {
         )
         .unwrap();
         let r = cfg.run_pre_flight(1_000_000_000, 100_000, bidx_core::MIN_FREE_BYTES);
-        let e = r.err().expect("should bail");
+        let e = r.expect_err("should bail");
         let s = format!("{:#}", e);
         assert!(s.contains("insufficient disk space"), "got: {}", s);
         assert!(s.contains("GiB"), "need GiB units, got: {}", s);

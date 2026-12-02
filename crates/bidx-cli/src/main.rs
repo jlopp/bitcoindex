@@ -1594,7 +1594,7 @@ mod tests {
              for a in \"$@\"; do case \"$a\" in --query=*) echo \"$a\";; esac; done\n\
              exit 0\n",
             bin_row.display(),
-            format!("{}{}", "62e907b15cbf27d5425399ebf6f0fb50ebb88f18", "0".repeat(24))
+            "62e907b15cbf27d5425399ebf6f0fb50ebb88f18000000000000000000000000"
         );
         std::fs::write(&dir, body).unwrap();
         let mut perms = std::fs::metadata(&dir).unwrap().permissions();

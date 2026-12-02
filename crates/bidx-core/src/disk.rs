@@ -225,10 +225,7 @@ pub fn fs_stat(path: &Path) -> Option<FsStat> {
                 });
             }
         }
-        match p.parent() {
-            Some(parent) => p = parent,
-            None => return None,
-        }
+        p = p.parent()?;
     }
 }
 
@@ -266,15 +263,14 @@ pub fn read_checkpoints(path: &Path, net: Network) -> Vec<DiskCheckpoint> {
             cur_net = Some(parts[1].to_string());
             continue;
         }
-        if parts.len() == 2 {
-            if cur_net.as_deref() == Some(net.name()) {
-                if let (Ok(h), Ok(b)) = (parts[0].parse::<u32>(), parts[1].parse::<u64>()) {
-                    out.push(DiskCheckpoint {
-                        height: h,
-                        total_bytes: b,
-                    });
-                }
-            }
+        if parts.len() == 2 && cur_net.as_deref() == Some(net.name()) {
+            let (Ok(h), Ok(b)) = (parts[0].parse::<u32>(), parts[1].parse::<u64>()) else {
+                continue;
+            };
+            out.push(DiskCheckpoint {
+                height: h,
+                total_bytes: b,
+            });
         }
     }
     out.sort_by_key(|c| c.height);

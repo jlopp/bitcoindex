@@ -50,12 +50,15 @@ pub struct RawSliceReq {
     pub len: u32,
 }
 
+/// Open blk-file descriptors in least-recently-used order.
+type FdLru = Mutex<(VecDeque<u32>, FxHashMap<u32, Arc<File>>)>;
+
 /// Thread-safe, zero-RPC `pread` + Linux `io_uring` reader over a local Bitcoin Core `blocks/` directory.
 pub struct RawChainReader {
     blocks_dir: PathBuf,
     xor_key: Option<[u8; 8]>,
     max_open_files: usize,
-    fds: Mutex<(VecDeque<u32>, FxHashMap<u32, Arc<File>>)>,
+    fds: FdLru,
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     uring_pool: Mutex<Vec<linux_uring::UringBatchEngine>>,
 }

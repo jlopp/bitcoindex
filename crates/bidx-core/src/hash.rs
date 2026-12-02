@@ -297,10 +297,10 @@ pub fn dsha256_64_x8(inputs: &[[u8; 64]; 8]) -> [Hash32; 8] {
 
     // Block 1 of pass 1: raw 64 bytes per lane.
     let mut w1 = [[0u32; 8]; 16];
-    for word in 0..16 {
+    for (word, lanes) in w1.iter_mut().enumerate() {
         let off = word * 4;
-        for lane in 0..8 {
-            w1[word][lane] = u32::from_be_bytes([
+        for (lane, slot) in lanes.iter_mut().enumerate() {
+            *slot = u32::from_be_bytes([
                 inputs[lane][off],
                 inputs[lane][off + 1],
                 inputs[lane][off + 2],
@@ -349,10 +349,10 @@ pub fn dsha256_80_x8(headers: &[[u8; 80]; 8]) -> [Hash32; 8] {
 
     // Block 1 of pass 1: bytes 0..64.
     let mut w1 = [[0u32; 8]; 16];
-    for word in 0..16 {
+    for (word, lanes) in w1.iter_mut().enumerate() {
         let off = word * 4;
-        for lane in 0..8 {
-            w1[word][lane] = u32::from_be_bytes([
+        for (lane, slot) in lanes.iter_mut().enumerate() {
+            *slot = u32::from_be_bytes([
                 headers[lane][off],
                 headers[lane][off + 1],
                 headers[lane][off + 2],
@@ -364,10 +364,10 @@ pub fn dsha256_80_x8(headers: &[[u8; 80]; 8]) -> [Hash32; 8] {
 
     // Block 2 of pass 1: bytes 64..80 (4 words) + 0x8000_0000 + zeros + bit_len=640.
     let mut w2 = [[0u32; 8]; 16];
-    for word in 0..4 {
+    for (word, lanes) in w2.iter_mut().enumerate().take(4) {
         let off = 64 + word * 4;
-        for lane in 0..8 {
-            w2[word][lane] = u32::from_be_bytes([
+        for (lane, slot) in lanes.iter_mut().enumerate() {
+            *slot = u32::from_be_bytes([
                 headers[lane][off],
                 headers[lane][off + 1],
                 headers[lane][off + 2],
@@ -623,9 +623,9 @@ mod tests {
             state_port[reg] = [SHA256_IV[reg]; 8];
         }
         let mut w = [[0u32; 8]; 16];
-        for word in 0..16 {
-            for lane in 0..8 {
-                w[word][lane] = (word * 8 + lane) as u32 * 0x9E37_79B9;
+        for (word, lanes) in w.iter_mut().enumerate() {
+            for (lane, slot) in lanes.iter_mut().enumerate() {
+                *slot = (word * 8 + lane) as u32 * 0x9E37_79B9;
             }
         }
         let mut state_avx = state_port;
@@ -691,7 +691,9 @@ mod tests {
                     cur.push(last);
                 }
                 cur = cur
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|p| {
                         let mut buf = [0u8; 64];
                         buf[..32].copy_from_slice(&p[0].0);

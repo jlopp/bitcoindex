@@ -690,6 +690,7 @@ fn open_utxo_for_bench(
 /// Both variants expose the same surface the bench needs: open, window apply
 /// (returning the shared [`WindowStats`]), flush, live-UTXO count, and the
 /// RocksDB-only telemetry/pressure hooks the bench reports when available.
+#[allow(clippy::large_enum_variant)]
 enum BenchUtxo<'a> {
     Rocks(UtxoStore),
     /// Borrowed RocksDB store for tests that already own a `UtxoStore`.
@@ -1604,6 +1605,7 @@ fn rss_trips(rss_kb: u64, max_rss_kb: u64) -> bool {
 const SWAP_PRESSURE_KB: u64 = 512 * 1024; // 512 MiB
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn poll_watchdog_sample(
     rss_kb: u64,
     swap_kb: u64,
@@ -1647,6 +1649,7 @@ fn poll_watchdog_sample(
 ///
 /// Soft/recover/grow thresholds stay anchored to the static plan so cache
 /// growth remains conservative; only the hard trip line floats.
+#[allow(clippy::too_many_arguments)]
 fn poll_watchdog_live(
     rss_kb: u64,
     swap_kb: u64,
@@ -2374,7 +2377,7 @@ fn median(v: &[f64]) -> (f64, f64, f64) {
     let mut v = v.to_vec();
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let mid = v.len() / 2;
-    let med = if v.len() % 2 == 0 {
+    let med = if v.len().is_multiple_of(2) {
         (v[mid - 1] + v[mid]) / 2.0
     } else {
         v[mid]
@@ -2896,6 +2899,7 @@ mod tests {
         utxo_samples: Vec<u64>,
     }
 
+    #[allow(clippy::too_many_arguments)] // mirrors the `consume_ordered` config surface under test.
     fn drive_consume_with(
         blocks: Vec<(u32, bidx_parser::FullBlock)>,
         end: u32,
@@ -2955,6 +2959,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // mirrors the `consume_ordered` config surface under test.
     fn drive_consume(
         blocks: Vec<(u32, bidx_parser::FullBlock)>,
         end: u32,

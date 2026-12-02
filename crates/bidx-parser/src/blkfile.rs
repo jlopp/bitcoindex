@@ -862,8 +862,8 @@ mod tests {
             assert_eq!(r.loc.record_len, 88);
             assert_eq!(r.header.version, 1);
             let mut want = [0u8; 32];
-            for j in 0..32 {
-                want[j] = (i * 32 + j) as u8;
+            for (j, byte) in want.iter_mut().enumerate() {
+                *byte = (i * 32 + j) as u8;
             }
             assert_eq!(r.header.merkle_root.0, want);
             // Hash = dsha256(header_raw); just assert non-zero and reproducible.
@@ -918,7 +918,7 @@ mod tests {
         fs::write(&path, &data).unwrap();
         let bf = BlkFile::open(&path, 0).unwrap();
         let it = bf.records().next().unwrap();
-        let err = it.err().expect("expected error");
+        let err = it.expect_err("expected error");
         match err {
             BlkError::Corrupt { reason, .. } => assert!(reason.contains("bad magic")),
             other => panic!("unexpected: {:?}", other),

@@ -1167,8 +1167,10 @@ mod tests {
 
         // Esplora disabled.
         let (s, _) = mock_store(&[], r#"{"data":[],"rows":0}"#);
-        let mut cfg = Config::default();
-        cfg.esplora_enabled = false;
+        let cfg = Config {
+            esplora_enabled: false,
+            ..Config::default()
+        };
         let svc = Arc::new(Service::new(
             Arc::new(s),
             Arc::new(cfg),
@@ -1183,8 +1185,10 @@ mod tests {
 
         // Electrum disabled.
         let (s, _) = mock_store(&[], r#"{"data":[],"rows":0}"#);
-        let mut cfg = Config::default();
-        cfg.electrum_enabled = false;
+        let cfg = Config {
+            electrum_enabled: false,
+            ..Config::default()
+        };
         let svc = Arc::new(Service::new(
             Arc::new(s),
             Arc::new(cfg),
@@ -1313,14 +1317,16 @@ mod tests {
             &[("max(height)", r#"{"data":[{"height":10}],"rows":1}"#)],
             r#"{"data":[],"rows":0}"#,
         );
-        let mut cfg = Config::default();
-        cfg.node = Some(crate::config::NodeConfig {
-            rpc_url: "http://127.0.0.1:1".into(),
-            cookie: None,
-            user: Some("u".into()),
-            password: Some("p".into()),
-            zmq_endpoint: None,
-        });
+        let cfg = Config {
+            node: Some(crate::config::NodeConfig {
+                rpc_url: "http://127.0.0.1:1".into(),
+                cookie: None,
+                user: Some("u".into()),
+                password: Some("p".into()),
+                zmq_endpoint: None,
+            }),
+            ..Config::default()
+        };
         let svc = Arc::new(Service::new(
             Arc::new(s),
             Arc::new(cfg),
@@ -1360,14 +1366,16 @@ mod tests {
             &[("max(height)", r#"{"data":[{"height":100}],"rows":1}"#)],
             r#"{"data":[],"rows":0}"#,
         );
-        let mut cfg = Config::default();
-        cfg.node = Some(crate::config::NodeConfig {
-            rpc_url: url,
-            cookie: None,
-            user: None,
-            password: None,
-            zmq_endpoint: None,
-        });
+        let cfg = Config {
+            node: Some(crate::config::NodeConfig {
+                rpc_url: url,
+                cookie: None,
+                user: None,
+                password: None,
+                zmq_endpoint: None,
+            }),
+            ..Config::default()
+        };
         let metrics = Arc::new(Metrics::new());
         let svc = Arc::new(Service::new(
             Arc::new(s),

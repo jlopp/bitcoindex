@@ -352,12 +352,13 @@ mod tests {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         // Bind the ops listener on an ephemeral port so the test can't collide
         // with a real service; the API loop is a stub that returns at once.
-        let mut cfg = Config::default();
-        cfg.api_addr = "127.0.0.1:0".into();
-        cfg.metrics_addr = "127.0.0.1:0".into();
-        // validate() rejects equal addrs, so give them distinct-but-ephemeral
-        // shapes (both parse; only the metrics one is actually bound).
-        cfg.api_addr = "127.0.0.1:18432".into();
+        let cfg = Config {
+            // validate() rejects equal addrs, so give them distinct-but-ephemeral
+            // shapes (both parse; only the metrics one is actually bound).
+            api_addr: "127.0.0.1:18432".into(),
+            metrics_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        };
 
         let mut primed = false;
         let res = run_serve_with(cfg, |addr, svc, _stop| {
@@ -377,11 +378,13 @@ mod tests {
 
     #[test]
     fn run_serve_with_logs_bad_metrics_addr_and_propagates_serve_error() {
-        let mut cfg = Config::default();
         // An unparseable bind address makes the ops-listener bind fail; that
         // path must log rather than panic and must not stop the API loop.
-        cfg.metrics_addr = "not-a-valid-addr:99999".into();
-        cfg.api_addr = "127.0.0.1:18433".into();
+        let cfg = Config {
+            metrics_addr: "not-a-valid-addr:99999".into(),
+            api_addr: "127.0.0.1:18433".into(),
+            ..Default::default()
+        };
 
         let res = run_serve_with(cfg, |_, _, _| {
             Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "boom"))
@@ -484,14 +487,16 @@ mod tests {
         let raw_tx_hex = bidx_serve::store::to_hex(&raw_tx);
 
         // Build service with `node` configured -> wires `mempool`, `node`, and `broker`.
-        let mut cfg = Config::default();
-        cfg.node = Some(bidx_serve::config::NodeConfig {
-            rpc_url: "http://127.0.0.1:1/".into(),
-            cookie: None,
-            user: Some("u".into()),
-            password: Some("p".into()),
-            zmq_endpoint: Some("invalid://zmq".into()),
-        });
+        let cfg = Config {
+            node: Some(bidx_serve::config::NodeConfig {
+                rpc_url: "http://127.0.0.1:1/".into(),
+                cookie: None,
+                user: Some("u".into()),
+                password: Some("p".into()),
+                zmq_endpoint: Some("invalid://zmq".into()),
+            }),
+            ..Default::default()
+        };
         let svc_built = build_service(cfg.clone()).unwrap();
         assert!(svc_built.mempool.is_some());
         assert!(svc_built.node.is_some());

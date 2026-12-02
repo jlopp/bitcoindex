@@ -325,6 +325,10 @@ pub struct AsyncChHttpTransport {
 }
 
 impl AsyncChHttpTransport {
+    // Eight transport knobs are kept positional for parity with
+    // `ChHttpTransport::with_endpoints`; both constructors are intentionally
+    // symmetric.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_endpoints(
         scheme: &str,
         hosts: &[&str],
@@ -1004,7 +1008,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
 
 /// Decode a hex string of even length.
 pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, StoreError> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(StoreError::Parse(format!("odd hex length {}", s.len())));
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -1078,6 +1082,11 @@ struct JsonBatchUtxoRow {
     pub block_time: u32,
 }
 
+/// Singleflight key/value pair for the scripthash resolver.
+type ScripthashSingleflight = Singleflight<[u8; 32], Option<(u8, [u8; 32])>, StoreError>;
+/// Forward Electrum scripthash -> `(script_type, address_hash)`.
+type ScriptHashMap = FxHashMap<[u8; 32], (u8, [u8; 32])>;
+
 /// Read-only store handle with `RowBinary` binary decoding, singleflight
 /// concurrent query coalescing, and multi-address batching (Project 7).
 pub struct Store {
@@ -1088,7 +1097,7 @@ pub struct Store {
     sf_block_height: Singleflight<u32, Option<BlockRow>, StoreError>,
     sf_block_hash: Singleflight<[u8; 32], Option<BlockRow>, StoreError>,
     sf_tx: Singleflight<[u8; 32], Option<TxRow>, StoreError>,
-    sf_scripthash: Singleflight<[u8; 32], Option<(u8, [u8; 32])>, StoreError>,
+    sf_scripthash: ScripthashSingleflight,
     sf_addr_stats: Singleflight<[u8; 32], Option<AddressStatsRow>, StoreError>,
     sf_addr_history: Singleflight<([u8; 32], u32), Vec<HistoryRow>, StoreError>,
     sf_addr_utxos: Singleflight<([u8; 32], u32), Vec<UtxoRow>, StoreError>,
@@ -1530,8 +1539,8 @@ impl Store {
     pub fn resolve_scripthashes_batch(
         &self,
         scripthashes: &[[u8; 32]],
-    ) -> Result<FxHashMap<[u8; 32], (u8, [u8; 32])>, StoreError> {
-        let mut out = FxHashMap::default();
+    ) -> Result<ScriptHashMap, StoreError> {
+        let mut out = ScriptHashMap::default();
         if scripthashes.is_empty() {
             return Ok(out);
         }

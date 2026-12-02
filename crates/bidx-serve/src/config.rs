@@ -642,7 +642,7 @@ fn decode_hex32(s: &str) -> Option<[u8; 32]> {
     }
     let nib = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let mut out = [0u8; 32];
-    for (i, pair) in s.chunks_exact(2).enumerate() {
+    for (i, pair) in s.as_chunks::<2>().0.iter().enumerate() {
         out[i] = (nib(pair[0])? << 4) | nib(pair[1])?;
     }
     Some(out)
@@ -824,19 +824,19 @@ impl FileConfig {
         if let Some(es) = self.electrum_server {
             let d = &mut cfg.electrum_server;
             if let Some(v) = es.tcp_addr {
-                d.tcp_addr = (!v.trim().is_empty()).then(|| v);
+                d.tcp_addr = (!v.trim().is_empty()).then_some(v);
             }
             if let Some(v) = es.tls_addr {
-                d.tls_addr = (!v.trim().is_empty()).then(|| v);
+                d.tls_addr = (!v.trim().is_empty()).then_some(v);
             }
             if let Some(v) = es.tls_cert {
-                d.tls_cert = (!v.trim().is_empty()).then(|| v);
+                d.tls_cert = (!v.trim().is_empty()).then_some(v);
             }
             if let Some(v) = es.tls_key {
-                d.tls_key = (!v.trim().is_empty()).then(|| v);
+                d.tls_key = (!v.trim().is_empty()).then_some(v);
             }
             if let Some(v) = es.ws_addr {
-                d.ws_addr = (!v.trim().is_empty()).then(|| v);
+                d.ws_addr = (!v.trim().is_empty()).then_some(v);
             }
             set(&mut d.max_clients, es.max_clients);
             set(&mut d.max_subs_per_client, es.max_subs_per_client);
@@ -860,7 +860,7 @@ impl FileConfig {
             cfg.log = v;
         }
         if let Some(v) = self.blocks_dir {
-            cfg.blocks_dir = (!v.trim().is_empty()).then(|| v);
+            cfg.blocks_dir = (!v.trim().is_empty()).then_some(v);
         }
         if let Some(ch) = self.clickhouse {
             if let Some(v) = ch.host {
@@ -1087,9 +1087,11 @@ mod tests {
         c.clickhouse.http_port = 0;
         assert!(c.validate().is_err());
 
-        let mut c = Config::default();
-        c.esplora_enabled = false;
-        c.electrum_enabled = false;
+        let c = Config {
+            esplora_enabled: false,
+            electrum_enabled: false,
+            ..Config::default()
+        };
         assert!(c.validate().is_err());
     }
 

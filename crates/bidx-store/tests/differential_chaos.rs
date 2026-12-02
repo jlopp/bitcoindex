@@ -61,7 +61,7 @@ impl SplitMix64 {
 
     fn hash32(&mut self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        for chunk in out.chunks_exact_mut(8) {
+        for chunk in out.as_chunks_mut::<8>().0 {
             chunk.copy_from_slice(&self.next_u64().to_le_bytes());
         }
         out
@@ -254,7 +254,8 @@ impl ReferenceOracle {
         let mut outputs = Vec::new();
         let mut expected_inputs = Vec::new();
         let mut expected_txs = Vec::new();
-        let mut tx_undos: Vec<Vec<(u32, bool, u64, Vec<u8>)>> = Vec::new();
+        type TxUndo = Vec<(u32, bool, u64, Vec<u8>)>;
+        let mut tx_undos: Vec<TxUndo> = Vec::new();
 
         // Collect spendable coins (respecting coinbase maturity).
         let mut spendable: Vec<(([u8; 32], u32), OracleCoin)> = self
@@ -795,7 +796,7 @@ fn differential_four_engine_and_rev_undo_equivalence_across_200_random_blocks() 
         assert_eq!(stats.missing, 0);
         assert_enriched_block_matches("UtxoStore(seq)", blk, &br, &txs, &ins);
     }
-    rocks_seq.set_tip(&oracle.tip.clone().unwrap()).unwrap();
+    rocks_seq.set_tip(&oracle.tip.unwrap()).unwrap();
     rocks_seq.flush().unwrap();
     assert_eq!(collect_utxo_store_map(&rocks_seq), expected_utxos);
 
@@ -824,7 +825,7 @@ fn differential_four_engine_and_rev_undo_equivalence_across_200_random_blocks() 
             assert_enriched_block_matches("UtxoStore(win=7)", meta, br, txs, ins);
         }
     }
-    rocks_win.set_tip(&oracle.tip.clone().unwrap()).unwrap();
+    rocks_win.set_tip(&oracle.tip.unwrap()).unwrap();
     rocks_win.flush().unwrap();
     assert_eq!(collect_utxo_store_map(&rocks_win), expected_utxos);
 
@@ -917,7 +918,7 @@ fn differential_four_engine_and_rev_undo_equivalence_across_200_random_blocks() 
             (txid, vouts)
         })
         .collect();
-    let tip = oracle.tip.clone().unwrap();
+    let tip = oracle.tip.unwrap();
     let magic_bytes = bidx_core::BLOCK_MAGIC.to_le_bytes();
     let snap_bytes = encode_snapshot_v2(magic_bytes, &tip.hash, &tx_groups);
     std::fs::write(&snap_path, &snap_bytes).unwrap();
@@ -966,7 +967,7 @@ fn differential_four_engine_and_rev_undo_equivalence_across_200_random_blocks() 
 
 #[test]
 fn chaos_multi_branch_deep_reorg_simulator_keeps_rocksdb_and_flat_utxo_identical() {
-    let mut rng = SplitMix64::new(0xC4A0_5F00_DEADBEEF);
+    let mut rng = SplitMix64::new(0xC4A0_5F00_DEAD_BEEF);
 
     let dir_rocks = temp_test_dir("chaos_rocks");
     let dir_flat = temp_test_dir("chaos_flat");
@@ -1032,7 +1033,7 @@ fn chaos_multi_branch_deep_reorg_simulator_keeps_rocksdb_and_flat_utxo_identical
         active_blocks.truncate(fork_ancestor + 1);
 
         let ancestor_oracle = active_oracles.last().unwrap().clone();
-        let ancestor_tip = ancestor_oracle.tip.clone().unwrap();
+        let ancestor_tip = ancestor_oracle.tip.unwrap();
         rocks.set_tip(&ancestor_tip).unwrap();
         flat.set_tip(&ancestor_tip).unwrap();
 
@@ -1112,7 +1113,7 @@ fn chaos_multi_branch_deep_reorg_simulator_keeps_rocksdb_and_flat_utxo_identical
     // Persist `FlatUtxoEngine` to disk, reopen from mmap files, and verify zero drift!
     flat.flush().unwrap();
     let expected_final = active_oracles.last().unwrap().sorted_utxo_map();
-    let expected_tip = active_oracles.last().unwrap().tip.clone();
+    let expected_tip = active_oracles.last().unwrap().tip;
     drop(flat);
 
     let flat_reopened = FlatUtxoEngine::open_with_options(&dir_flat, 1024, 128).unwrap();

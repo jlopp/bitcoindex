@@ -65,7 +65,7 @@ pub struct UtxoValue {
 ///
 /// Layout:
 ///   - `tag` (LEB128 `u64`, 1-6 bytes):
-///       `(height << 6) | (hash_code << 4) | script_nibble`
+///     `(height << 6) | (hash_code << 4) | script_nibble`
 ///     where `hash_code` is `1` (`0` zero-hash bytes), `2` (`20`-byte HASH160
 ///     with 12 trailing zero bytes — ~78% of all mainnet outputs), or `3`
 ///     (full `32`-byte hash); `0` is reserved/invalid so zeroed buffers fail
@@ -4195,10 +4195,7 @@ mod tests {
         // boundary: an empty store reports ~1 MiB, which tells us nothing.
         // The block-cache assertion above is the load-bearing one; this one
         // documents intent for the buffer size.
-        assert!(
-            DEFAULT_BLOCK_CACHE_BYTES >= 512 << 20,
-            "cache must dominate the write buffer for the read path"
-        );
+        const { assert!(DEFAULT_BLOCK_CACHE_BYTES >= 512 << 20) };
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6303,7 +6300,7 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
             },
             &mut [f_tx],
             &mut [],
-            &mut outs.clone(),
+            &outs.clone(),
         )
         .unwrap();
 
@@ -6354,8 +6351,8 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
             .unwrap();
         assert_eq!(s.db_lookups, (n + 2) as u64);
         assert_eq!(s.missing, 2);
-        for i in 0..n as usize {
-            assert_eq!(b1.2[i].spent_value_sat, 10_000 + i as u64);
+        for (i, input) in b1.2.iter().enumerate().take(n as usize) {
+            assert_eq!(input.spent_value_sat, 10_000 + i as u64);
         }
         assert_eq!(b1.2[n as usize].spent_value_sat, 0);
         drop(db);

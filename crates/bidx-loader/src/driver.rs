@@ -507,9 +507,7 @@ impl AsyncFlushTransport {
         let _guard = AsyncFlushInner::lock(&self.state.sync_lock);
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         let sent = self.send_msg(AsyncFlushMsg::Barrier(ack_tx));
-        if let Err(err) = sent {
-            return Err(err);
-        }
+        sent?;
         if ack_rx.recv().is_err() {
             if let Some(err) = self.state.take_or_clone_error() {
                 return Err(err);
@@ -587,7 +585,7 @@ impl ChTransport for AsyncFlushTransport {
     }
 
     fn take_insert_buffer(&self, capacity: usize) -> Vec<u8> {
-        if let Some(mut buf) = AsyncFlushInner::lock(&self.state.recycle_rx).try_recv().ok() {
+        if let Ok(mut buf) = AsyncFlushInner::lock(&self.state.recycle_rx).try_recv() {
             buf.clear();
             if buf.capacity() < capacity {
                 buf.reserve(capacity - buf.len());

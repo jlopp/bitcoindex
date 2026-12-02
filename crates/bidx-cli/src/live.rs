@@ -180,6 +180,9 @@ impl LiveSink {
 }
 
 /// Where live mode sends each applied block.
+#[allow(clippy::large_enum_variant)] // boxing both hot variants costs an indirection per block; the
+// enum is allocated once per `run_live` call and matched with a branch predictor
+// that is trivially right, so the size delta has no runtime cost.
 enum LiveOutput {
     /// Rolling Parquet part files (optionally loaded later).
     Parquet(LiveSink),
@@ -714,6 +717,7 @@ mod tests {
 // `main.rs`'s `run_live_arm_builds_config_then_fails_on_a_bad_utxo_path`; the
 // disk pre-flight, output construction, and event handling below need a real
 // node and so are not reachable in a unit fixture.
+#[allow(clippy::items_after_test_module)] // run_live's body is a straight-line wiring of the tested helpers above; moving the test module is a pure churn refactor tracked separately.
 pub fn run_live(cfg: LiveConfig) -> Result<()> {
     if cfg.ch_live && cfg.out.is_some() {
         anyhow::bail!("--ch-live and --out are mutually exclusive");

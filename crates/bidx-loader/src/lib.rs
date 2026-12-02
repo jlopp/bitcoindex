@@ -286,7 +286,7 @@ impl ChLoader {
         //    projections such as `blocks`, `outputs`, and `inputs`, unlike
         //    lightweight `DELETE FROM`).
         for table in schema::ENTITIES {
-            if height % 10_000 == 0 {
+            if height.is_multiple_of(10_000) {
                 // Partition-aligned: drop the whole (>= height) partition range
                 // cheaply. `PARTITION` takes the partition id (height / 10000).
                 let part = height / 10_000;
@@ -1567,7 +1567,7 @@ mod tests {
         assert_eq!(cl.to_string(), "clickhouse-client failed: boom");
         let unk = LoadError::UnknownIndex("nope".into());
         assert_eq!(unk.to_string(), "unknown index 'nope'");
-        let io = LoadError::Io(std::io::Error::new(std::io::ErrorKind::Other, "io"));
+        let io = LoadError::Io(std::io::Error::other("io"));
         assert!(io.to_string().contains("io"));
         assert!(std::error::Error::source(&io).is_some());
         assert!(std::error::Error::source(&no).is_none());
@@ -1686,9 +1686,8 @@ mod tests {
         }
         // A genuinely backfilled name must reach the client (and fail with a
         // spawn error against the bogus binary, not UnknownIndex).
-        match loader.rebuild_index("coinstats_by_height") {
-            Err(LoadError::UnknownIndex(n)) => panic!("coinstats should be valid, got {n}"),
-            _ => {}
+        if let Err(LoadError::UnknownIndex(n)) = loader.rebuild_index("coinstats_by_height") {
+            panic!("coinstats should be valid, got {n}");
         }
     }
 
@@ -2234,7 +2233,7 @@ mod tests {
         );
         // Baseline version is at least 1 and no migration targets a version
         // above it (a migration for a future version would be unreachable).
-        assert!(schema::SCHEMA_VERSION >= 1);
+        const { assert!(schema::SCHEMA_VERSION >= 1) };
         for (v, stmts) in schema::migrations() {
             assert!(
                 v > 0 && v <= schema::SCHEMA_VERSION,

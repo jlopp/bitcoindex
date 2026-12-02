@@ -5,10 +5,11 @@
 //! across all `SHA256d` txids).
 //!
 //! Why sharded parallel UTXO:
-//! - In a monolithic UTXO store, Pass 1 (`pending` insertion + spend cancellation
-//!   + `RecentUtxoCache` lookup) and Pass 3 (`RecentUtxoCache` admission + FIFO
-//!   eviction + `WriteBatch` encoding) execute sequentially on a single consumer
-//!   thread across tens of thousands of inputs/outputs per 64-block window.
+//! - In a monolithic UTXO store, Pass 1 (`pending` insertion + spend
+//!   cancellation + `RecentUtxoCache` lookup) and Pass 3
+//!   (`RecentUtxoCache` admission + FIFO eviction + `WriteBatch` encoding)
+//!   execute sequentially on a single consumer thread across tens of
+//!   thousands of inputs/outputs per 64-block window.
 //! - Partitioning into 64 disjoint shards lets Rayon execute Pass 1 (intra-window
 //!   cross-block spend cancellation + in-memory shard cache lookup), Pass 2
 //!   (parallel RocksDB `MultiGet` across cold shards), and Pass 3 (shard cache

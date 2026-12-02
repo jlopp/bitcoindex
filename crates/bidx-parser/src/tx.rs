@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn parses_simple_block_weight_size_and_txid_fields() {
         let tx0 = synth_tx_body(42_000);
-        let payload = block_with(&[tx0.clone()]);
+        let payload = block_with(std::slice::from_ref(&tx0));
         let hash = dsha256(&payload[..80]);
         let header = header_for(1);
         let block = parse_block_full(&payload, 5, hash, &header).expect("parse");

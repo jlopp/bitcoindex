@@ -780,7 +780,7 @@ mod tests {
         // Live mode commits immediately on `flush()`, surfacing the client error right away.
         let mut live_w = LiveChWriter::open(&ChConfig::default(), client.clone(), false).unwrap();
         live_w.write_block(&sample_block());
-        let e = live_w.flush().err().expect("failing live client must error on flush");
+        let e = live_w.flush().expect_err("failing live client must error on flush");
         assert!(
             matches!(e, LoadError::Client(ref m) if m.contains("insert into blocks failed")),
             "got: {e:?}"
@@ -792,8 +792,7 @@ mod tests {
         bulk_w.flush().unwrap();
         let e2 = bulk_w
             .finish()
-            .err()
-            .expect("failing bulk client must error on finish");
+            .expect_err("failing bulk client must error on finish");
         assert!(
             matches!(e2, LoadError::Client(ref m) if m.contains("insert into transactions failed") || m.contains("insert into blocks failed")),
             "got: {e2:?}"

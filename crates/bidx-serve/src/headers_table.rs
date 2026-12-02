@@ -364,10 +364,13 @@ impl DenseHeaderTable {
     }
 }
 
+/// LRU state: recency queue plus the cached txid arrays by height.
+type TxidLru = Mutex<(VecDeque<u32>, FxHashMap<u32, Arc<[[u8; 32]]>>)>;
+
 /// Thread-safe bounded LRU cache of canonical block `txid` arrays (`height -> Arc<[[u8; 32]]>`).
 pub struct BlockTxidCache {
     cap: usize,
-    inner: Mutex<(VecDeque<u32>, FxHashMap<u32, Arc<[[u8; 32]]>>)>,
+    inner: TxidLru,
 }
 
 impl Default for BlockTxidCache {
@@ -547,7 +550,7 @@ pub fn simd_merkle_branch_and_root(leaves: &[[u8; 32]], mut pos: usize) -> (Vec<
 
     let mut cur: Vec<[u8; 32]> = Vec::with_capacity(leaves.len() + (leaves.len() & 1));
     cur.extend_from_slice(leaves);
-    let mut next: Vec<[u8; 32]> = Vec::with_capacity((cur.len() + 1) / 2 + 1);
+    let mut next: Vec<[u8; 32]> = Vec::with_capacity(cur.len().div_ceil(2) + 1);
     // Depth of a binary tree over `N` leaves is `ceil(log2(N))`.
     let mut branch = Vec::with_capacity((usize::BITS - (leaves.len() - 1).leading_zeros()) as usize);
 
@@ -568,10 +571,10 @@ pub fn simd_merkle_branch_and_root(leaves: &[[u8; 32]], mut pos: usize) -> (Vec<
         for b in 0..full_batches {
             let base = b * 16;
             let mut inputs = [[0u8; 64]; 8];
-            for lane in 0..8 {
+            for (lane, input) in inputs.iter_mut().enumerate() {
                 let p = base + lane * 2;
-                inputs[lane][0..32].copy_from_slice(&cur[p]);
-                inputs[lane][32..64].copy_from_slice(&cur[p + 1]);
+                input[0..32].copy_from_slice(&cur[p]);
+                input[32..64].copy_from_slice(&cur[p + 1]);
             }
             let digests: [Hash32; 8] = dsha256_64_x8(&inputs);
             for d in &digests {
@@ -585,10 +588,10 @@ pub fn simd_merkle_branch_and_root(leaves: &[[u8; 32]], mut pos: usize) -> (Vec<
         let rem_base = full_batches * 16;
         if rem_pairs >= 2 {
             let mut inputs = [[0u8; 64]; 8];
-            for lane in 0..rem_pairs {
+            for (lane, input) in inputs.iter_mut().enumerate().take(rem_pairs) {
                 let p = rem_base + lane * 2;
-                inputs[lane][0..32].copy_from_slice(&cur[p]);
-                inputs[lane][32..64].copy_from_slice(&cur[p + 1]);
+                input[0..32].copy_from_slice(&cur[p]);
+                input[32..64].copy_from_slice(&cur[p + 1]);
             }
             let digests = dsha256_64_x8(&inputs);
             for d in &digests[..rem_pairs] {
@@ -659,7 +662,7 @@ mod tests {
             }
             branch.push(display_hash_hex(&level[pos ^ 1]));
             let mut next = Vec::with_capacity(level.len() / 2);
-            for pair in level.chunks_exact(2) {
+            for pair in level.as_chunks::<2>().0 {
                 let mut h1 = Sha256::new();
                 h1.update(pair[0]);
                 h1.update(pair[1]);

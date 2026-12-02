@@ -35,6 +35,10 @@ struct HeaderEntry {
     work: f64,
 }
 
+/// One scanned blk file: id, parsed header entries, record count, and the
+/// byte offset immediately after its final valid record.
+type ScannedFile = (u32, Vec<(Hash32, HeaderEntry)>, usize, u64);
+
 /// Scan only the 88-byte record prefixes of a single blk file into
 /// `(hash, HeaderEntry)` pairs in file order, plus the number of records seen.
 ///
@@ -45,7 +49,7 @@ fn scan_file(
     path: &Path,
     file_id: u32,
     xor_key: Option<[u8; 8]>,
-) -> Result<(u32, Vec<(Hash32, HeaderEntry)>, usize, u64), BlkError> {
+) -> Result<ScannedFile, BlkError> {
     let mut out: Vec<(Hash32, HeaderEntry)> = Vec::new();
     let data_end = scan_blk_headers(path, file_id, xor_key, |rec| {
         let work = work_from_bits(rec.header.bits);
@@ -146,7 +150,7 @@ pub fn build_chain_index(blocks_dir: &Path) -> Result<(ChainIndex, ChainBuildSta
     // returns files sorted by id, so the merge sees records in deterministic
     // file-id order and preserves first-seen-wins on duplicate block hashes.
     let t_scan = Instant::now();
-    let scanned: Vec<(u32, Vec<(Hash32, HeaderEntry)>, usize, u64)> = files
+    let scanned: Vec<ScannedFile> = files
         .par_iter()
         .map(|(file_id, path)| scan_file(path, *file_id, xor_key))
         .collect::<Result<Vec<_>, BlkError>>()?;
@@ -606,7 +610,7 @@ pub fn build_chain_index_cached(
 
     // Cold or invalidated cache: full parallel scan + persist cache.
     let t_scan = Instant::now();
-    let scanned: Vec<(u32, Vec<(Hash32, HeaderEntry)>, usize, u64)> = files
+    let scanned: Vec<ScannedFile> = files
         .par_iter()
         .map(|(file_id, path)| scan_file(path, *file_id, xor_key))
         .collect::<Result<Vec<_>, BlkError>>()?;

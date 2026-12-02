@@ -488,7 +488,7 @@ mod tests {
                 }
                 "getblock" => {
                     let hex = body["params"][0].as_str().unwrap_or_default();
-                    for (_, (raw, hash)) in chain.iter() {
+                    for (raw, hash) in chain.values() {
                         if hash.to_hex() == hex {
                             return Ok(serde_json::json!({
                                 "result": hex::encode(raw),
@@ -884,8 +884,7 @@ mod tests {
         let tracker = LiveTracker::new(client, None, utxo.clone(), cfg);
         let e = tracker
             .catch_up(&mut |_e, _b| {})
-            .err()
-            .expect("expected error");
+            .expect_err("expected error");
         assert!(matches!(e, TrackerError::ReorgTooDeep(_)), "got {:?}", e);
         let _ = std::fs::remove_dir_all(&utxo_dir);
     }
@@ -1101,7 +1100,7 @@ mod tests {
         );
         // The initial catch_up returns ReorgTooDeep immediately (no undo record
         // needed because the budget check fires before disconnect_block).
-        let e = tracker.run(|_e, _b| {}).err().expect("expected error");
+        let e = tracker.run(|_e, _b| {}).expect_err("expected error");
         assert!(matches!(e, TrackerError::ReorgTooDeep(_)), "got {e:?}");
         let _ = std::fs::remove_dir_all(&utxo_dir);
     }

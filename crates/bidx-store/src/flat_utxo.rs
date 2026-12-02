@@ -28,6 +28,7 @@
 //!     covers ~80% of all mainnet outputs with **zero** overflow pointer chase!)
 //!   - `overflow_idx: u32` (`u32::MAX` when `address_hash[20..32] == [0; 12]`;
 //!     otherwise index into the shard's append-only 12-byte tail array for P2WSH/P2TR)
+//!
 //!   Total = `20 + 4 + 8 + 4 + 1 + 1 + 2 + 20 + 4 = 64` bytes exact!
 //! - **Full 32-Byte Outpoint Reconstruction (`for_each_live_utxo`)**:
 //!   To allow `export_live_utxos` to reconstruct the full 32-byte `txid` when
@@ -735,13 +736,13 @@ impl FlatUtxoEngine {
 
     /// Return the current durable tip `(height, hash)`.
     pub fn tip(&self) -> Result<Option<TipState>, UtxoError> {
-        Ok(self.tip.lock().clone())
+        Ok(*self.tip.lock())
     }
 
     /// Update the persisted tip `(height, hash)`.
     pub fn set_tip(&self, tip: &TipState) -> Result<(), UtxoError> {
         self.write_meta(tip)?;
-        *self.tip.lock() = Some(tip.clone());
+        *self.tip.lock() = Some(*tip);
         Ok(())
     }
 
@@ -808,7 +809,7 @@ impl FlatUtxoEngine {
             .map(|sh| sh.lock().flush())
             .collect();
         res?;
-        if let Some(t) = self.tip.lock().clone() {
+        if let Some(t) = *self.tip.lock() {
             self.write_meta(&t)?;
         }
         Ok(())
@@ -926,7 +927,8 @@ impl FlatUtxoEngine {
             block_in_offsets.push(flat_in as usize);
         }
 
-        let shard_res: Result<Vec<(Vec<(u32, UtxoValue)>, u64, u64, u64, u64)>, UtxoError> =
+        type ShardResult = (Vec<(u32, UtxoValue)>, u64, u64, u64, u64);
+        let shard_res: Result<Vec<ShardResult>, UtxoError> =
             (0..FLAT_UTXO_SHARDS)
                 .into_par_iter()
                 .map(|s| {
@@ -1754,8 +1756,8 @@ mod tests {
         queries.push(([0xfe; 32], 7));
         let batch_got = engine.get_outpoints_batch(&queries).unwrap();
         assert_eq!(batch_got.len(), 41);
-        for i in 0..40 {
-            assert_eq!(batch_got[i].unwrap().value_sat, 10_000 + i as u64);
+        for (i, got) in batch_got.iter().enumerate().take(40) {
+            assert_eq!(got.unwrap().value_sat, 10_000 + i as u64);
         }
         assert!(batch_got[40].is_none());
 
@@ -1765,8 +1767,8 @@ mod tests {
         let mut txs1 = vec![dummy_tx_row(1, 0, 0x80), dummy_tx_row(1, 1, 0x00)];
         txs1[1].txid[0] = 0;
         let mut ins1 = vec![dummy_cb_in(1, 0)];
-        for i in 0..20 {
-            ins1.push(dummy_spend_in(1, 1, txs0[i].txid, 0));
+        for tx in txs0.iter().take(20) {
+            ins1.push(dummy_spend_in(1, 1, tx.txid, 0));
         }
         let mut outs1 = vec![dummy_out(1, 0, 0, 5_000_000_000, ScriptType::P2PKH, [1; 32])];
         for vout in 0..20u16 {
@@ -1781,8 +1783,8 @@ mod tests {
         let mut b2 = dummy_block_row(2, 0x72);
         let mut txs2 = vec![dummy_tx_row(2, 0, 0x81), dummy_tx_row(2, 1, 0x82)];
         let mut ins2 = vec![dummy_cb_in(2, 0)];
-        for i in 20..40 {
-            ins2.push(dummy_spend_in(2, 1, txs0[i].txid, 0));
+        for tx in txs0.iter().take(40).skip(20) {
+            ins2.push(dummy_spend_in(2, 1, tx.txid, 0));
         }
         let outs2 = vec![
             dummy_out(2, 0, 0, 5_000_000_000, ScriptType::P2PKH, [3; 32]),

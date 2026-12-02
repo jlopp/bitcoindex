@@ -149,10 +149,7 @@ mod tests {
     /// hash160 of the genesis coinbase output, as 64-char hex (right-padded to
     /// 32 bytes, matching the stored `address_hash` layout).
     fn genesis_hash_hex() -> String {
-        format!(
-            "{}",
-            "62e907b15cbf27d5425399ebf6f0fb50ebb88f18".to_string() + &"0".repeat(24)
-        )
+        "62e907b15cbf27d5425399ebf6f0fb50ebb88f18".to_string() + &"0".repeat(24)
     }
 
     fn run_str(mode: Mode, network: Network, input: &str) -> String {
@@ -196,8 +193,7 @@ mod tests {
         );
         let out = run_str(Mode::Address, Network::Mainnet, &input);
         assert_eq!(
-            out,
-            format!("\n\n\n1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa\n"),
+            out, "\n\n\n1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa\n",
             "three unrenderable rows then the valid one"
         );
     }
@@ -285,7 +281,7 @@ mod tests {
 
     #[test]
     fn udf_error_displays_io_source() {
-        let e = UdfError::Io(std::io::Error::new(std::io::ErrorKind::Other, "boom"));
+        let e = UdfError::Io(std::io::Error::other("boom"));
         assert!(e.to_string().contains("io"));
         assert!(std::error::Error::source(&e).is_some());
     }

@@ -23,6 +23,14 @@ use sha2::{Digest, Sha256};
 /// Maximum history / unspent rows fetched per Electrum call.
 pub const ELECTRUM_ROW_CAP: u32 = 10_000;
 
+/// Batch execution outcome: optional response id plus either the method
+/// result or a `(id, error)` pair.
+pub type BatchOutcome =
+    (Option<Value>, Result<(String, [u8; 32], String, Value), (Value, RpcError)>);
+
+/// `(forward scripthash, subscription status hash)`.
+pub type ScriptHashStatus = ([u8; 32], Option<String>);
+
 /// A JSON-RPC error (code + message).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpcError {
@@ -202,10 +210,7 @@ impl<'a> Electrum<'a> {
     /// Execute a JSON-RPC batch (`[req1, req2, ...]`), coalescing multi-scripthash
     /// `get_balance`, `get_history`, `listunspent`, and `subscribe` lookups into
     /// batched ClickHouse `WHERE ... IN (...)` queries (Project 7).
-    pub fn handle_batch_items(
-        &self,
-        items: &[Value],
-    ) -> Vec<(Option<Value>, Result<(String, [u8; 32], String, Value), (Value, RpcError)>)> {
+    pub fn handle_batch_items(&self, items: &[Value]) -> Vec<BatchOutcome> {
         // Collect all valid scripthashes referenced by batchable scripthash methods.
         let mut scripthashes = Vec::new();
         let mut seen_sh = FxHashSet::default();
@@ -477,7 +482,7 @@ impl<'a> Electrum<'a> {
     pub fn batch_statuses(
         &self,
         scripthashes: &[[u8; 32]],
-    ) -> Result<Vec<([u8; 32], Option<String>)>, RpcError> {
+    ) -> Result<Vec<ScriptHashStatus>, RpcError> {
         if scripthashes.is_empty() {
             return Ok(Vec::new());
         }
