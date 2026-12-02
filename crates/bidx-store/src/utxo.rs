@@ -1970,6 +1970,29 @@ impl UtxoStore {
         )
     }
 
+    /// Open the backing store for [`crate::sharded_utxo::ShardedUtxoEngine`].
+    ///
+    /// The shard caches own the write-back RAM budget, so the backing store's
+    /// own `RecentUtxoCache` is disabled. `bulk_l0_batching` selects the same
+    /// coarse L0 triggers as [`Self::open_planned_bulk`] for initial loads.
+    pub fn open_sharded_backing(
+        path: &Path,
+        block_cache_bytes: usize,
+        memtable_budget_bytes: usize,
+        bulk_l0_batching: bool,
+    ) -> Result<Self, UtxoError> {
+        Self::open_with(
+            path,
+            false,
+            false,
+            false,
+            block_cache_bytes,
+            0,
+            memtable_budget_bytes,
+            bulk_l0_batching,
+        )
+    }
+
     /// Open in bulk-load mode from a full [`bidx_core::MemoryPlan`].
     ///
     /// This is the entry point a bulk index should use: the plan's caches,
@@ -2893,6 +2916,47 @@ impl UtxoStore {
             self.db.write_opt(batch, &wo)?;
         }
         Ok(())
+    }
+
+    /// Like [`Self::write_raw_puts_and_deletes`], but hands the batch to the
+    /// pipelined background writer when one is active (bulk mode), returning
+    /// the previous in-flight batch's `write_opt` wall-clock nanoseconds.
+    ///
+    /// This lets a caller overlap its next CPU-only pass with the previous
+    /// window's memtable insertion. Any subsequent read helper
+    /// ([`Self::multi_get_raw_keys`], [`Self::get_raw_key`], [`Self::flush`])
+    /// joins the in-flight batch before touching RocksDB.
+    pub(crate) fn submit_raw_puts_and_deletes(
+        &self,
+        puts: impl Iterator<Item = ([u8; 36], UtxoValue)>,
+        deletes: impl Iterator<Item = [u8; 36]>,
+        tip: Option<TipState>,
+    ) -> Result<u64, UtxoError> {
+        let mut batch = WriteBatch::default();
+        for key in deletes {
+            batch.delete(key);
+        }
+        for (key, val) in puts {
+            batch.put(key, val.encode());
+        }
+        if let Some(t) = tip {
+            let mut b = [0u8; 36];
+            b[..4].copy_from_slice(&t.height.to_le_bytes());
+            b[4..].copy_from_slice(t.hash.as_bytes());
+            batch.put_cf(&self.cf_meta(), META_TIP_KEY, b);
+        }
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        if let Some(ref bg) = self.bg_writer {
+            return bg.submit(batch);
+        }
+        self.sync_bg_writer()?;
+        let t0 = std::time::Instant::now();
+        let mut wo = rocksdb::WriteOptions::default();
+        wo.disable_wal(!self.undo_enabled);
+        self.db.write_opt(batch, &wo)?;
+        Ok(t0.elapsed().as_nanos() as u64)
     }
 
     /// Current in-memory cache footprint in bytes, and its cumulative hit/miss
@@ -6459,6 +6523,29 @@ rocksdb.db.get.micros P50 : 1.0 P95 : 2.0\n\
         store
             .write_raw_puts_and_deletes(std::iter::empty(), std::iter::empty(), None)
             .unwrap();
+        // Empty pipelined submission is a no-op (no background round-trip).
+        assert_eq!(
+            store
+                .submit_raw_puts_and_deletes(std::iter::empty(), std::iter::empty(), None)
+                .unwrap(),
+            0
+        );
+        // Synchronous fallback path (`open_live` has no background writer).
+        let live_dir = tmp_path("submit_raw_live");
+        let live = UtxoStore::open_live(&live_dir).unwrap();
+        let live_key = make_key(&[0x53; 32], 0);
+        let live_ns = live
+            .submit_raw_puts_and_deletes(
+                std::iter::once((live_key, expected)),
+                std::iter::empty(),
+                Some(TipState { height: 3, hash: Hash32([0x54; 32]) }),
+            )
+            .unwrap();
+        assert!(live_ns > 0);
+        assert_eq!(live.get_raw_key(&live_key).unwrap(), Some(expected));
+        assert_eq!(live.tip().unwrap().unwrap().height, 3);
+        drop(live);
+        let _ = std::fs::remove_dir_all(&live_dir);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

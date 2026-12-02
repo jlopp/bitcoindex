@@ -19,7 +19,9 @@
 //!   sharded bulk indexing hands off seamlessly to live [`crate::UtxoStore`]
 //!   without data migration!).
 
-use crate::utxo::{TipState, UtxoError, UtxoStore, UtxoValue, WindowBlock, WindowStats};
+use crate::utxo::{
+    should_cache_utxo, TipState, UtxoError, UtxoStore, UtxoValue, WindowBlock, WindowStats,
+};
 use bidx_core::Hash32;
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -130,6 +132,9 @@ struct TaggedOutput {
     key: [u8; 36],
     val: UtxoValue,
     ord: u32,
+    /// Output count of the creating transaction; used by
+    /// [`should_cache_utxo`] to bypass high-fanout mass-dusting outputs.
+    tx_output_count: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -167,19 +172,57 @@ impl ShardedUtxoEngine {
         block_cache_bytes: usize,
         total_cache_bytes: usize,
     ) -> Result<Self, UtxoError> {
+        Self::open_with_memtable(path, block_cache_bytes, total_cache_bytes, 0, false)
+    }
+
+    /// Open from a host [`bidx_core::MemoryPlan`].
+    pub fn open_planned(path: &Path, plan: &bidx_core::MemoryPlan) -> Result<Self, UtxoError> {
+        Self::open_with_memtable(
+            path,
+            plan.block_cache_bytes,
+            plan.recent_cache_bytes,
+            plan.memtable_budget_bytes,
+            false,
+        )
+    }
+
+    /// Open a sharded engine for a bulk initial load: same planning as
+    /// [`Self::open_planned`] plus the coarse L0 batching triggers used by
+    /// [`UtxoStore::open_planned_bulk`], so shards don't fight 8/20/30
+    /// compactions during the 6.17B-row ingest.
+    pub fn open_planned_bulk(
+        path: &Path,
+        plan: &bidx_core::MemoryPlan,
+    ) -> Result<Self, UtxoError> {
+        Self::open_with_memtable(
+            path,
+            plan.block_cache_bytes,
+            plan.recent_cache_bytes,
+            plan.memtable_budget_bytes,
+            true,
+        )
+    }
+
+    fn open_with_memtable(
+        path: &Path,
+        block_cache_bytes: usize,
+        total_cache_bytes: usize,
+        memtable_budget_bytes: usize,
+        bulk_l0_batching: bool,
+    ) -> Result<Self, UtxoError> {
         // Backing `UtxoStore` is opened with `recent_cache_bytes = 0` because the
         // 64 parallel `ShardCache` instances own the write-back RAM budget directly.
-        let backing = UtxoStore::open_tuned(path, block_cache_bytes, 0)?;
+        let backing = UtxoStore::open_sharded_backing(
+            path,
+            block_cache_bytes,
+            memtable_budget_bytes,
+            bulk_l0_batching,
+        )?;
         let per_shard = total_cache_bytes / NUM_UTXO_SHARDS;
         let shards = (0..NUM_UTXO_SHARDS)
             .map(|_| Mutex::new(ShardCache::new(per_shard)))
             .collect();
         Ok(Self { shards, backing })
-    }
-
-    /// Open from a host [`bidx_core::MemoryPlan`].
-    pub fn open_planned(path: &Path, plan: &bidx_core::MemoryPlan) -> Result<Self, UtxoError> {
-        Self::open(path, plan.block_cache_bytes, plan.recent_cache_bytes)
     }
 
     /// Borrow the underlying [`UtxoStore`] (e.g. for metrics, compaction, or live UTXO export after [`Self::flush`]).
@@ -314,6 +357,7 @@ impl ShardedUtxoEngine {
                         address_hash: out.address_hash,
                     },
                     ord: block_base + tx_i * 2 + 1,
+                    tx_output_count: wb.txs[tx_i as usize].output_count,
                 });
             }
             for inp in wb.inputs.iter() {
@@ -351,7 +395,7 @@ impl ShardedUtxoEngine {
                     resolved: Vec::with_capacity(ins.len()),
                     ..ShardWindowWork::default()
                 };
-                let mut pending: FxHashMap<[u8; 36], UtxoValue> =
+                let mut pending: FxHashMap<[u8; 36], TaggedOutput> =
                     FxHashMap::with_capacity_and_hasher(outs.len(), Default::default());
 
                 let mut out_cur = 0usize;
@@ -360,12 +404,12 @@ impl ShardedUtxoEngine {
                 for inp in ins {
                     while out_cur < outs.len() && outs[out_cur].ord < inp.ord {
                         let o = &outs[out_cur];
-                        pending.insert(o.key, o.val);
+                        pending.insert(o.key, *o);
                         out_cur += 1;
                     }
-                    if let Some(v) = pending.remove(&inp.key) {
+                    if let Some(o) = pending.remove(&inp.key) {
                         work.pending_hits += 1;
-                        work.resolved.push((inp.flat_input_idx, v));
+                        work.resolved.push((inp.flat_input_idx, o.val));
                     } else if let Some(v) = guard.take(&inp.key) {
                         work.cache_hits += 1;
                         work.resolved.push((inp.flat_input_idx, v));
@@ -375,18 +419,22 @@ impl ShardedUtxoEngine {
                 }
                 while out_cur < outs.len() {
                     let o = &outs[out_cur];
-                    pending.insert(o.key, o.val);
+                    pending.insert(o.key, *o);
                     out_cur += 1;
                 }
 
-                // Admit surviving window outputs into the shard's FIFO write-back cache.
-                for (k, v) in pending {
-                    if v.value_sat == 0 {
+                // Admit surviving window outputs into the shard's FIFO write-back
+                // cache using the same selective policy as the monolithic
+                // `UtxoStore` (`should_cache_utxo`): cold dust, non-standard
+                // scripts, and high-fanout mass-dusting outputs bypass RAM and
+                // go straight to RocksDB.
+                for (k, o) in pending {
+                    if !should_cache_utxo(&o.val, o.tx_output_count) {
                         work.cache_bypasses += 1;
-                        work.db_puts.push((k, v));
+                        work.db_puts.push((k, o.val));
                     } else {
                         work.cache_inserts += 1;
-                        if let Some(evicted) = guard.insert(k, v) {
+                        if let Some(evicted) = guard.insert(k, o.val) {
                             work.cache_evictions += 1;
                             work.db_puts.push(evicted);
                         }
@@ -493,16 +541,20 @@ impl ShardedUtxoEngine {
                 wb.block_row.coinbase_value = cb_val;
             });
 
-        // Commit cold deletes, evicted/bypassed puts, and tip update in one atomic WriteBatch.
+        // Commit cold deletes, evicted/bypassed puts, and tip update in one
+        // atomic WriteBatch. `submit_raw_puts_and_deletes` pipelines the commit
+        // through the background writer so the next window's parallel
+        // shard-resolution pass can overlap this memtable insertion.
         let last = window.last().expect("window checked non-empty");
         let tip = TipState {
             height: last.height,
             hash: Hash32(last.block_row.hash),
         };
-        let t_write = std::time::Instant::now();
-        self.backing
-            .write_raw_puts_and_deletes(all_db_puts.into_iter(), cold_deletes.into_iter(), Some(tip))?;
-        stats.db_write_nanos = t_write.elapsed().as_nanos() as u64;
+        stats.db_write_nanos = self.backing.submit_raw_puts_and_deletes(
+            all_db_puts.into_iter(),
+            cold_deletes.into_iter(),
+            Some(tip),
+        )?;
 
         Ok(stats)
     }
@@ -880,4 +932,199 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
+    #[test]
+    fn sharded_engine_bulk_open_selective_admission_and_pipelined_commit() {
+        let dir = temp_dir("bulk_parity");
+        let plan = bidx_core::MemoryPlan {
+            ceiling_kb: 64 * 1024,
+            block_cache_bytes: 8 << 20,
+            recent_cache_bytes: NUM_UTXO_SHARDS * SHARD_ENTRY_BYTES * 4,
+            memtable_budget_bytes: 8 << 20,
+            file_cache_files: 1,
+        };
+        let engine = ShardedUtxoEngine::open_planned_bulk(&dir, &plan).unwrap();
+
+        // Block 0: tx0 coinbase with one standard output; tx1 is a high-fanout
+        // mass-dusting airdrop (output_count 64, <= 1000 sat) which must bypass
+        // the shard cache. A zero-sat non-OP_RETURN output also bypasses.
+        let coinbase_id = [0x10u8; 32];
+        let airdrop_id = [0x20u8; 32];
+        let mut row = BlockRow {
+            height: 0,
+            hash: [0xB0; 32],
+            ..BlockRow::default()
+        };
+        let mut txs = vec![
+            TxRow {
+                height: 0,
+                tx_index: 0,
+                txid: coinbase_id,
+                output_count: 1,
+                ..TxRow::default()
+            },
+            TxRow {
+                height: 0,
+                tx_index: 1,
+                txid: airdrop_id,
+                output_count: 64,
+                ..TxRow::default()
+            },
+        ];
+        let mut ins = vec![
+            InputRow {
+                height: 0,
+                tx_index: 0,
+                input_index: 0,
+                is_coinbase: true,
+                ..InputRow::default()
+            },
+            InputRow {
+                height: 0,
+                tx_index: 1,
+                input_index: 0,
+                is_coinbase: true,
+                ..InputRow::default()
+            },
+        ];
+        let outs = vec![
+            OutputRow {
+                height: 0,
+                tx_index: 0,
+                output_index: 0,
+                value_sat: 5_000_000_000,
+                script_type: ScriptType::P2WPKH as u8,
+                address_hash: [0x11; 32],
+                ..OutputRow::default()
+            },
+            OutputRow {
+                height: 0,
+                tx_index: 1,
+                output_index: 0,
+                value_sat: 1_000,
+                script_type: ScriptType::P2TR as u8,
+                address_hash: [0x22; 32],
+                ..OutputRow::default()
+            },
+            OutputRow {
+                height: 0,
+                tx_index: 1,
+                output_index: 1,
+                value_sat: 0,
+                script_type: ScriptType::P2WPKH as u8,
+                address_hash: [0x33; 32],
+                ..OutputRow::default()
+            },
+        ];
+
+        // Block 1 spends the standard coinbase output and creates another
+        // standard output, exercising the pipelined submit path across two
+        // consecutive windows (the second call joins the first batch).
+        let spend_id = [0x30u8; 32];
+        let mut row1 = BlockRow {
+            height: 1,
+            hash: [0xB1; 32],
+            ..BlockRow::default()
+        };
+        let mut txs1 = vec![
+            TxRow {
+                height: 1,
+                tx_index: 0,
+                txid: [0x31; 32],
+                output_count: 1,
+                ..TxRow::default()
+            },
+            TxRow {
+                height: 1,
+                tx_index: 1,
+                txid: spend_id,
+                output_count: 1,
+                ..TxRow::default()
+            },
+        ];
+        let mut ins1 = vec![
+            InputRow {
+                height: 1,
+                tx_index: 0,
+                input_index: 0,
+                is_coinbase: true,
+                ..InputRow::default()
+            },
+            InputRow {
+                height: 1,
+                tx_index: 1,
+                input_index: 0,
+                prev_txid: coinbase_id,
+                prev_vout: 0,
+                ..InputRow::default()
+            },
+        ];
+        let outs1 = vec![
+            OutputRow {
+                height: 1,
+                tx_index: 0,
+                output_index: 0,
+                value_sat: 2_000,
+                script_type: ScriptType::P2WPKH as u8,
+                address_hash: [0x44; 32],
+                ..OutputRow::default()
+            },
+            OutputRow {
+                height: 1,
+                tx_index: 1,
+                output_index: 0,
+                value_sat: 1_000,
+                script_type: ScriptType::P2WPKH as u8,
+                address_hash: [0x55; 32],
+                ..OutputRow::default()
+            },
+        ];
+
+        let mut win0 = vec![WindowBlock {
+            height: 0,
+            block_row: &mut row,
+            txs: &mut txs,
+            inputs: &mut ins,
+            outputs: &outs,
+        }];
+        let st0 = engine.apply_window_parallel(&mut win0).unwrap();
+        // airdrop dust + zero-sat output bypass; standard coinbase output caches.
+        assert_eq!(st0.cache_bypasses, 2);
+        assert_eq!(st0.cache_inserts, 1);
+        assert!(engine.get_utxo(&airdrop_id, 0).unwrap().is_some());
+        assert!(engine.get_utxo(&airdrop_id, 1).unwrap().is_some());
+
+        let mut win1 = vec![WindowBlock {
+            height: 1,
+            block_row: &mut row1,
+            txs: &mut txs1,
+            inputs: &mut ins1,
+            outputs: &outs1,
+        }];
+        let st1 = engine.apply_window_parallel(&mut win1).unwrap();
+        assert_eq!(st1.pending_hits, 0);
+        assert_eq!(st1.cache_hits, 1);
+        assert_eq!(ins1[1].spent_value_sat, 5_000_000_000);
+        assert_eq!(engine.get_tip().unwrap().unwrap().height, 1);
+
+        // Bulk finalization restores steady-state L0 triggers and drains the
+        // write-back cache; after it, `finalize_bulk_load` is a no-op.
+        assert!(engine.backing().finalize_bulk_load().unwrap());
+        engine.flush().unwrap();
+        let backing = engine.into_inner_flushed().unwrap();
+        assert!(backing
+            .get_raw_key(&make_outpoint_key(&coinbase_id, 0))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            backing
+                .get_raw_key(&make_outpoint_key(&spend_id, 0))
+                .unwrap()
+                .unwrap()
+                .value_sat,
+            1_000
+        );
+        drop(backing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

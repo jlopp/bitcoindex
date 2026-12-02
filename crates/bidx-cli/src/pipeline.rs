@@ -657,7 +657,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
             Some(rcache),
         )
     } else if cfg.sharded_utxo {
-        let engine = ShardedUtxoEngine::open_planned(&cfg.utxo, &planned)?;
+        let engine = ShardedUtxoEngine::open_planned_bulk(&cfg.utxo, &planned)?;
         info!(
             elapsed_ms = t_utxo_open.elapsed().as_millis() as u64,
             "using 64-shard parallel UTXO engine"
