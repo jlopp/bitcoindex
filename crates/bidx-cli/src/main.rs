@@ -786,6 +786,8 @@ fn run(cli: Cli) -> Result<()> {
                 flat_utxo,
                 partition_workers,
                 prebuilt_utxo_export: None,
+                prebuilt_chain_index: None,
+                prebuilt_rev_index: None,
             })?;
         }
 

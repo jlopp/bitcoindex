@@ -542,7 +542,9 @@ where
                     // bootstrapping the live UTXO store from the snapshot. Any
                     // snapshot/coverage mismatch falls back to the established
                     // sharded-UTXO path, which remains the correctness baseline.
-                    let use_rev = match build_rev_height_index(&cfg.blocks_dir, &chain_idx) {
+                    // Build the rev index once and hand it to `run_parse` so
+                    // the bulk phase does not re-scan every blk/rev pair.
+                    let rev_index = match build_rev_height_index(&cfg.blocks_dir, &chain_idx) {
                         Ok(rev_idx)
                             if rev_idx.len() == chain_idx.by_height.len()
                                 && rev_idx
@@ -550,17 +552,23 @@ where
                                     .enumerate()
                                     .all(|(h, r)| h == 0 || r.is_some()) =>
                         {
-                            true
+                            Some(Arc::new(rev_idx))
                         }
                         Ok(_) => {
                             info!("rev*.dat coverage incomplete; using sharded UTXO bulk path");
-                            false
+                            None
                         }
                         Err(e) => {
                             warn!("rev*.dat index unavailable ({e}); using sharded UTXO bulk path");
-                            false
+                            None
                         }
                     };
+                    let use_rev = rev_index.is_some();
+                    let mut chain_idx = chain_idx;
+                    // `run_parse` only needs the dense height index; the
+                    // daemon's rev-coverage check above is done with it.
+                    chain_idx.drop_hash_index();
+                    let chain_idx = Arc::new(chain_idx);
                     let mut used_rev = false;
                     if use_rev && next_start == 0 {
                         match bootstrap_live_utxo_from_snapshot(
@@ -568,7 +576,7 @@ where
                             &cfg.blocks_dir,
                             &cfg.utxo_dir,
                             cfg.network,
-                            &chain_idx,
+                            chain_idx.as_ref(),
                             disk_tip,
                         ) {
                             Ok(true) => used_rev = true,
@@ -608,6 +616,8 @@ where
                         flat_utxo: false,
                         partition_workers: None,
                         prebuilt_utxo_export: used_rev.then(|| cfg.utxo_dir.clone()),
+                        prebuilt_chain_index: Some(chain_idx),
+                        prebuilt_rev_index: rev_index,
                     };
                     run_parse(parse_cfg).context("bulk parse phase failed")?;
 

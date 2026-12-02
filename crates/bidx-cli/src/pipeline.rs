@@ -201,6 +201,42 @@ pub struct ParseConfig {
     /// sets this after snapshot+tail replay so the rev-only path still avoids
     /// the full SQL outputs/inputs collapse. `None` keeps the legacy SQL path.
     pub prebuilt_utxo_export: Option<PathBuf>,
+    /// Reuse a `ChainIndex` the caller already built (the daemon builds one
+    /// for its handoff decision). Avoids a second header-cache load + chain
+    /// assembly — and, in the rev-file path, a second full rev index build.
+    /// `None` builds the normal cached chain index inside `run_parse`.
+    pub prebuilt_chain_index: Option<Arc<bidx_core::ChainIndex>>,
+    /// Reuse the `revNNNNN.dat` height index the caller already built for the
+    /// same `ChainIndex`. Only consulted when `use_rev_files` is true.
+    pub prebuilt_rev_index: Option<Arc<Vec<Option<RevRecordLoc>>>>,
+}
+
+/// Reuse a caller-provided rev-height index or build one from the chain.
+fn resolve_rev_index(
+    blocks_dir: &Path,
+    index: &bidx_core::ChainIndex,
+    prebuilt: Option<Arc<Vec<Option<RevRecordLoc>>>>,
+) -> Result<Arc<Vec<Option<RevRecordLoc>>>, anyhow::Error> {
+    match prebuilt {
+        Some(prebuilt) => {
+            tracing::info!("reusing caller-provided rev*.dat height index");
+            Ok(prebuilt)
+        }
+        None => Ok(Arc::new(
+            build_rev_height_index(blocks_dir, index)
+                .context("build rev*.dat height index")?,
+        )),
+    }
+}
+
+/// Drop the `hash -> height` map from a caller-owned `ChainIndex` when this
+/// `Arc` is unique, reclaiming ~64 MiB before parse workers start. Returns
+/// whether the map is empty after the attempt (always true for unique arcs).
+fn drop_chain_hash_index_if_unique(index: &mut Arc<bidx_core::ChainIndex>) -> bool {
+    if let Some(owned) = Arc::get_mut(index) {
+        owned.drop_hash_index();
+    }
+    index.hash_to_height.is_empty()
 }
 
 /// Strategy for resolving spent inputs (`spent_*` + `fee`) in `consume_ordered`.
@@ -375,24 +411,40 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         );
     }
 
-    info!(?cfg.blocks_dir, "building chain index");
     let t_hdr = std::time::Instant::now();
-    let header_cache_path = cfg.blocks_dir.join(".bidx-header-cache.bin");
-    let (mut index, stats) =
-        bidx_parser::build_chain_index_cached(&cfg.blocks_dir, &header_cache_path)?;
+    let mut index = if let Some(prebuilt) = cfg.prebuilt_chain_index.take() {
+        info!(?cfg.blocks_dir, "reusing caller-provided chain index");
+        prebuilt
+    } else {
+        info!(?cfg.blocks_dir, "building chain index");
+        let header_cache_path = cfg.blocks_dir.join(".bidx-header-cache.bin");
+        let (mut built, stats) =
+            bidx_parser::build_chain_index_cached(&cfg.blocks_dir, &header_cache_path)?;
+        info!(
+            tip = stats.tip_height,
+            orphans = stats.orphans,
+            files_scanned = stats.files_scanned,
+            elapsed_ms = t_hdr.elapsed().as_millis() as u64,
+            "chain index ready"
+        );
+        // Free the ~64 MiB header-linking `FxHashMap<Hash32, u32>` before
+        // wrapping `ChainIndex` in `Arc`; workers use `by_height` /
+        // `block_hashes`.
+        built.drop_hash_index();
+        Arc::new(built)
+    };
     let header_ms = t_hdr.elapsed().as_millis() as u64;
+    let tip = index.tip_height().context("empty chain")?;
+    // Caller-provided indexes may still carry the hash map (the daemon uses
+    // `by_height`/`block_hashes` for rev coverage before handoff). Drop it when
+    // we own the only `Arc`; shared callers keep their map.
+    let reused = drop_chain_hash_index_if_unique(&mut index);
     info!(
-        tip = stats.tip_height,
-        orphans = stats.orphans,
-        files_scanned = stats.files_scanned,
+        tip,
         elapsed_ms = header_ms,
+        reused,
         "chain index ready"
     );
-
-    let tip = index.tip_height().context("empty chain")?;
-    // Free the ~64 MiB header-linking `FxHashMap<Hash32, u32>` before wrapping
-    // `ChainIndex` in `Arc`; workers and the consumer use `by_height` / `block_hashes`.
-    index.drop_hash_index();
     let start = cfg.start.min(tip);
     let end = cfg.end.unwrap_or(tip + 1).min(tip + 1);
     if start >= end {
@@ -478,11 +530,10 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         }
     }
 
+    // `index` is already an `Arc` (built here or reused from the daemon).
     // Group block locations by file so each worker opens each file once.
     // We keep per-thread file caches instead: simpler and lets height order
     // interleave across files naturally.
-    let index = Arc::new(index);
-
     // Plan the whole memory layout from the host's memory unless the caller
     // pinned the caches. The apply path is one point lookup per spent input,
     // and on a mainnet-sized UTXO set most of those miss the block cache and
@@ -644,8 +695,11 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     //  - default: single `UtxoStore` with deferred bulk L0 compaction.
     let t_utxo_open = std::time::Instant::now();
     let (utxo_backend, rev_height_index, rev_cache) = if cfg.use_rev_files {
-        let rev_idx = build_rev_height_index(&cfg.blocks_dir, index.as_ref())
-            .context("build rev*.dat height index")?;
+        let rev_idx = resolve_rev_index(
+            &cfg.blocks_dir,
+            index.as_ref(),
+            cfg.prebuilt_rev_index.take(),
+        )?;
         let rcache = ThreadRevCache::new(&cfg.blocks_dir, planned.file_cache_files);
         info!(
             elapsed_ms = t_utxo_open.elapsed().as_millis() as u64,
@@ -1019,14 +1073,26 @@ fn run_parse_parallel_partitions(
     let parts: Vec<u32> = (first_part..=last_part).collect();
 
     let t_rev_idx = std::time::Instant::now();
-    let rev_idx = Arc::new(
-        build_rev_height_index(&cfg.blocks_dir, index.as_ref())
-            .context("build rev*.dat height index")?,
-    );
-    info!(
-        elapsed_ms = t_rev_idx.elapsed().as_millis() as u64,
-        "built rev*.dat height index for parallel partition ingestion"
-    );
+    let rev_idx = match cfg.prebuilt_rev_index.take() {
+        Some(prebuilt) => {
+            info!(
+                elapsed_ms = t_rev_idx.elapsed().as_millis() as u64,
+                "reusing caller-provided rev*.dat height index for parallel partition ingestion"
+            );
+            prebuilt
+        }
+        None => {
+            let built = Arc::new(
+                build_rev_height_index(&cfg.blocks_dir, index.as_ref())
+                    .context("build rev*.dat height index")?,
+            );
+            info!(
+                elapsed_ms = t_rev_idx.elapsed().as_millis() as u64,
+                "built rev*.dat height index for parallel partition ingestion"
+            );
+            built
+        }
+    };
     let file_cache = ThreadFileCache::with_capacity_and_hints(
         &cfg.blocks_dir,
         planned.file_cache_files.max(part_workers * 2),
@@ -3058,6 +3124,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .expect("run_parse");
@@ -3142,6 +3210,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .expect("run_parse with witness capture");
@@ -3197,6 +3267,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .expect("run_parse without witness capture");
@@ -3241,6 +3313,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .err()
@@ -3291,6 +3365,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -3326,6 +3402,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .expect("skip_preflight run should succeed");
@@ -4369,6 +4447,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("run_parse with orphan skip");
@@ -4437,6 +4517,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .expect("run_parse without rpc");
@@ -4482,6 +4564,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .err()
@@ -4549,6 +4633,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: Some(Box::new(TipsFailRpc { node_tip: 1 })),
         })
         .expect("orphan fetch failure must be non-fatal");
@@ -4634,6 +4720,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: Some(Box::new(NoTipsRpc)),
         })
         .expect("run_parse with auto-detected network and default checkpoint path");
@@ -4685,6 +4773,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("orphan at final height must finish cleanly");
@@ -4777,6 +4867,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: Some(Box::new(NoOrphanRpc { node_tip: 2 })),
         })
         .expect("run_parse with no orphans");
@@ -4849,6 +4941,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .expect("run_parse with a spend");
@@ -4962,6 +5056,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .expect("streaming parse to ClickHouse");
@@ -5042,6 +5138,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .expect("direct RowBinary parse to ClickHouse");
@@ -5105,6 +5203,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .is_err());
@@ -5151,6 +5251,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5203,6 +5305,8 @@ mod tests {
                 flat_utxo: false,
                 partition_workers: None,
                 prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
                 rpc_transport: None,
             })
             .unwrap_err();
@@ -5255,6 +5359,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5300,6 +5406,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5345,6 +5453,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5392,6 +5502,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5541,6 +5653,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5907,6 +6021,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
         });
         assert!(conflict.is_err());
 
@@ -5962,6 +6078,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
         })
         .expect("use_rev_files direct parse");
 
@@ -5997,6 +6115,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: None,
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
         })
         .expect("sharded_utxo direct parse");
 
@@ -6029,6 +6149,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: Some(3),
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
         })
         .expect("parallel partition parquet parse");
 
@@ -6080,6 +6202,8 @@ mod tests {
             flat_utxo: false,
             partition_workers: Some(2),
             prebuilt_utxo_export: None,
+            prebuilt_chain_index: None,
+            prebuilt_rev_index: None,
         })
         .expect("parallel partition DirectRowBinary parse");
 
@@ -6187,6 +6311,46 @@ mod tests {
         let _ = fs::remove_file(format!("{}.utxo.bin", script.display()));
         let _ = fs::remove_file(&script);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prebuilt_chain_and_rev_indexes_are_reused_without_rebuilding() {
+        // ChainIndex hash map dropped when the Arc is unique.
+        let (dir, _) = make_chain(2);
+        let (mut idx, _) = bidx_parser::build_chain_index(&dir).unwrap();
+        idx.hash_to_height.insert(bidx_core::Hash32([0xAA; 32]), 7);
+        let mut arc = Arc::new(idx);
+        assert!(drop_chain_hash_index_if_unique(&mut arc));
+        assert!(arc.hash_to_height.is_empty());
+
+        // Shared Arc keeps its map (daemon still owns a reference).
+        let mut shared_map = rustc_hash::FxHashMap::default();
+        shared_map.insert(bidx_core::Hash32([0xBB; 32]), 1);
+        let mut shared = Arc::new(bidx_core::ChainIndex {
+            by_height: Vec::new(),
+            block_hashes: Vec::new(),
+            hash_to_height: shared_map,
+            file_data_end: Vec::new(),
+            file_max_height: Vec::new(),
+        });
+        let _holder = Arc::clone(&shared);
+        assert!(!drop_chain_hash_index_if_unique(&mut shared));
+        assert_eq!(shared.hash_to_height.len(), 1);
+
+        // Prebuilt rev index short-circuits the builder (no rev files needed).
+        let prebuilt = Arc::new(vec![None, None]);
+        let got = resolve_rev_index(&dir, arc.as_ref(), Some(Arc::clone(&prebuilt))).unwrap();
+        assert!(Arc::ptr_eq(&got, &prebuilt));
+        // No prebuilt index: builder runs. Here no rev files exist, so every
+        // non-genesis height resolves to `None` (same length as the chain).
+        let built = resolve_rev_index(&dir, arc.as_ref(), None).unwrap();
+        assert_eq!(built.len(), arc.by_height.len());
+        assert!(built.iter().all(Option::is_none));
+        // A missing blocks dir surfaces the builder error with context.
+        let missing = dir.join("does-not-exist");
+        let err = resolve_rev_index(&missing, arc.as_ref(), None).unwrap_err();
+        assert!(format!("{err:#}").contains("rev"), "{err:#}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
