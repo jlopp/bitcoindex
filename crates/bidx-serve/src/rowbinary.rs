@@ -9,10 +9,10 @@
 //! * Variable-length `String` columns arrive as LEB128 length + UTF-8 bytes.
 
 use crate::store::{
-    to_hex, AddressStatsRow, AddressTxPosRow, BlockFilterRow, BlockRawPosRow, BlockRow,
-    BlockScriptRow, CountRow, HistoryRow, InputDetailRow, OutputDetailRow, OutspendRow, PrefixRow,
-    PrevoutDetailRow, ScriptHashRow, StoreError, TimeRow, TipRow, TxRawPosRow, TxRow, TxSummaryRow,
-    TxidRow, UtxoRow,
+    to_hex, AddressStatsRow, AddressTxPosRow, BlockFilterRow, BlockInputRow, BlockOutputRow,
+    BlockRawPosRow, BlockRow, BlockScriptRow, BlockTxRow, CountRow, HistoryRow, InputDetailRow,
+    OutputDetailRow, OutspendRow, PrefixRow, PrevoutDetailRow, ScriptHashRow, StoreError, TimeRow,
+    TipRow, TxRawPosRow, TxRow, TxSummaryRow, TxidRow, UtxoRow,
 };
 
 /// Trait implemented by row types that can decode directly from a ClickHouse
@@ -426,6 +426,48 @@ impl RowBinaryDecode for PrefixRow {
 impl RowBinaryDecode for OutputDetailRow {
     fn decode_row(r: &mut RbReader<'_>) -> Result<Self, StoreError> {
         Ok(OutputDetailRow {
+            output_index: r.read_u32()?,
+            value_sat: r.read_u64()?,
+            script_type: r.read_u8()?,
+            address_hash: r.read_hash32_hex()?,
+        })
+    }
+}
+
+impl RowBinaryDecode for BlockTxRow {
+    fn decode_row(r: &mut RbReader<'_>) -> Result<Self, StoreError> {
+        Ok(BlockTxRow {
+            txid: r.read_hash32_hex()?,
+            tx_index: r.read_u32()?,
+            version: r.read_i32()?,
+            locktime: r.read_u32()?,
+            size: r.read_u32()?,
+            weight: r.read_u32()?,
+            fee: r.read_u64()?,
+        })
+    }
+}
+
+impl RowBinaryDecode for BlockInputRow {
+    fn decode_row(r: &mut RbReader<'_>) -> Result<Self, StoreError> {
+        Ok(BlockInputRow {
+            tx_index: r.read_u32()?,
+            input_index: r.read_u32()?,
+            prev_txid: r.read_hash32_hex()?,
+            prev_vout: r.read_u32()?,
+            sequence: r.read_u32()?,
+            is_coinbase: r.read_u8()?,
+            spent_value_sat: r.read_u64()?,
+            spent_script_type: r.read_u8()?,
+            spent_address_hash: r.read_hash32_hex()?,
+        })
+    }
+}
+
+impl RowBinaryDecode for BlockOutputRow {
+    fn decode_row(r: &mut RbReader<'_>) -> Result<Self, StoreError> {
+        Ok(BlockOutputRow {
+            tx_index: r.read_u32()?,
             output_index: r.read_u32()?,
             value_sat: r.read_u64()?,
             script_type: r.read_u8()?,

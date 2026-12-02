@@ -703,6 +703,14 @@ impl Service {
             ["block", hash, "filter", "header"] => (e.block_filter_header(hash), Freshness::Tip),
             ["block", hash, "status"] => (e.block_status(hash), Freshness::Tip),
             ["block", hash, "txids"] => (e.block_txids(hash), Freshness::Tip),
+            ["block", hash, "txs"] => (e.block_txs(hash, 0), Freshness::Tip),
+            ["block", hash, "txs", start] => match start.parse::<u32>() {
+                Ok(n) => (e.block_txs(hash, n), Freshness::Tip),
+                Err(_) => (
+                    esplora::Response::bad_request("invalid start index"),
+                    Freshness::NoCache,
+                ),
+            },
             ["block-height", h] => match h.parse::<u32>() {
                 Ok(n) => (e.block_hash_at_height(n), Freshness::AtHeight(n)),
                 Err(_) => (
@@ -751,6 +759,8 @@ impl Service {
             }
             ["tx", txid, "hex"] => (e.tx_hex(txid), Freshness::Tip),
             ["tx", txid, "raw"] => (e.tx_raw(txid), Freshness::Tip),
+            ["tx", txid, "merkle-proof"] => (e.tx_merkle_proof(txid), Freshness::Tip),
+            ["tx", txid, "merkleblock"] => (e.tx_merkleblock(txid), Freshness::Tip),
             ["tx", txid, "status"] => (e.tx_status(txid), Freshness::Tip),
             // Outspends change when a previously unspent output is spent.
             ["tx", txid, "outspends"] => (e.tx_outspends(txid), Freshness::Address),

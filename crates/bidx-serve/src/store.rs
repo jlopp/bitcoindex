@@ -825,6 +825,61 @@ pub fn compact_bits_to_difficulty(bits: u32) -> f64 {
     TARGET_MAX_F64 / target_f64
 }
 
+/// One transaction row for a contiguous transaction page within a block.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BlockTxRow {
+    pub txid: String,
+    #[serde(rename = "tx_index", deserialize_with = "de_u32_str")]
+    pub tx_index: u32,
+    #[serde(deserialize_with = "de_i32_str")]
+    pub version: i32,
+    #[serde(deserialize_with = "de_u32_str")]
+    pub locktime: u32,
+    #[serde(deserialize_with = "de_u32_str")]
+    pub size: u32,
+    #[serde(deserialize_with = "de_u32_str")]
+    pub weight: u32,
+    #[serde(deserialize_with = "de_u64_str")]
+    pub fee: u64,
+}
+
+/// One input row for a contiguous transaction page within a block
+/// (`/block/:hash/txs/:start_index`). `tx_index` identifies which transaction
+/// in the page the input belongs to.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BlockInputRow {
+    #[serde(rename = "tx_index", deserialize_with = "de_u32_str")]
+    pub tx_index: u32,
+    #[serde(rename = "input_index", deserialize_with = "de_u32_str")]
+    pub input_index: u32,
+    pub prev_txid: String,
+    #[serde(rename = "prev_vout", deserialize_with = "de_u32_str")]
+    pub prev_vout: u32,
+    #[serde(deserialize_with = "de_u32_str")]
+    pub sequence: u32,
+    #[serde(rename = "is_coinbase", deserialize_with = "de_u8_str")]
+    pub is_coinbase: u8,
+    #[serde(rename = "spent_value_sat", deserialize_with = "de_u64_str")]
+    pub spent_value_sat: u64,
+    #[serde(rename = "spent_script_type", deserialize_with = "de_u8_str")]
+    pub spent_script_type: u8,
+    pub spent_address_hash: String,
+}
+
+/// One output row for a contiguous transaction page within a block.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BlockOutputRow {
+    #[serde(rename = "tx_index", deserialize_with = "de_u32_str")]
+    pub tx_index: u32,
+    #[serde(rename = "output_index", deserialize_with = "de_u32_str")]
+    pub output_index: u32,
+    #[serde(rename = "value_sat", deserialize_with = "de_u64_str")]
+    pub value_sat: u64,
+    #[serde(rename = "script_type", deserialize_with = "de_u8_str")]
+    pub script_type: u8,
+    pub address_hash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct OutputDetailRow {
     #[serde(rename = "output_index", deserialize_with = "de_u32_str")]
@@ -1938,6 +1993,88 @@ impl Store {
             "SELECT hex(txid) AS txid FROM {}.transactions \
              WHERE height = {} ORDER BY tx_index ASC",
             self.db, height
+        );
+        self.query_dual(&rb_sql, &json_sql)
+    }
+
+    /// A page of full transaction rows for `/block/:hash/txs[/:start_index]`.
+    /// Esplora's page size is 25 transactions; `start_index` is a tx index
+    /// within the block (not a byte offset).
+    pub fn block_txs_page(
+        &self,
+        height: u32,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<Vec<BlockTxRow>, StoreError> {
+        let rb_sql = format!(
+            "SELECT txid, tx_index, version, locktime, size, weight, fee \
+             FROM {db}.transactions \
+             WHERE height = {height} AND tx_index >= {start_index} \
+             ORDER BY tx_index ASC LIMIT {limit}",
+            db = self.db,
+        );
+        let json_sql = format!(
+            "SELECT hex(txid) AS txid, tx_index, version, locktime, size, weight, fee \
+             FROM {db}.transactions \
+             WHERE height = {height} AND tx_index >= {start_index} \
+             ORDER BY tx_index ASC LIMIT {limit}",
+            db = self.db,
+        );
+        self.query_dual(&rb_sql, &json_sql)
+    }
+
+    /// Inputs belonging to the transaction page `[start_index, start_index+limit)`.
+    pub fn block_inputs_page(
+        &self,
+        height: u32,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<Vec<BlockInputRow>, StoreError> {
+        let rb_sql = format!(
+            "SELECT tx_index, input_index, prev_txid, prev_vout, \
+             sequence, is_coinbase, spent_value_sat, spent_script_type, spent_address_hash \
+             FROM {db}.inputs \
+             WHERE height = {height} AND tx_index >= {start_index} \
+               AND tx_index < {start_index} + {limit} \
+             ORDER BY tx_index ASC, input_index ASC",
+            db = self.db,
+        );
+        let json_sql = format!(
+            "SELECT tx_index, input_index, hex(prev_txid) AS prev_txid, prev_vout, \
+             sequence, is_coinbase, spent_value_sat, spent_script_type, \
+             hex(spent_address_hash) AS spent_address_hash \
+             FROM {db}.inputs \
+             WHERE height = {height} AND tx_index >= {start_index} \
+               AND tx_index < {start_index} + {limit} \
+             ORDER BY tx_index ASC, input_index ASC",
+            db = self.db,
+        );
+        self.query_dual(&rb_sql, &json_sql)
+    }
+
+    /// Outputs belonging to the transaction page `[start_index, start_index+limit)`.
+    pub fn block_outputs_page(
+        &self,
+        height: u32,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<Vec<BlockOutputRow>, StoreError> {
+        let rb_sql = format!(
+            "SELECT tx_index, output_index, value_sat, script_type, address_hash \
+             FROM {db}.outputs \
+             WHERE height = {height} AND tx_index >= {start_index} \
+               AND tx_index < {start_index} + {limit} \
+             ORDER BY tx_index ASC, output_index ASC",
+            db = self.db,
+        );
+        let json_sql = format!(
+            "SELECT tx_index, output_index, value_sat, script_type, \
+             hex(address_hash) AS address_hash \
+             FROM {db}.outputs \
+             WHERE height = {height} AND tx_index >= {start_index} \
+               AND tx_index < {start_index} + {limit} \
+             ORDER BY tx_index ASC, output_index ASC",
+            db = self.db,
         );
         self.query_dual(&rb_sql, &json_sql)
     }

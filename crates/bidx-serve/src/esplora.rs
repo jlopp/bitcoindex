@@ -24,6 +24,16 @@ pub const CHAIN_TXS_PER_PAGE: u32 = 25;
 /// in `Blockstream/electrs` (`BLOCKS_LIMIT`).
 pub const BLOCKS_PER_PAGE: u32 = 10;
 
+/// Number of transactions returned per `/block/:hash/txs[/:start_index]` page
+/// in `Blockstream/electrs` (`BLOCK_TXS_PER_PAGE`).
+pub const BLOCK_TXS_PER_PAGE: u32 = 25;
+
+/// Hard cap on a `merkleblock` response's transaction count. Esplora's
+/// reference implementation serves the partial merkle tree for any block; a
+/// pathologically large block is still bounded by consensus weight, but this
+/// cap keeps a single response from allocating unbounded memory.
+pub const MAX_MERKLEBLOCK_TXS: u32 = 2_000_000;
+
 /// Payload kind returned by an Esplora handler.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
@@ -480,6 +490,229 @@ impl<'a> Esplora<'a> {
             "height": block.height,
             "next_best": next_best,
         }))
+    }
+
+    /// Resolve a block hash to its canonical height, using the RAM header
+    /// table when available and ClickHouse otherwise.
+    fn resolve_block_height(&self, hash: &str) -> Result<u32, Response> {
+        let Some(wire) = parse_display_hash32(hash) else {
+            return Err(Response::bad_request("malformed block hash"));
+        };
+        if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
+            return match ht.height_for_hash(&wire) {
+                Some(h) => Ok(h),
+                None => Err(Response::not_found("block not found")),
+            };
+        }
+        match self.store.block_by_hash(&wire) {
+            Ok(Some(b)) => Ok(b.height),
+            Ok(None) => Err(Response::not_found("block not found")),
+            Err(e) => Err(Response::from_store_error(e)),
+        }
+    }
+
+    /// Fetch the txid list for a block as wire-order `[u8; 32]` leaves, using
+    /// the RAM cache when configured and ClickHouse otherwise.
+    fn block_txid_leaves(&self, height: u32) -> Result<Vec<[u8; 32]>, StoreError> {
+        if let Some(cache) = self.txid_cache {
+            return Ok(cache.get_or_load(height, self.store)?.to_vec());
+        }
+        let rows = self.store.block_txids(height)?;
+        let mut leaves = Vec::with_capacity(rows.len());
+        for row in rows {
+            leaves.push(store::parse_hex32(&row.txid)?);
+        }
+        Ok(leaves)
+    }
+
+    /// `GET /block/:hash/txs[/:start_index]` → one page (25) of full
+    /// transactions in block order. `start_index` is the first tx index to
+    /// return; pages past the end of the block return an empty array.
+    pub fn block_txs(&self, hash: &str, start_index: u32) -> Response {
+        let height = match self.resolve_block_height(hash) {
+            Ok(h) => h,
+            Err(r) => return r,
+        };
+        let txs = match self
+            .store
+            .block_txs_page(height, start_index, BLOCK_TXS_PER_PAGE)
+        {
+            Ok(rows) => rows,
+            Err(e) => return Response::from_store_error(e),
+        };
+        if txs.is_empty() {
+            // `start_index == tx_count` (and beyond) is a valid empty page.
+            return Response::ok(json!([]));
+        }
+        let (block_hash, block_time) = self.block_status_fields(height);
+        let inputs = match self
+            .store
+            .block_inputs_page(height, start_index, BLOCK_TXS_PER_PAGE)
+        {
+            Ok(rows) => rows,
+            Err(e) => return Response::from_store_error(e),
+        };
+        let outputs = match self
+            .store
+            .block_outputs_page(height, start_index, BLOCK_TXS_PER_PAGE)
+        {
+            Ok(rows) => rows,
+            Err(e) => return Response::from_store_error(e),
+        };
+
+        let mut out = Vec::with_capacity(txs.len());
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        let net = self.network();
+        for tx in &txs {
+            let mut vin = Vec::new();
+            while in_pos < inputs.len() && inputs[in_pos].tx_index == tx.tx_index {
+                let i = &inputs[in_pos];
+                let is_cb = i.is_coinbase != 0
+                    || (i.prev_vout == 0xffff_ffff && i.prev_txid.chars().all(|c| c == '0'));
+                let prevout = if is_cb {
+                    Value::Null
+                } else {
+                    render_txout_value(
+                        net,
+                        i.spent_script_type,
+                        &i.spent_address_hash,
+                        i.spent_value_sat,
+                    )
+                };
+                vin.push(json!({
+                    "txid": store::reverse_hex(&i.prev_txid).unwrap_or_else(|_| i.prev_txid.clone()),
+                    "vout": i.prev_vout,
+                    "prevout": prevout,
+                    "scriptsig": "",
+                    "scriptsig_asm": "",
+                    "is_coinbase": is_cb,
+                    "sequence": i.sequence,
+                }));
+                in_pos += 1;
+            }
+            let mut vout = Vec::new();
+            while out_pos < outputs.len() && outputs[out_pos].tx_index == tx.tx_index {
+                let o = &outputs[out_pos];
+                vout.push(render_txout_value(
+                    net,
+                    o.script_type,
+                    &o.address_hash,
+                    o.value_sat,
+                ));
+                out_pos += 1;
+            }
+            out.push(json!({
+                "txid": store::reverse_hex(&tx.txid).unwrap_or_else(|_| tx.txid.clone()),
+                "version": tx.version,
+                "locktime": tx.locktime,
+                "vin": vin,
+                "vout": vout,
+                "size": tx.size,
+                "weight": tx.weight,
+                "fee": tx.fee,
+                "status": {
+                    "confirmed": true,
+                    "block_height": height,
+                    "block_hash": block_hash,
+                    "block_time": block_time,
+                },
+            }));
+        }
+        Response::ok(json!(out))
+    }
+
+    /// `GET /tx/:txid/merkle-proof` → `{ block_height, merkle, pos }` where
+    /// `merkle` is the display-order sibling branch and `pos` is the tx's
+    /// index in the block.
+    pub fn tx_merkle_proof(&self, txid_display: &str) -> Response {
+        let Some(wire) = parse_display_hash32(txid_display) else {
+            return Response::bad_request("malformed txid");
+        };
+        let tx = match self.store.tx(&wire) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Response::not_found("transaction not found"),
+            Err(e) => return Response::from_store_error(e),
+        };
+        let leaves = match self.block_txid_leaves(tx.height) {
+            Ok(l) => l,
+            Err(e) => return Response::from_store_error(e),
+        };
+        let pos = tx.tx_index as usize;
+        if pos >= leaves.len() {
+            return Response::server_error("transaction index missing from block txid list");
+        }
+        if leaves[pos] != wire {
+            return Response::server_error("transaction order mismatch in block txid list");
+        }
+        let (branch, _root) = crate::headers_table::simd_merkle_branch_and_root(&leaves, pos);
+        Response::ok(json!({
+            "block_height": tx.height,
+            "merkle": branch,
+            "pos": pos,
+        }))
+    }
+
+    /// `GET /tx/:txid/merkleblock` → a BIP37 `merkleblock` message payload
+    /// (80-byte header + transaction count + partial merkle tree) proving the
+    /// transaction's inclusion in its block.
+    pub fn tx_merkleblock(&self, txid_display: &str) -> Response {
+        let Some(wire) = parse_display_hash32(txid_display) else {
+            return Response::bad_request("malformed txid");
+        };
+        let tx = match self.store.tx(&wire) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Response::not_found("transaction not found"),
+            Err(e) => return Response::from_store_error(e),
+        };
+        let leaves = match self.block_txid_leaves(tx.height) {
+            Ok(l) => l,
+            Err(e) => return Response::from_store_error(e),
+        };
+        if leaves.len() > MAX_MERKLEBLOCK_TXS as usize {
+            return Response::server_error("block too large for merkleblock proof");
+        }
+        let pos = tx.tx_index as usize;
+        if pos >= leaves.len() {
+            return Response::server_error("transaction index missing from block txid list");
+        }
+        if leaves[pos] != wire {
+            return Response::server_error("transaction order mismatch in block txid list");
+        }
+        let block = match self.store.block_by_height(tx.height) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Response::not_found("block not found"),
+            Err(e) => return Response::from_store_error(e),
+        };
+        let header = match block.header_hex() {
+            Ok(h) => h,
+            Err(e) => return Response::from_store_error(e),
+        };
+        let Some(header_bytes) = store::hex_to_bytes(&header).ok() else {
+            return Response::server_error("invalid block header encoding"); // coverage-exempt — BlockRow::header_hex always emits valid hex
+        };
+
+        let mut matches = vec![false; leaves.len()];
+        matches[pos] = true;
+        let mut out = Vec::with_capacity(header_bytes.len() + 4 + leaves.len() / 2 * 32);
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&(leaves.len() as u32).to_le_bytes());
+        let mut hashes = Vec::new();
+        let mut bits = Vec::new();
+        build_partial_merkle(&leaves, &mut matches, &mut hashes, &mut bits);
+        write_varint(hashes.len() as u64, &mut out);
+        for h in &hashes {
+            out.extend_from_slice(h);
+        }
+        write_varint(bits.len().div_ceil(8) as u64, &mut out);
+        let mut packed = vec![0u8; bits.len().div_ceil(8)];
+        for (i, bit) in bits.iter().enumerate() {
+            if *bit {
+                packed[i / 8] |= 1 << (i % 8);
+            }
+        }
+        out.extend_from_slice(&packed);
+        Response::ok_bytes(out)
     }
 
     /// `GET /block/:hash/txids` → JSON array of transaction IDs in block order.
@@ -1458,6 +1691,97 @@ fn render_txout_value(
     Value::Object(obj)
 }
 
+/// Write a Bitcoin compact-size (varint) integer.
+fn write_varint(n: u64, out: &mut Vec<u8>) {
+    if n < 0xfd {
+        out.push(n as u8);
+    } else if n <= 0xffff {
+        out.push(0xfd);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n <= 0xffff_ffff {
+        out.push(0xfe);
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+    } else {
+        out.push(0xff);
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+/// BIP37 `calc_tree_width`: number of nodes at `height` in a tree over
+/// `total_transactions` leaves.
+fn merkle_tree_width(total_transactions: usize, height: u32) -> usize {
+    (total_transactions + (1usize << height) - 1) >> height
+}
+
+/// BIP37 `calc_hash`: Merkle hash of the subtree rooted at `pos` (in the
+/// node numbering of a tree of height `height`), duplicating the rightmost
+/// node when a level has odd width.
+fn merkle_calc_hash(
+    leaves: &[[u8; 32]],
+    total_transactions: usize,
+    height: u32,
+    pos: usize,
+) -> [u8; 32] {
+    if height == 0 {
+        // Leaves are txids in wire order; out-of-range padding duplicates the
+        // final leaf (callers only request in-range positions).
+        return leaves[pos.min(leaves.len() - 1)];
+    }
+    let left = merkle_calc_hash(leaves, total_transactions, height - 1, pos * 2);
+    let right_pos = (pos * 2 + 1).min(merkle_tree_width(total_transactions, height - 1) - 1);
+    let right = merkle_calc_hash(leaves, total_transactions, height - 1, right_pos);
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(&left);
+    buf[32..].copy_from_slice(&right);
+    bidx_core::dsha256(&buf).0
+}
+
+/// BIP37 `traverse_and_build`: emit the depth-first hash/bit stream for a
+/// partial Merkle tree committing to the leaves flagged in `matches`.
+fn build_partial_merkle(
+    leaves: &[[u8; 32]],
+    matches: &mut [bool],
+    hashes: &mut Vec<[u8; 32]>,
+    bits: &mut Vec<bool>,
+) {
+    let total = leaves.len();
+    let height = (usize::BITS - (total.saturating_sub(1)).leading_zeros()) as u32;
+    traverse_and_build(leaves, total, height, 0, matches, hashes, bits);
+}
+
+fn traverse_and_build(
+    leaves: &[[u8; 32]],
+    total: usize,
+    height: u32,
+    pos: usize,
+    matches: &mut [bool],
+    hashes: &mut Vec<[u8; 32]>,
+    bits: &mut Vec<bool>,
+) {
+    let start = pos << height;
+    let end = ((pos + 1) << height).min(total);
+    let parent_match = matches[start..end].iter().any(|m| *m);
+    bits.push(parent_match);
+    if height == 0 || !parent_match {
+        // Leaf, or a subtree with no matched transactions: emit the subtree
+        // hash and stop descending.
+        hashes.push(merkle_calc_hash(leaves, total, height, pos));
+        return;
+    }
+    traverse_and_build(leaves, total, height - 1, pos * 2, matches, hashes, bits);
+    if pos * 2 + 1 < merkle_tree_width(total, height - 1) {
+        traverse_and_build(
+            leaves,
+            total,
+            height - 1,
+            pos * 2 + 1,
+            matches,
+            hashes,
+            bits,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2255,6 +2579,298 @@ mod tests {
         assert_eq!(e_syn0.block_filter_header("bad").status, 400);
         let (s_404, _) = store(&[], r#"{"data":[],"rows":0}"#);
         assert_eq!(Esplora::new(&s_404, cfg()).block_filter(&disp_hash).status, 404);
+    }
+
+    #[test]
+    fn block_txs_paginates_full_transactions_with_inputs_and_outputs() {
+        let disp = hex64(0x11);
+        let txid_a = hex64(0xaa);
+        let txid_b = hex64(0xbb);
+        let p2pkh = "62e907b15cbf27d5425399ebf6f0fb50ebb88f18".to_string() + &"0".repeat(24);
+        let block = format!(
+            r#"{{"data":[{{"height":1,"hash":"{}","prev_hash":"{}","merkle_root":"{}","time":100,"version":1,"bits":486604799,"nonce":7,"tx_count":2,"size":300,"weight":1200}}],"rows":1}}"#,
+            wire(&disp),
+            wire(&hex64(0x00)),
+            wire(&hex64(0x22))
+        );
+        let txs = format!(
+            r#"{{"data":[{{"txid":"{}","tx_index":0,"version":1,"locktime":0,"size":100,"weight":400,"fee":"0"}},{{"txid":"{}","tx_index":1,"version":2,"locktime":5,"size":200,"weight":800,"fee":"1500"}}],"rows":2}}"#,
+            wire(&txid_a),
+            wire(&txid_b)
+        );
+        let inputs = format!(
+            r#"{{"data":[{{"tx_index":0,"input_index":0,"prev_txid":"{}","prev_vout":4294967295,"sequence":4294967295,"is_coinbase":1,"spent_value_sat":"0","spent_script_type":0,"spent_address_hash":"{}"}},{{"tx_index":1,"input_index":0,"prev_txid":"{}","prev_vout":0,"sequence":4294967294,"is_coinbase":0,"spent_value_sat":"6500","spent_script_type":2,"spent_address_hash":"{}"}}],"rows":2}}"#,
+            "0".repeat(64),
+            "0".repeat(64),
+            wire(&txid_a),
+            p2pkh
+        );
+        let outputs = format!(
+            r#"{{"data":[{{"tx_index":0,"output_index":0,"value_sat":"5000000000","script_type":2,"address_hash":"{p2pkh}"}},{{"tx_index":1,"output_index":0,"value_sat":"5000","script_type":2,"address_hash":"{p2pkh}"}}],"rows":2}}"#
+        );
+        let (s, mock) = store(
+            &[
+                ("FROM bitcoin.blocks", &block),
+                ("tx_index, version, locktime", &txs),
+                ("FROM bitcoin.inputs", &inputs),
+                ("FROM bitcoin.outputs", &outputs),
+            ],
+            r#"{"data":[],"rows":0}"#,
+        );
+        let e = Esplora::new(&s, cfg());
+        let r = e.block_txs(&disp, 0);
+        assert_eq!(r.status, 200);
+        let arr = r.body.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["txid"], txid_a);
+        assert_eq!(arr[0]["vin"][0]["is_coinbase"], true);
+        assert!(arr[0]["vin"][0]["prevout"].is_null());
+        assert_eq!(arr[0]["vout"][0]["value"], 5_000_000_000u64);
+        assert_eq!(arr[1]["fee"], 1500);
+        assert_eq!(arr[1]["status"]["block_height"], 1);
+        assert_eq!(arr[1]["status"]["confirmed"], true);
+        assert_eq!(arr[1]["vin"][0]["prevout"]["scriptpubkey_type"], "p2pkh");
+        assert!(mock.saw("tx_index >= 0"));
+        assert!(mock.saw("LIMIT 25"));
+        assert!(mock.saw("tx_index < 0 + 25"));
+
+        // Explicit start index is forwarded to the query.
+        let r = e.block_txs(&disp, 25);
+        assert_eq!(r.status, 200);
+        assert!(mock.saw("tx_index >= 25"));
+        assert!(mock.saw("tx_index < 25 + 25"));
+        // Start index past the mocked page → empty array.
+        let (s_empty, _) = store(
+            &[("FROM bitcoin.blocks", &block)],
+            r#"{"data":[],"rows":0}"#,
+        );
+        let e_empty = Esplora::new(&s_empty, cfg());
+        assert_eq!(e_empty.block_txs(&disp, 999).body, json!([]));
+        // Unknown block and malformed hash.
+        let (s_404, _) = store(&[], r#"{"data":[],"rows":0}"#);
+        assert_eq!(Esplora::new(&s_404, cfg()).block_txs(&disp, 0).status, 404);
+        assert_eq!(e.block_txs("bad", 0).status, 400);
+        // Store error propagates.
+        let (s_err, _) = store(&[], "not json");
+        assert_eq!(Esplora::new(&s_err, cfg()).block_txs(&disp, 0).status, 500);
+    }
+
+    /// Decode a compact-size integer from `buf[pos..]`, advancing `pos`.
+    fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let b = buf[*pos];
+        *pos += 1;
+        match b {
+            0xff => {
+                let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+                *pos += 8;
+                v
+            }
+            0xfe => {
+                let v = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap()) as u64;
+                *pos += 4;
+                v
+            }
+            0xfd => {
+                let v = u16::from_le_bytes(buf[*pos..*pos + 2].try_into().unwrap()) as u64;
+                *pos += 2;
+                v
+            }
+            _ => b as u64,
+        }
+    }
+
+    /// Re-derive the matched txids from a BIP37 partial merkle payload, the
+    /// same traversal a light client performs.
+    fn parse_merkleblock(buf: &[u8]) -> (Vec<[u8; 32]>, [u8; 32], u32) {
+        let mut pos = 80;
+        // BIP37 `CPartialMerkleTree::nTransactions` is a fixed little-endian
+        // u32, not a compact-size integer.
+        let total = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let n_hashes = read_varint(buf, &mut pos) as usize;
+        let mut hashes = Vec::with_capacity(n_hashes);
+        for _ in 0..n_hashes {
+            hashes.push(buf[pos..pos + 32].try_into().unwrap());
+            pos += 32;
+        }
+        let n_flag_bytes = read_varint(buf, &mut pos) as usize;
+        let flag_bytes = &buf[pos..pos + n_flag_bytes];
+        let mut bits = Vec::new();
+        for byte in flag_bytes {
+            for bit in 0..8 {
+                bits.push((byte >> bit) & 1 == 1);
+            }
+        }
+        let mut bit_pos = 0usize;
+        let mut hash_pos = 0usize;
+        let mut matched = Vec::new();
+        let root = traverse_merkle(
+            total,
+            tree_height(total),
+            0,
+            &hashes,
+            &bits,
+            &mut bit_pos,
+            &mut hash_pos,
+            &mut matched,
+        );
+        assert!(bit_pos <= bits.len(), "no out-of-bounds flag reads");
+        assert_eq!(hash_pos, hashes.len(), "all hashes consumed");
+        (matched, root, total as u32)
+    }
+
+    fn tree_height(total: usize) -> u32 {
+        (usize::BITS - total.saturating_sub(1).leading_zeros()) as u32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_merkle(
+        total: usize,
+        height: u32,
+        pos: usize,
+        hashes: &[[u8; 32]],
+        bits: &[bool],
+        bit_pos: &mut usize,
+        hash_pos: &mut usize,
+        matched: &mut Vec<[u8; 32]>,
+    ) -> [u8; 32] {
+        let parent_match = bits[*bit_pos];
+        *bit_pos += 1;
+        if height == 0 || !parent_match {
+            let h = hashes[*hash_pos];
+            *hash_pos += 1;
+            if height == 0 && parent_match {
+                matched.push(h);
+            }
+            return h;
+        }
+        let left = traverse_merkle(
+            total,
+            height - 1,
+            pos * 2,
+            hashes,
+            bits,
+            bit_pos,
+            hash_pos,
+            matched,
+        );
+        let right_pos = pos * 2 + 1;
+        let right = if right_pos < merkle_tree_width(total, height - 1) {
+            traverse_merkle(
+                total,
+                height - 1,
+                right_pos,
+                hashes,
+                bits,
+                bit_pos,
+                hash_pos,
+                matched,
+            )
+        } else {
+            left
+        };
+        let mut buf = [0u8; 64];
+        buf[..32].copy_from_slice(&left);
+        buf[32..].copy_from_slice(&right);
+        bidx_core::dsha256(&buf).0
+    }
+
+    #[test]
+    fn tx_merkle_proof_and_merkleblock_prove_inclusion() {
+        let leaves = [[0x11u8; 32], [0x22; 32], [0x33; 32], [0x44; 32], [0x55; 32]];
+        let target_pos = 3usize;
+        let target_wire = leaves[target_pos];
+        let mut disp_bytes = target_wire;
+        disp_bytes.reverse();
+        let txid_disp = store::to_hex(&disp_bytes);
+        let (branch, root) = crate::headers_table::simd_merkle_branch_and_root(&leaves, target_pos);
+
+        let tx_row = format!(
+            r#"{{"data":[{{"txid":"{}","height":7,"tx_index":3,"version":2,"locktime":0,"size":200,"weight":800,"fee":"100","output_count":1}}],"rows":1}}"#,
+            store::to_hex(&target_wire)
+        );
+        let txid_rows = format!(
+            r#"{{"data":[{}],"rows":5}}"#,
+            leaves
+                .iter()
+                .map(|l| format!(r#"{{"txid":"{}"}}"#, store::to_hex(l)))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let block_row = format!(
+            r#"{{"data":[{{"height":7,"hash":"{}","prev_hash":"{}","merkle_root":"{}","time":1700000000,"version":536870912,"bits":486604799,"nonce":9,"tx_count":5,"size":1000,"weight":4000}}],"rows":1}}"#,
+            store::to_hex(&[0xab; 32]),
+            store::to_hex(&[0u8; 32]),
+            store::to_hex(&root)
+        );
+        let (s, mock) = store(
+            &[
+                ("FROM bitcoin.transactions_by_txid", &tx_row),
+                ("FROM bitcoin.transactions", &txid_rows),
+                ("FROM bitcoin.blocks", &block_row),
+            ],
+            r#"{"data":[],"rows":0}"#,
+        );
+        let e = Esplora::new(&s, cfg());
+
+        let proof = e.tx_merkle_proof(&txid_disp);
+        assert_eq!(proof.status, 200);
+        assert_eq!(proof.body["block_height"], 7);
+        assert_eq!(proof.body["pos"], 3);
+        let got_branch: Vec<String> = proof.body["merkle"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(got_branch, branch);
+        assert!(mock.saw("FROM bitcoin.transactions"));
+
+        let mb = e.tx_merkleblock(&txid_disp);
+        assert_eq!(mb.status, 200);
+        let bytes = mb.bytes.unwrap();
+        assert_eq!(&bytes[..80], {
+            let b: [u8; 32] = [0u8; 32];
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(&536870912i32.to_le_bytes());
+            hdr.extend_from_slice(&b);
+            hdr.extend_from_slice(&root);
+            hdr.extend_from_slice(&1700000000u32.to_le_bytes());
+            hdr.extend_from_slice(&486604799u32.to_le_bytes());
+            hdr.extend_from_slice(&9u32.to_le_bytes());
+            hdr
+        });
+        let (matched, parsed_root, total) = parse_merkleblock(&bytes);
+        assert_eq!(total, 5);
+        assert_eq!(matched, vec![target_wire]);
+        assert_eq!(parsed_root, root);
+
+        // Malformed / missing / mismatched-order failures.
+        assert_eq!(e.tx_merkle_proof("bad").status, 400);
+        assert_eq!(e.tx_merkleblock("bad").status, 400);
+        let (s_404, _) = store(&[], r#"{"data":[],"rows":0}"#);
+        let e_404 = Esplora::new(&s_404, cfg());
+        assert_eq!(e_404.tx_merkle_proof(&txid_disp).status, 404);
+        assert_eq!(e_404.tx_merkleblock(&txid_disp).status, 404);
+        let bad_tx_rows = format!(
+            r#"{{"data":[{{"txid":"{}","height":7,"tx_index":4,"version":2,"locktime":0,"size":200,"weight":800,"fee":"100","output_count":1}}],"rows":1}}"#,
+            store::to_hex(&target_wire)
+        );
+        let (s_bad, _) = store(
+            &[
+                ("FROM bitcoin.transactions_by_txid", &bad_tx_rows),
+                ("FROM bitcoin.transactions", &txid_rows),
+            ],
+            r#"{"data":[],"rows":0}"#,
+        );
+        let e_bad = Esplora::new(&s_bad, cfg());
+        assert_eq!(e_bad.tx_merkle_proof(&txid_disp).status, 500);
+        assert_eq!(e_bad.tx_merkleblock(&txid_disp).status, 500);
+        // Store error path.
+        let (s_err, _) = store(&[("FROM bitcoin.transactions_by_txid", "bad json")], "{}");
+        let e_err = Esplora::new(&s_err, cfg());
+        assert_eq!(e_err.tx_merkle_proof(&txid_disp).status, 500);
+        assert_eq!(e_err.tx_merkleblock(&txid_disp).status, 500);
     }
 
     #[test]
