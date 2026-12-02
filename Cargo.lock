@@ -464,6 +464,7 @@ dependencies = [
  "bidx-live",
  "bidx-store",
  "crossbeam-channel",
+ "flate2",
  "hex",
  "libc",
  "parking_lot",

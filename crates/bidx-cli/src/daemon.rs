@@ -50,7 +50,9 @@ use bidx_serve::electrum_server::{spawn_electrum_listeners, SubscriptionBroker};
 use bidx_serve::server::{serve_until, ServerOptions};
 use bidx_serve::service::Service;
 use bidx_serve::shutdown::{self, Shutdown};
-use bidx_store::UtxoStore;
+use bidx_store::{
+    manifest_path, read_manifest, ManifestStatus, StoreManifest, UtxoStore,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -284,16 +286,44 @@ pub struct DaemonConfig {
     pub clickhouse_autostart: Option<crate::clickhouse::StartOptions>,
 }
 
+/// Test convenience wrapper defaulting to mainnet manifest validation.
+#[cfg(test)]
+fn reconcile_startup_state(loader: &ChLoader, utxo_path: &Path) -> Result<Option<u32>> {
+    reconcile_startup_state_for_network(loader, utxo_path, Network::Mainnet)
+}
+
 /// Reconcile ClickHouse's `_bidx_sync_state` and base-table heights against
 /// `utxo_tip` at daemon startup, retracting any half-committed ClickHouse rows
 /// left behind by an unclean shutdown or crash.
 ///
 /// Returns the verified canonical resume height (`None` when starting from scratch).
-pub fn reconcile_startup_state(
+
+/// [`reconcile_startup_state`] with explicit network validation for the
+/// cross-store manifest.
+pub fn reconcile_startup_state_for_network(
     loader: &ChLoader,
     utxo_path: &Path,
+    network: Network,
 ) -> Result<Option<u32>> {
     let t0 = Instant::now();
+    let manifest = match read_manifest(&manifest_path(utxo_path))
+        .context("read cross-store recovery manifest")?
+    {
+        ManifestStatus::Missing => None,
+        ManifestStatus::Corrupt(reason) => {
+            warn!(%reason, "ignoring corrupt cross-store recovery manifest");
+            None
+        }
+        ManifestStatus::Valid(m) if m.network_magic != network.magic_bytes() => {
+            anyhow::bail!(
+                "cross-store recovery manifest network magic {:?} does not match configured network {:?}",
+                m.network_magic,
+                network.magic_bytes()
+            );
+        }
+        ManifestStatus::Valid(m) => Some(m),
+    };
+
     let utxo_tip = if utxo_path.exists() && utxo_path.join("CURRENT").exists() {
         let store = UtxoStore::open_live(utxo_path).context("open UTXO store for reconciliation")?;
         store.tip()?
@@ -308,6 +338,48 @@ pub fn reconcile_startup_state(
         .max_any_base_height()
         .context("query ClickHouse max base height")?;
 
+    if let Some(m) = manifest {
+        if let Some(tip) = utxo_tip {
+            if tip.height == m.utxo_height && tip.hash != m.utxo_hash {
+                anyhow::bail!(
+                    "UTXO tip hash {} at height {} differs from recovery manifest hash {}",
+                    tip.hash,
+                    tip.height,
+                    m.utxo_hash
+                );
+            }
+        }
+        if let Some((wm_h, wm_hash)) = ch_watermark {
+            if wm_h == m.ch_height && wm_hash != *m.ch_hash.as_bytes() {
+                anyhow::bail!(
+                    "ClickHouse watermark hash at height {wm_h} differs from recovery manifest"
+                );
+            }
+        }
+        match (utxo_tip, ch_watermark) {
+            (Some(tip), Some((wm_h, _)))
+                if tip.height < m.utxo_height || wm_h < m.ch_height =>
+            {
+                warn!(
+                    manifest_utxo_height = m.utxo_height,
+                    utxo_height = tip.height,
+                    manifest_ch_height = m.ch_height,
+                    ch_watermark = wm_h,
+                    "store state is behind the recovery manifest; reconciling to the highest durable point"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if matches!((utxo_tip, ch_watermark, ch_max_base), (None, _, None)) {
+        match std::fs::remove_file(manifest_path(utxo_path)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("remove stale cross-store recovery manifest"),
+        }
+    }
+
     let res = match (utxo_tip, ch_watermark, ch_max_base) {
         (None, _, Some(max_h)) => {
             warn!(
@@ -315,6 +387,7 @@ pub fn reconcile_startup_state(
                 "UTXO store is empty but ClickHouse has rows up to {max_h}; retracting ClickHouse from 0"
             );
             loader.retract_from(0)?;
+            let _ = std::fs::remove_file(manifest_path(utxo_path));
             Ok(None)
         }
         (None, _, None) => Ok(None),
@@ -364,6 +437,30 @@ pub fn reconcile_startup_state(
         }
     };
     if let Ok(ref resumed) = res {
+        let utxo_tip_now = if utxo_path.exists() && utxo_path.join("CURRENT").exists() {
+            UtxoStore::open_live(utxo_path)
+                .ok()
+                .and_then(|s| s.tip().ok().flatten())
+        } else {
+            None
+        };
+        let ch_watermark_now = loader.read_sync_watermark()?;
+        match (utxo_tip_now, ch_watermark_now) {
+            (Some(tip), Some((wm_h, wm_hash))) => {
+                let manifest = StoreManifest::new(
+                    network.magic_bytes(),
+                    tip.height,
+                    tip.hash,
+                    wm_h,
+                    bidx_core::Hash32::from_bytes(wm_hash),
+                    loader.max_any_base_height().ok().flatten(),
+                );
+                manifest
+                    .write_atomic(&manifest_path(utxo_path))
+                    .context("persist cross-store recovery manifest")?;
+            }
+            _ => {}
+        }
         info!(
             resumed_height = ?resumed,
             elapsed_ms = t0.elapsed().as_millis() as u64,
@@ -371,6 +468,52 @@ pub fn reconcile_startup_state(
         );
     }
     res
+}
+
+/// Record the cross-store checkpoint after a durable block commit.
+fn write_store_manifest(
+    utxo: &UtxoStore,
+    network: Network,
+    ch_height: u32,
+    ch_hash: &bidx_core::Hash32,
+    ch_max_base: Option<u32>,
+) -> Result<()> {
+    let Some(tip) = utxo.tip()? else {
+        return Ok(());
+    };
+    let manifest = StoreManifest::new(
+        network.magic_bytes(),
+        tip.height,
+        tip.hash,
+        ch_height,
+        *ch_hash,
+        ch_max_base,
+    );
+    manifest
+        .write_atomic(&manifest_path(utxo.path()))
+        .context("persist cross-store recovery manifest")?;
+    Ok(())
+}
+
+/// Refresh the manifest after a reorg/disconnect-only cycle.
+fn rewrite_manifest_after_disconnect(
+    utxo: &UtxoStore,
+    loader: &ChLoader,
+    network: Network,
+) -> Result<()> {
+    let Some(tip) = utxo.tip()? else {
+        return Ok(());
+    };
+    loader
+        .record_sync_watermark(tip.height, tip.hash.as_bytes())
+        .context("lower ClickHouse watermark after reorg")?;
+    write_store_manifest(
+        utxo,
+        network,
+        tip.height,
+        &tip.hash,
+        loader.max_any_base_height().ok().flatten(),
+    )
 }
 
 /// Convert a wire-order 80-byte raw block header (reconstructed from `BlockRow`)
@@ -516,7 +659,8 @@ where
         .context("initialize ClickHouse schema")?;
 
     // Step 1: Crash-atomic reconciliation between UtxoStore and ClickHouse.
-    let resumed_height = reconcile_startup_state(&loader, &cfg.utxo_dir)?;
+    let resumed_height =
+        reconcile_startup_state_for_network(&loader, &cfg.utxo_dir, cfg.network)?;
 
     // Step 2: Check whether on-disk `blk*.dat` files exist and are far enough
     // ahead to warrant running the parallel bulk `DirectRowBinary` ingest pass.
@@ -625,6 +769,13 @@ where
                     let store = UtxoStore::open_live(&cfg.utxo_dir)?;
                     if let Some(tip) = store.tip()? {
                         loader.record_sync_watermark(tip.height, tip.hash.as_bytes())?;
+                        write_store_manifest(
+                            &store,
+                            cfg.network,
+                            tip.height,
+                            &tip.hash,
+                            Some(tip.height),
+                        )?;
                     } else if !used_rev {
                         return Err(anyhow::anyhow!(
                             "bulk UTXO store has no tip after sharded ingest"
@@ -835,6 +986,7 @@ where
                 }
                 if let Err(e) = catch_up_blocks_and_notify(
                     &tracker,
+                    &utxo,
                     &loader,
                     &mut ch_writer,
                     &mut seen_addresses,
@@ -908,6 +1060,7 @@ fn run_one_sync_cycle(
 ) -> Result<()> {
     catch_up_blocks_and_notify(
         tracker,
+        utxo,
         loader,
         ch_writer,
         seen_addresses,
@@ -938,6 +1091,7 @@ pub fn handle_zmq_envelope(
         warn!("ZMQ sequence gap detected; running full catch_up + mempool reconciliation");
         catch_up_blocks_and_notify(
             tracker,
+            utxo,
             loader,
             ch_writer,
             seen_addresses,
@@ -955,6 +1109,7 @@ pub fn handle_zmq_envelope(
             if !try_apply_raw_block_and_notify(
                 &raw,
                 tracker,
+                utxo,
                 loader,
                 ch_writer,
                 seen_addresses,
@@ -965,6 +1120,7 @@ pub fn handle_zmq_envelope(
             )? {
                 catch_up_blocks_and_notify(
                     tracker,
+                    utxo,
                     loader,
                     ch_writer,
                     seen_addresses,
@@ -985,6 +1141,7 @@ pub fn handle_zmq_envelope(
             if !already_at_tip {
                 catch_up_blocks_and_notify(
                     tracker,
+                    utxo,
                     loader,
                     ch_writer,
                     seen_addresses,
@@ -1011,6 +1168,7 @@ pub fn handle_zmq_envelope(
                 if !already_at_tip {
                     catch_up_blocks_and_notify(
                         tracker,
+                        utxo,
                         loader,
                         ch_writer,
                         seen_addresses,
@@ -1042,6 +1200,7 @@ pub fn handle_zmq_envelope(
 fn try_apply_raw_block_and_notify(
     raw: &[u8],
     tracker: &LiveTracker,
+    utxo: &UtxoStore,
     loader: &ChLoader,
     ch_writer: &mut LiveChWriter,
     seen_addresses: &mut rustc_hash::FxHashSet<(u8, [u8; 32])>,
@@ -1063,6 +1222,7 @@ fn try_apply_raw_block_and_notify(
         if let (TrackerEvent::Applied { height, hash }, Some(b)) = (event, block) {
             block_mutated = true;
             if let Err(e) = persist_applied_block(
+                utxo,
                 height,
                 hash,
                 b,
@@ -1091,6 +1251,7 @@ fn try_apply_raw_block_and_notify(
 
 #[allow(clippy::too_many_arguments)]
 fn persist_applied_block(
+    utxo: &UtxoStore,
     height: u32,
     hash: bidx_core::Hash32,
     b: &bidx_parser::FullBlock,
@@ -1132,6 +1293,7 @@ fn persist_applied_block(
 
     let t_wm = Instant::now();
     loader.record_sync_watermark(height, hash.as_bytes())?;
+    write_store_manifest(utxo, network, height, &hash, Some(height))?;
     let watermark_ms = t_wm.elapsed().as_millis() as u64;
 
     let t_mp = Instant::now();
@@ -1206,6 +1368,7 @@ fn notify_mempool_update(
 #[allow(clippy::too_many_arguments)]
 fn catch_up_blocks_and_notify(
     tracker: &LiveTracker,
+    utxo: &UtxoStore,
     loader: &ChLoader,
     ch_writer: &mut LiveChWriter,
     seen_addresses: &mut rustc_hash::FxHashSet<(u8, [u8; 32])>,
@@ -1233,6 +1396,7 @@ fn catch_up_blocks_and_notify(
                 applied_count += 1;
                 if let Some(b) = block {
                     if let Err(e) = persist_applied_block(
+                        utxo,
                         height,
                         hash,
                         b,
@@ -1259,8 +1423,8 @@ fn catch_up_blocks_and_notify(
                 if let Some(tc) = &service.txid_cache {
                     tc.retract_from(height);
                 }
-                if let Err(e) = loader.retract_from(height) {
-                    io_err = Some(e.into());
+                if let Err(e) = loader.retract_from(height).map_err(anyhow::Error::from) {
+                    io_err = Some(e);
                 }
             }
             TrackerEvent::ReorgStart { .. } | TrackerEvent::CaughtUp { .. } => {}
@@ -1272,6 +1436,9 @@ fn catch_up_blocks_and_notify(
     }
 
     if block_mutated {
+        if applied_count == 0 && disconnected_count > 0 {
+            rewrite_manifest_after_disconnect(utxo, loader, network)?;
+        }
         finalize_block_notifications(service, broker, latest_tip_hdr.clone(), &touched_scripthashes);
         // coverage-exempt: `tracing::info!` field expressions evaluate only when a subscriber is active.
         info!(
@@ -1628,6 +1795,105 @@ mod tests {
         let store = UtxoStore::open_live(&utxo_dir).unwrap();
         assert_eq!(store.tip().unwrap().unwrap().height, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_checkpoint_drives_divergence_detection_and_reorg_repair() {
+        let ch = MiniChServer::start();
+        let loader = ChLoader::native(ch.ch_config()).unwrap();
+        let dir = temp_dir("manifest-reconcile");
+        let utxo_dir = dir.join("utxo");
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend_from_slice(&[0x44u8; 20]);
+        let (raw, bh) = build_raw_block(Hash32::ZERO, 0, &p2wpkh);
+        let store = UtxoStore::open_live(&utxo_dir).unwrap();
+        let hdr = bidx_core::BlockHeader::parse(raw[..80].try_into().unwrap());
+        let mut fb = bidx_parser::parse_block_full(&raw, 0, bh, &hdr).unwrap();
+        store
+            .apply_block_in_place(0, &mut fb.block_row, &mut fb.txs, &mut fb.inputs, &fb.outputs)
+            .unwrap();
+        store.set_tip(&TipState { height: 0, hash: bh }).unwrap();
+        drop(store);
+
+        *ch.watermark.lock() = Some((0, bidx_serve::store::to_hex(bh.as_bytes())));
+        *ch.max_height.lock() = Some(0);
+        assert_eq!(reconcile_startup_state(&loader, &utxo_dir).unwrap(), Some(0));
+        let m = match read_manifest(&manifest_path(&utxo_dir)).unwrap() {
+            ManifestStatus::Valid(m) => m,
+            other => panic!("expected valid manifest, got {other:?}"),
+        };
+        assert_eq!(m.utxo_height, 0);
+        assert_eq!(m.ch_height, 0);
+        assert_eq!(m.utxo_hash, bh);
+
+        // Valid manifest passes again.
+        assert_eq!(reconcile_startup_state(&loader, &utxo_dir).unwrap(), Some(0));
+
+        // Network mismatch is rejected.
+        let mut wrong_net = m;
+        wrong_net.network_magic = [0, 0, 0, 0];
+        wrong_net
+            .write_atomic(&manifest_path(&utxo_dir))
+            .unwrap();
+        assert!(reconcile_startup_state(&loader, &utxo_dir)
+            .unwrap_err()
+            .to_string()
+            .contains("network magic"));
+        m.write_atomic(&manifest_path(&utxo_dir)).unwrap();
+
+        // Lagging stores are detected and repaired.
+        let mut ahead = m;
+        ahead.utxo_height = 5;
+        ahead.ch_height = 5;
+        ahead.ch_max_base = Some(5);
+        ahead.write_atomic(&manifest_path(&utxo_dir)).unwrap();
+        assert_eq!(reconcile_startup_state(&loader, &utxo_dir).unwrap(), Some(0));
+        m.write_atomic(&manifest_path(&utxo_dir)).unwrap();
+
+        // Same-height UTXO hash divergence is a hard error.
+        let mut bad = m;
+        bad.utxo_hash = Hash32::from_bytes([0x99; 32]);
+        bad.write_atomic(&manifest_path(&utxo_dir)).unwrap();
+        assert!(reconcile_startup_state(&loader, &utxo_dir)
+            .unwrap_err()
+            .to_string()
+            .contains("differs from recovery manifest"));
+
+        // Corrupt manifest falls back to normal reconciliation and is rewritten.
+        std::fs::write(manifest_path(&utxo_dir), b"torn").unwrap();
+        assert_eq!(reconcile_startup_state(&loader, &utxo_dir).unwrap(), Some(0));
+        assert!(matches!(
+            read_manifest(&manifest_path(&utxo_dir)).unwrap(),
+            ManifestStatus::Valid(_)
+        ));
+
+        // A stale manifest is cleared when both stores are wiped.
+        let empty_dir = dir.join("empty-utxo");
+        let _ = std::fs::create_dir_all(&empty_dir);
+        m.write_atomic(&manifest_path(&empty_dir)).unwrap();
+        let ch_empty = MiniChServer::start();
+        let loader_empty = ChLoader::native(ch_empty.ch_config()).unwrap();
+        assert_eq!(
+            reconcile_startup_state(&loader_empty, &empty_dir).unwrap(),
+            None
+        );
+        assert!(matches!(
+            read_manifest(&manifest_path(&empty_dir)).unwrap(),
+            ManifestStatus::Missing
+        ));
+
+        // Disconnect-only reorg repair lowers the watermark and rewrites manifest.
+        let store = UtxoStore::open_live(&utxo_dir).unwrap();
+        *ch.watermark.lock() = Some((7, bidx_serve::store::to_hex(&[0x77; 32])));
+        rewrite_manifest_after_disconnect(&store, &loader, Network::Mainnet).unwrap();
+        assert_eq!(ch.watermark.lock().as_ref().map(|x| x.0), Some(0));
+        let m = match read_manifest(&manifest_path(&utxo_dir)).unwrap() {
+            ManifestStatus::Valid(m) => m,
+            other => panic!("expected valid manifest after reorg repair, got {other:?}"),
+        };
+        assert_eq!(m.ch_height, 0);
+        assert_eq!(m.utxo_height, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

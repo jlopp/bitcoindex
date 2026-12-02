@@ -2,12 +2,17 @@
 //! Parquet intermediate writers (for ClickHouse bulk load).
 
 pub mod flat_utxo;
+pub mod manifest;
 pub mod parquet_writers;
 pub mod sharded_utxo;
 pub mod utxo;
 pub mod utxo_snapshot;
 
 pub use flat_utxo::{FlatUtxoEngine, DEFAULT_MAX_UNDO_BLOCKS, FLAT_UTXO_SHARDS};
+pub use manifest::{
+    manifest_path, read_manifest, ManifestError, ManifestStatus, StoreManifest,
+    MANIFEST_FILE_NAME,
+};
 pub use parquet_writers::{ParquetSink, SinkConfig};
 pub use sharded_utxo::{shard_for_key, ShardedUtxoEngine, NUM_UTXO_SHARDS};
 pub use utxo::{
