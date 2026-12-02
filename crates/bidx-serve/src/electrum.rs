@@ -23,6 +23,18 @@ use sha2::{Digest, Sha256};
 /// Maximum history / unspent rows fetched per Electrum call.
 pub const ELECTRUM_ROW_CAP: u32 = 10_000;
 
+/// Oldest and newest Electrum protocol versions this server implements.
+pub const PROTOCOL_MIN: &str = "1.4";
+pub const PROTOCOL_MAX: &str = "1.4";
+
+/// Product token reported in `server.version` / `server.features`.
+pub const SERVER_NAME: &str = "bidx";
+
+/// `bidx <package version>` from the build's `CARGO_PKG_VERSION`.
+pub fn server_software_version() -> String {
+    format!("{SERVER_NAME} {}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Batch execution outcome: optional response id plus either the method
 /// result or a `(id, error)` pair.
 pub type BatchOutcome =
@@ -134,8 +146,8 @@ impl<'a> Electrum<'a> {
     /// or object); positional params are read by index.
     pub fn handle(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         match method {
-            "server.version" => Ok(json!(["bidx", "1.4"])),
-            "server.banner" => Ok(json!("bitcoindex serving layer")),
+            "server.version" => self.server_version(params),
+            "server.banner" => Ok(json!(self.server_banner())),
             "server.features" => self.server_features(),
             "server.peers.subscribe" => Ok(json!([])),
             "server.donation_address" => Ok(json!("")),
@@ -160,6 +172,33 @@ impl<'a> Electrum<'a> {
         }
     }
 
+    fn server_version(&self, params: &Value) -> Result<Value, RpcError> {
+        // Electrum 1.4 clients send `[client_name, protocol_version]` and the
+        // server must reply with its own `[software, protocol]` pair. The
+        // client-requested protocol is echoed back when it is within our
+        // supported range so 1.4 clients keep their negotiated behavior.
+        let requested = params
+            .get(1)
+            .and_then(|v| v.as_str())
+            .unwrap_or(PROTOCOL_MAX);
+        let negotiated = if requested == PROTOCOL_MIN || requested == PROTOCOL_MAX {
+            requested
+        } else {
+            PROTOCOL_MAX
+        };
+        Ok(json!([server_software_version(), negotiated]))
+    }
+
+    fn server_banner(&self) -> String {
+        format!(
+            "bitcoindex serving layer ({} {}, protocol {}..={})",
+            SERVER_NAME,
+            env!("CARGO_PKG_VERSION"),
+            PROTOCOL_MIN,
+            PROTOCOL_MAX
+        )
+    }
+
     fn server_features(&self) -> Result<Value, RpcError> {
         let genesis_hash = if let Some(ht) = self.headers.filter(|t| !t.is_empty()) {
             match ht.hash_at(0) {
@@ -172,13 +211,38 @@ impl<'a> Electrum<'a> {
                 None => genesis_display_hex(self.cfg.network.to_core()).to_string(),
             }
         };
+        let es: &crate::config::ElectrumServerConfig = &self.cfg.electrum_server;
+        let host = es.host.as_deref().unwrap_or("localhost");
+        let mut hosts = serde_json::Map::new();
+        if let Some(addr) = &es.tcp_addr {
+            hosts.insert(
+                host.to_string(),
+                json!({ "tcp_port": port_of(addr).unwrap_or(50001) }),
+            );
+        }
+        if let Some(addr) = &es.tls_addr {
+            hosts.insert(
+                host.to_string(),
+                json!({
+                    "tcp_port": port_of(es.tcp_addr.as_deref().unwrap_or(addr)).unwrap_or(50001),
+                    "ssl_port": port_of(addr).unwrap_or(50002),
+                }),
+            );
+        }
+        if let Some(addr) = &es.ws_addr {
+            hosts.insert(
+                format!("{host}-ws"),
+                json!({ "ws_port": port_of(addr).unwrap_or(50003) }),
+            );
+        }
         Ok(json!({
             "genesis_hash": genesis_hash,
             "hash_function": "sha256",
-            "protocol_min": "1.4",
-            "protocol_max": "1.4",
-            "server_version": "bidx",
+            "protocol_min": PROTOCOL_MIN,
+            "protocol_max": PROTOCOL_MAX,
+            "server_version": server_software_version(),
             "pruning": Value::Null,
+            "hosts": hosts,
         }))
     }
 
@@ -1027,6 +1091,11 @@ fn display_hash(wire: &[u8; 32]) -> String {
     store::to_hex(&rev)
 }
 
+/// Extract the numeric port from a `host:port` bind address.
+fn port_of(addr: &str) -> Option<u16> {
+    addr.rsplit_once(':')?.1.parse().ok()
+}
+
 fn genesis_display_hex(net: bidx_core::Network) -> &'static str {
     match net {
         bidx_core::Network::Mainnet => {
@@ -1126,12 +1195,21 @@ mod tests {
         let (s, _) = store(&[], r#"{"data":[],"rows":0}"#);
         let e = Electrum::new(&s, cfg());
         assert_eq!(
+            e.handle("server.version", &json!(["unit-test", "1.4"])).unwrap(),
+            json!([server_software_version(), "1.4"])
+        );
+        // Unknown protocol request falls back to our maximum.
+        assert_eq!(
+            e.handle("server.version", &json!(["unit-test", "1.6"])).unwrap(),
+            json!([server_software_version(), PROTOCOL_MAX])
+        );
+        assert_eq!(
             e.handle("server.version", &json!([])).unwrap(),
-            json!(["bidx", "1.4"])
+            json!([server_software_version(), PROTOCOL_MAX])
         );
         assert_eq!(
             e.handle("server.banner", &json!([])).unwrap(),
-            json!("bitcoindex serving layer")
+            json!(e.server_banner())
         );
         assert_eq!(e.handle("server.ping", &json!([])).unwrap(), Value::Null);
         assert_eq!(
@@ -1737,6 +1815,10 @@ mod tests {
         // 1. server.features (genesis hash from RAM)
         let feat = el.handle("server.features", &json!([])).unwrap();
         assert_eq!(feat["genesis_hash"].as_str().unwrap().len(), 64);
+        assert_eq!(feat["server_version"], server_software_version());
+        assert_eq!(feat["protocol_min"], PROTOCOL_MIN);
+        assert_eq!(feat["protocol_max"], PROTOCOL_MAX);
+        assert!(feat["hosts"].is_object());
 
         // 2. blockchain.headers.subscribe (tip from RAM)
         let sub = el.headers_subscribe().unwrap();

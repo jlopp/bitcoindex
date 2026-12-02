@@ -58,6 +58,9 @@ pub struct Config {
 /// Stateful Electrum 1.4 server configuration (TCP, TLS, WebSocket, push subscriptions).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElectrumServerConfig {
+    /// Optional public hostname advertised in `server.features` `hosts`.
+    /// When omitted, listeners are advertised as `localhost`.
+    pub host: Option<String>,
     /// Optional plaintext TCP Electrum bind address (e.g. `"0.0.0.0:50001"`).
     pub tcp_addr: Option<String>,
     /// Optional TLS Electrum bind address (e.g. `"0.0.0.0:50002"`).
@@ -79,6 +82,7 @@ pub struct ElectrumServerConfig {
 impl Default for ElectrumServerConfig {
     fn default() -> Self {
         ElectrumServerConfig {
+            host: None,
             tcp_addr: None,
             tls_addr: None,
             tls_cert: None,
@@ -467,6 +471,9 @@ impl Config {
             &mut self.rate_limit.per_ip_burst,
         )?;
         let es = &mut self.electrum_server;
+        if let Some(v) = get("BIDX_ELECTRUM_SERVER__HOST") {
+            es.host = (!v.trim().is_empty()).then(|| v.trim().to_string());
+        }
         if let Some(v) = get("BIDX_ELECTRUM_SERVER__TCP_ADDR") {
             es.tcp_addr = (!v.trim().is_empty()).then(|| v.trim().to_string());
         }
@@ -674,6 +681,7 @@ struct FileConfig {
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileElectrumServer {
+    host: Option<String>,
     tcp_addr: Option<String>,
     tls_addr: Option<String>,
     tls_cert: Option<String>,
@@ -823,6 +831,9 @@ impl FileConfig {
         }
         if let Some(es) = self.electrum_server {
             let d = &mut cfg.electrum_server;
+            if let Some(v) = es.host {
+                d.host = (!v.trim().is_empty()).then_some(v);
+            }
             if let Some(v) = es.tcp_addr {
                 d.tcp_addr = (!v.trim().is_empty()).then_some(v);
             }
