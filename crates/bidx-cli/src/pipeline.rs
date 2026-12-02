@@ -1539,25 +1539,132 @@ fn run_post_load_lanes(
     Ok((addr_n, sh_n))
 }
 
+/// Concurrent RocksDB range scans + ClickHouse RowBinary streams used for the
+/// direct live-UTXO export. `BIDX_UTXO_EXPORT_THREADS` overrides the default;
+/// `1` forces the legacy single-stream path.
+fn utxo_export_workers() -> usize {
+    if let Some(n) = std::env::var("BIDX_UTXO_EXPORT_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        return n.max(1);
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
+/// Half-open 36-byte outpoint key range. `None` bounds are open-ended.
+type UtxoKeyRange = (Option<[u8; 36]>, Option<[u8; 36]>);
+
+/// Partition the outpoint keyspace into `workers` disjoint contiguous ranges.
+///
+/// Outpoint keys are `txid(32) || vout_le(4)`; the first txid byte alone gives
+/// 256 roughly uniform buckets on mainnet. Adjacent prefix buckets are grouped
+/// into `workers` ranges so each worker issues one sequential iterator.
+fn utxo_key_ranges(workers: usize) -> Vec<UtxoKeyRange> {
+    let workers = workers.clamp(1, 256);
+    if workers == 1 {
+        return vec![(None, None)];
+    }
+    let mut ranges = Vec::with_capacity(workers);
+    for w in 0..workers {
+        let start_byte = (w * 256 / workers) as u8;
+        let end_byte = ((w + 1) * 256 / workers) as u16;
+        let mut start = [0u8; 36];
+        start[0] = start_byte;
+        let start_key = (w > 0).then_some(start);
+        let end_key = if end_byte >= 256 {
+            None
+        } else {
+            let mut end = [0u8; 36];
+            end[0] = end_byte as u8;
+            Some(end)
+        };
+        ranges.push((start_key, end_key));
+    }
+    ranges
+}
+
 fn export_live_utxos(
     utxo: &UtxoStore,
     loader: &bidx_loader::ChLoader,
 ) -> Result<usize, bidx_loader::LoadError> {
-    loader.stream_utxos_by_address(|emit| {
-        utxo.for_each_live_utxo(|txid, vout, val| {
-            emit(
-                txid,
-                vout,
-                val.value_sat,
-                val.script_type,
-                val.height,
-                &val.address_hash,
-            )
-            .map_err(ExportLiveUtxoErr::Load)
-        })
-        .map(|_| ())
-        .map_err(Into::into)
-    })
+    export_live_utxos_with_workers(utxo, loader, utxo_export_workers())
+}
+
+fn export_live_utxos_with_workers(
+    utxo: &UtxoStore,
+    loader: &bidx_loader::ChLoader,
+    workers: usize,
+) -> Result<usize, bidx_loader::LoadError> {
+    if workers <= 1 {
+        return loader.stream_utxos_by_address(|emit| {
+            utxo.for_each_live_utxo(|txid, vout, val| {
+                emit(
+                    txid,
+                    vout,
+                    val.value_sat,
+                    val.script_type,
+                    val.height,
+                    &val.address_hash,
+                )
+                .map_err(ExportLiveUtxoErr::Load)
+            })
+            .map(|_| ())
+            .map_err(Into::into)
+        });
+    }
+
+    // One truncate, then disjoint append streams. Parallelism targets the
+    // ~170M-row RocksDB scan + RowBinary encode + HTTP sink bottleneck.
+    loader.truncate_utxos_by_address()?;
+    let ranges = utxo_key_ranges(workers);
+    let range_count = ranges.len();
+    let results: Vec<Result<usize, bidx_loader::LoadError>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(range_count);
+        for (start, end) in ranges {
+            handles.push(scope.spawn(move || {
+                loader.stream_utxos_by_address_append(|emit| {
+                    utxo.for_each_live_utxo_in_range(start.as_ref(), end.as_ref(), |txid, vout, val| {
+                        emit(
+                            txid,
+                            vout,
+                            val.value_sat,
+                            val.script_type,
+                            val.height,
+                            &val.address_hash,
+                        )
+                        .map_err(ExportLiveUtxoErr::Load)
+                    })
+                    .map(|_| ())
+                    .map_err(Into::into)
+                })
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(res) => res,
+                // coverage-exempt: a panic in an export worker is a fatal runtime
+                // bug, matching the post-load lane join guards.
+                Err(_) => Err(bidx_loader::LoadError::Client(
+                    "parallel UTXO export worker panicked".into(),
+                )),
+            })
+            .collect()
+    });
+    let mut total = 0usize;
+    for res in results {
+        total += res?;
+    }
+    tracing::info!(
+        workers = range_count,
+        live_utxos = total,
+        "exported live UTXO snapshot via parallel key-range streams"
+    );
+    Ok(total)
 }
 
 fn export_live_utxos_flat(
@@ -5994,6 +6101,94 @@ mod tests {
         let _ = fs::remove_file(&ch_script);
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn utxo_key_ranges_partition_the_full_outpoint_space() {
+        for workers in [1usize, 2, 3, 4, 8, 16, 256] {
+            let ranges = utxo_key_ranges(workers);
+            assert_eq!(ranges.len(), workers);
+            assert!(ranges[0].0.is_none());
+            assert!(ranges.last().unwrap().1.is_none());
+            for pair in ranges.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0, "ranges must be contiguous");
+            }
+            for (start, end) in &ranges {
+                if let (Some(s), Some(e)) = (start, end) {
+                    assert!(s < e);
+                    assert_eq!(s[0], (ranges.iter().position(|r| r == &(Some(*s), Some(*e))).unwrap()
+                        * 256
+                        / workers) as u8);
+                }
+            }
+        }
+        assert_eq!(utxo_key_ranges(0).len(), 1);
+        assert_eq!(utxo_key_ranges(999).len(), 256);
+    }
+
+    #[test]
+    fn parallel_live_utxo_export_matches_sequential_range_partition() {
+        let base = std::env::temp_dir().join(format!(
+            "bidx-utxo-par-export-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let store = UtxoStore::open_cached(&base, 1 << 20).unwrap();
+        let mut expected = Vec::new();
+        let entries: Vec<([u8; 36], bidx_store::utxo::UtxoValue)> = (0..64u32)
+            .map(|i| {
+                let mut key = [0u8; 36];
+                key[0] = (i.wrapping_mul(37) & 0xff) as u8;
+                key[1] = (i >> 8) as u8;
+                key[32..36].copy_from_slice(&i.to_le_bytes());
+                let val = bidx_store::utxo::UtxoValue {
+                    value_sat: 1_000 + i as u64,
+                    script_type: 4,
+                    height: i,
+                    address_hash: [i as u8; 32],
+                };
+                expected.push((key, val));
+                (key, val)
+            })
+            .collect();
+        store.write_utxo_batch(&entries).unwrap();
+
+        let script = write_fake_ch_script(
+            "utxo-par",
+            "#!/bin/sh\n\
+             for a in \"$@\"; do case \"$a\" in --query=*TRUNCATE*utxos_by_address*) echo truncate >> \"$0.log\"; exit 0;; esac; done\n\
+             for a in \"$@\"; do case \"$a\" in --query=*INSERT*utxos_by_address*) cat >> \"$0.utxo.bin\"; exit 0;; esac; done\n\
+             cat >/dev/null\n\
+             exit 0\n"
+                .to_string(),
+        );
+        let loader = bidx_loader::ChLoader::with_client(
+            bidx_loader::ChConfig {
+                database: "btc".into(),
+                ..bidx_loader::ChConfig::default()
+            },
+            script.clone(),
+        );
+
+        let n1 = export_live_utxos_with_workers(&store, &loader, 1).unwrap();
+        let raw1 = fs::read(format!("{}.utxo.bin", script.display())).unwrap();
+        fs::remove_file(format!("{}.utxo.bin", script.display())).unwrap();
+        let n4 = export_live_utxos_with_workers(&store, &loader, 4).unwrap();
+        let raw4 = fs::read(format!("{}.utxo.bin", script.display())).unwrap();
+        assert_eq!(n1, 64);
+        assert_eq!(n4, 64);
+        assert_eq!(raw1.len(), raw4.len());
+        let mut rows1: Vec<&[u8]> = raw1.chunks_exact(86).collect();
+        let mut rows4: Vec<&[u8]> = raw4.chunks_exact(86).collect();
+        rows1.sort();
+        rows4.sort();
+        assert_eq!(rows1, rows4, "parallel ranges must export the same rows");
+        let log = fs::read_to_string(format!("{}.log", script.display())).unwrap();
+        assert_eq!(log.matches("truncate").count(), 2, "one truncate per export call");
+        let _ = fs::remove_file(format!("{}.log", script.display()));
+        let _ = fs::remove_file(format!("{}.utxo.bin", script.display()));
+        let _ = fs::remove_file(&script);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn direct_utxo_export_allowed_with_orphans_but_not_rev_resolved() {
         let base = std::env::temp_dir().join(format!("bidx-export-gate-{}", std::process::id()));

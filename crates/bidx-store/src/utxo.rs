@@ -2762,6 +2762,56 @@ impl UtxoStore {
         Ok(count)
     }
 
+    /// Stream every live UTXO whose 36-byte outpoint key falls in
+    /// `[start_key, end_key)` (either bound may be `None` for open-ended).
+    ///
+    /// Used by Improvement 6 to split the ~170M-row direct ClickHouse export
+    /// across concurrent RocksDB iterators. Each worker owns a disjoint key
+    /// range, so no shared iterator state or ordering is required. The caller
+    /// must have already flushed the write-back cache and bg writer.
+    pub fn for_each_live_utxo_in_range<E, F>(
+        &self,
+        start_key: Option<&[u8; 36]>,
+        end_key: Option<&[u8; 36]>,
+        mut on_utxo: F,
+    ) -> Result<u64, E>
+    where
+        E: From<UtxoError>,
+        F: FnMut(&[u8; 32], u32, &UtxoValue) -> Result<(), E>,
+    {
+        self.sync_bg_writer()?;
+        let mut ro = build_utxo_read_options(true, rocksdb_io_uring_active());
+        ro.fill_cache(false);
+        ro.set_readahead_size(4 << 20);
+        if let Some(k) = start_key {
+            ro.set_iterate_lower_bound(k.to_vec());
+        }
+        if let Some(k) = end_key {
+            ro.set_iterate_upper_bound(k.to_vec());
+        }
+        let mode = match start_key {
+            Some(k) => rocksdb::IteratorMode::From(k, rocksdb::Direction::Forward),
+            None => rocksdb::IteratorMode::Start,
+        };
+        let iter = self.db.iterator_cf_opt(&self.cf_utxo(), ro, mode);
+        let mut count = 0u64;
+        for item in iter {
+            let (k, v) = item.map_err(UtxoError::from)?;
+            if k.len() != 36 {
+                continue;
+            }
+            let Some(val) = UtxoValue::decode(&v) else {
+                continue;
+            };
+            let mut txid = [0u8; 32];
+            txid.copy_from_slice(&k[..32]);
+            let vout = u32::from_le_bytes([k[32], k[33], k[34], k[35]]);
+            on_utxo(&txid, vout, &val)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// Reverse the block applied at `height`, restoring spent outputs and
     /// removing created outpoints. Consumes the undo record.
     pub fn disconnect_block(&self, height: u32) -> Result<(), UtxoError> {
@@ -5587,6 +5637,43 @@ mod tests {
         assert!(exported
             .iter()
             .any(|(t, v, s)| *t == t4 && *v == 0 && *s == 115_000));
+
+        // Improvement 6: disjoint key-range scans partition the same snapshot.
+        let mid = [0x80u8; 36];
+        let mut lo = Vec::new();
+        let mut hi = Vec::new();
+        let n_lo = win_db
+            .for_each_live_utxo_in_range::<UtxoError, _>(None, Some(&mid), |t, v, val| {
+                lo.push((*t, v, val.value_sat));
+                Ok(())
+            })
+            .unwrap();
+        let n_hi = win_db
+            .for_each_live_utxo_in_range::<UtxoError, _>(Some(&mid), None, |t, v, val| {
+                hi.push((*t, v, val.value_sat));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n_lo as usize, lo.len());
+        assert_eq!(n_hi as usize, hi.len());
+        let mut union = lo.clone();
+        union.extend(hi.iter().copied());
+        union.sort();
+        let mut all = exported.clone();
+        all.sort();
+        assert_eq!(union, all, "key ranges must partition the live set");
+        assert!(lo.iter().all(|(t, _, _)| t[0] < 0x80));
+        assert!(hi.iter().all(|(t, _, _)| t[0] >= 0x80));
+        // Full-range call equals the sequential iterator.
+        let mut all_range = Vec::new();
+        win_db
+            .for_each_live_utxo_in_range::<UtxoError, _>(None, None, |t, v, val| {
+                all_range.push((*t, v, val.value_sat));
+                Ok(())
+            })
+            .unwrap();
+        all_range.sort();
+        assert_eq!(all_range, all);
 
         // Also exercise `apply_window_in_place` on an uncached (`self.recent == None`)
         // store and an `undo_enabled` live store (including same-block spend +

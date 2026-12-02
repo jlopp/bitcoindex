@@ -765,6 +765,24 @@ impl ChLoader {
         self.stream_utxos_by_address_with_threshold(Self::UTXO_EXPORT_FLUSH_BYTES, produce)
     }
 
+    /// Truncate `{db}.utxos_by_address` before a multi-stream direct export.
+    pub fn truncate_utxos_by_address(&self) -> Result<(), LoadError> {
+        let db = &self.cfg.database;
+        self.run_query(&format!("TRUNCATE TABLE {db}.utxos_by_address"))
+    }
+
+    /// Append one key-range slice of the live-UTXO snapshot without truncating
+    /// first. Callers must invoke [`Self::truncate_utxos_by_address`] exactly
+    /// once before launching concurrent append streams.
+    pub fn stream_utxos_by_address_append<F>(&self, produce: F) -> Result<usize, LoadError>
+    where
+        F: FnOnce(
+            &mut dyn FnMut(&[u8; 32], u32, u64, u8, u32, &[u8; 32]) -> Result<(), LoadError>,
+        ) -> Result<(), LoadError>,
+    {
+        self.stream_utxos_by_address_inner(Self::UTXO_EXPORT_FLUSH_BYTES, false, produce)
+    }
+
     fn spawn_rowbinary_sink(
         &self,
         client_bin: &Path,
@@ -837,9 +855,25 @@ impl ChLoader {
             &mut dyn FnMut(&[u8; 32], u32, u64, u8, u32, &[u8; 32]) -> Result<(), LoadError>,
         ) -> Result<(), LoadError>,
     {
+        self.stream_utxos_by_address_inner(flush_threshold, true, produce)
+    }
+
+    fn stream_utxos_by_address_inner<F>(
+        &self,
+        flush_threshold: usize,
+        truncate: bool,
+        produce: F,
+    ) -> Result<usize, LoadError>
+    where
+        F: FnOnce(
+            &mut dyn FnMut(&[u8; 32], u32, u64, u8, u32, &[u8; 32]) -> Result<(), LoadError>,
+        ) -> Result<(), LoadError>,
+    {
         let t0 = Instant::now();
         let db = self.cfg.database.clone();
-        self.run_query(&format!("TRUNCATE TABLE {db}.utxos_by_address"))?;
+        if truncate {
+            self.run_query(&format!("TRUNCATE TABLE {db}.utxos_by_address"))?;
+        }
 
         let mut sink: Option<(std::process::Child, std::process::ChildStdin)> = None;
         let mut buf: Vec<u8> = Vec::with_capacity(flush_threshold.clamp(256, 8 << 20));
@@ -2689,6 +2723,25 @@ mod tests {
         assert_eq!(n, 2);
         let raw = std::fs::read(format!("{}.utxo.bin", ok_client.display())).unwrap();
         assert_eq!(raw.len(), 2 * 86);
+
+        // Improvement 6: explicit truncate + append streams partition the export.
+        std::fs::remove_file(format!("{}.utxo.bin", ok_client.display())).unwrap();
+        loader.truncate_utxos_by_address().unwrap();
+        let mut append_total = 0usize;
+        append_total += loader
+            .stream_utxos_by_address_append(|emit| {
+                emit(&[0x44; 32], 0, 1, 4, 1, &[0xCC; 32])?;
+                emit(&[0x55; 32], 1, 2, 5, 2, &[0xDD; 32])
+            })
+            .unwrap();
+        append_total += loader
+            .stream_utxos_by_address_append(|emit| {
+                emit(&[0x66; 32], 2, 3, 6, 3, &[0xEE; 32])
+            })
+            .unwrap();
+        assert_eq!(append_total, 3);
+        let raw = std::fs::read(format!("{}.utxo.bin", ok_client.display())).unwrap();
+        assert_eq!(raw.len(), 3 * 86);
 
         // Producer callback failure after spawning sink cleans up and surfaces error.
         let prod_err = loader.stream_utxos_by_address_with_threshold(50, |emit| {
