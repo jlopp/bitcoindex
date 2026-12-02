@@ -389,7 +389,9 @@ impl Mempool {
         node: &NodeClient,
         utxo: &dyn PrevoutLookup,
     ) -> Result<MempoolUpdate, MempoolError> {
+        let t_list = std::time::Instant::now();
         let node_hashes = node.get_raw_mempool()?;
+        let list_rpc_ms = t_list.elapsed().as_millis() as u64;
         let node_set: FxHashSet<[u8; 32]> = node_hashes.iter().map(|h| h.0).collect();
 
         let (missing, stale): (Vec<Hash32>, Vec<[u8; 32]>) = {
@@ -409,6 +411,7 @@ impl Mempool {
 
         // Fetch raw transactions + parse outside lock. Tolerate a tx vanishing
         // between `getrawmempool` and `getrawtransaction` (race with mining/RBF).
+        let t_fetch = std::time::Instant::now();
         let mut fetched: Vec<(ParsedTx, Vec<u8>)> = Vec::with_capacity(missing.len());
         let batch_txids: FxHashSet<[u8; 32]> = missing.iter().map(|h| h.0).collect();
         for h in &missing {
@@ -420,12 +423,14 @@ impl Mempool {
             let parsed = parse_raw_tx(&raw)?;
             fetched.push((parsed, raw));
         }
+        let fetch_parse_ms = t_fetch.elapsed().as_millis() as u64;
 
         // Topological sort within `fetched` so parents precede children.
         toposort_parsed_txs(&mut fetched);
 
         // Look up confirmed prevouts outside lock for any input not satisfied by
         // either an already-resident mempool tx or another tx in `fetched`.
+        let t_prev = std::time::Instant::now();
         let mut confirmed_prevouts: FxHashMap<([u8; 32], u32), UtxoValue> = FxHashMap::default();
         for (parsed, _) in &fetched {
             for inp in &parsed.inputs {
@@ -444,7 +449,9 @@ impl Mempool {
                 }
             }
         }
+        let prevout_lookup_ms = t_prev.elapsed().as_millis() as u64;
 
+        let t_lock = std::time::Instant::now();
         let mut g = self.inner.write();
         let mut update = MempoolUpdate::default();
         for txid in &stale {
@@ -455,6 +462,11 @@ impl Mempool {
         }
         if !stale.is_empty() {
             g.refresh_parent_flags();
+        }
+        let commit_lock_us = t_lock.elapsed().as_micros() as u64;
+        if !missing.is_empty() || !stale.is_empty() {
+            // coverage-exempt — `debug!` field expressions evaluate only when debug logging is active
+            tracing::debug!(missing = missing.len(), evicted = stale.len(), prevout_lookups = confirmed_prevouts.len(), list_rpc_ms, fetch_parse_ms, prevout_lookup_ms, commit_lock_us, "mempool sync_with_node breakdown");
         }
         Ok(update)
     }

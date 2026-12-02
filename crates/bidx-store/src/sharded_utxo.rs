@@ -220,17 +220,38 @@ impl ShardedUtxoEngine {
     /// Flush all 64 write-back shard caches into RocksDB so on-disk state is complete
     /// (e.g. before handing off to live `UtxoStore` or shutting down).
     pub fn flush(&self) -> Result<(), UtxoError> {
+        let t_drain = std::time::Instant::now();
+        let (_, total_hits, total_misses) = self.total_cached_entries_and_hits();
         let drained: Vec<Vec<([u8; 36], UtxoValue)>> = self
             .shards
             .par_iter()
             .map(|sh| sh.lock().drain_all())
             .collect();
+        let drained_entries: usize = drained.iter().map(|v| v.len()).sum();
+        let drain_ms = t_drain.elapsed().as_millis() as u64;
+
+        let t_wr = std::time::Instant::now();
         self.backing.write_raw_puts_and_deletes(
             drained.into_iter().flatten(),
             std::iter::empty::<[u8; 36]>(),
             None,
         )?;
-        self.backing.flush()
+        let write_batch_ms = t_wr.elapsed().as_millis() as u64;
+
+        let t_fl = std::time::Instant::now();
+        self.backing.flush()?;
+        let rocks_flush_ms = t_fl.elapsed().as_millis() as u64;
+        // coverage-exempt — `tracing::info!` field expressions evaluate only when a subscriber is active
+        tracing::info!(
+            drained_entries,
+            total_hits,
+            total_misses,
+            drain_ms,
+            write_batch_ms,
+            rocks_flush_ms,
+            "ShardedUtxoEngine::flush breakdown"
+        );
+        Ok(())
     }
 
     /// Consume the sharded engine after flushing all shard caches, returning the

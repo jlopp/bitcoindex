@@ -23,6 +23,7 @@ pub use driver::AsyncHttpDriver;
 use driver::{CliDriver, NativeHttpDriver, SharedTransport};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -230,6 +231,7 @@ impl ChLoader {
     /// 3. Retract the base `ENTITIES` (using `DROP PARTITION` when aligned on a
     ///    10,000-block boundary, `DELETE` otherwise) plus optional `witnesses`.
     pub fn retract_from(&self, height: u32) -> Result<(), LoadError> {
+        let t0 = Instant::now();
         let db = &self.cfg.database;
 
         // 1. Reconcile unkeyed-by-height serving indexes (`address_stats`,
@@ -295,6 +297,8 @@ impl ChLoader {
                 schema::WITNESS_ENTITY
             ))?;
         }
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        tracing::info!(from_height = height, elapsed_ms, "retracted ClickHouse base & derived tables");
         Ok(())
     }
 
@@ -503,10 +507,15 @@ impl ChLoader {
     /// base-table inserts neither fan out into derived-table writes nor build
     /// inline secondary projections on every inserted block.
     pub fn begin_streaming_load(&self) -> Result<(), LoadError> {
+        let t0 = Instant::now();
         tracing::info!("dropping materialized views and base-table projections for deferred build");
         let mut stmts = schema::drop_materialized_views(&self.cfg.database);
         stmts.extend(schema::drop_bulk_projections(&self.cfg.database));
-        self.run_multiquery(&stmts)
+        let count = stmts.len();
+        self.run_multiquery(&stmts)?;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        tracing::info!(statements = count, elapsed_ms, "dropped materialized views and bulk projections");
+        Ok(())
     }
 
     /// Load a single completed part (`part-{part_id:05}.parquet`) across all
@@ -522,6 +531,7 @@ impl ChLoader {
         mode: LoadMode,
         unlink_after: bool,
     ) -> Result<(), LoadError> {
+        let t0 = Instant::now();
         let mut entities: Vec<&'static str> = schema::ENTITIES.to_vec();
         if capture_witness {
             entities.push(schema::WITNESS_ENTITY);
@@ -546,7 +556,10 @@ impl ChLoader {
                 std::fs::remove_file(&path)?;
             }
             Ok(())
-        })
+        })?;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        tracing::info!(part_id, elapsed_ms, unlinked = unlink_after, "loaded Parquet part into ClickHouse");
+        Ok(())
     }
 
     /// Finalize a bulk or pipelined-streaming load under default
@@ -561,10 +574,8 @@ impl ChLoader {
     /// 2. Compute Wave 2 (`address_stats` in-order from `address_history`);
     /// 3. Recreate the materialized views configured for `opts.profile`.
     pub fn finish_streaming_load_with(&self, opts: BulkLoadOptions) -> Result<(), LoadError> {
-        tracing::info!(
-            ?opts,
-            "restoring projections and building derived index tables in parallel"
-        );
+        let t_total = Instant::now();
+        tracing::info!(?opts, "restoring projections and building derived index tables in parallel");
         let [mut wave1, wave2] = schema::backfill_derived_index_waves(
             &self.cfg.database,
             opts.profile,
@@ -573,17 +584,41 @@ impl ChLoader {
         );
         let mut stage1 = schema::restore_bulk_projection_groups(&self.cfg.database);
         stage1.append(&mut wave1);
+        let stage1_count = stage1.len();
+        let t_wave1 = Instant::now();
         run_parallel(stage1, Self::BACKFILL_CONCURRENCY, |grp| {
-            self.run_multiquery(&grp)
+            let t_grp = Instant::now();
+            let label = sql_group_label(&grp);
+            self.run_multiquery(&grp)?;
+            let elapsed_ms = t_grp.elapsed().as_millis() as u64;
+            tracing::info!(task = label, elapsed_ms, "completed Wave 1 ClickHouse projection/index backfill");
+            Ok(())
         })?;
+        let wave1_ms = t_wave1.elapsed().as_millis() as u64;
+        tracing::info!(tasks = stage1_count, wave1_ms, "ClickHouse Wave 1 backfills complete");
+
+        let wave2_count = wave2.len();
+        let t_wave2 = Instant::now();
         run_parallel(wave2, Self::BACKFILL_CONCURRENCY, |grp| {
-            self.run_multiquery(&grp)
+            let t_grp = Instant::now();
+            let label = sql_group_label(&grp);
+            self.run_multiquery(&grp)?;
+            let elapsed_ms = t_grp.elapsed().as_millis() as u64;
+            tracing::info!(task = label, elapsed_ms, "completed Wave 2 ClickHouse aggregation backfill");
+            Ok(())
         })?;
+        let wave2_ms = t_wave2.elapsed().as_millis() as u64;
+        tracing::info!(tasks = wave2_count, wave2_ms, "ClickHouse Wave 2 backfills complete");
+
+        let t_mv = Instant::now();
         tracing::info!("recreating materialized views for live tracking");
-        self.run_multiquery(&schema::materialized_views_for_profile(
-            &self.cfg.database,
-            opts.profile,
-        ))
+        let mvs = schema::materialized_views_for_profile(&self.cfg.database, opts.profile);
+        let mv_count = mvs.len();
+        self.run_multiquery(&mvs)?;
+        let mv_ms = t_mv.elapsed().as_millis() as u64;
+        let total_ms = t_total.elapsed().as_millis() as u64;
+        tracing::info!(mv_count, mv_ms, wave1_ms, wave2_ms, total_ms, "ClickHouse streaming load finalization complete");
+        Ok(())
     }
 
     /// Load every base entity (plus the optional witness table) using `mode`
@@ -622,6 +657,7 @@ impl ChLoader {
         mode: LoadMode,
         opts: BulkLoadOptions,
     ) -> Result<(), LoadError> {
+        let t_total = Instant::now();
         self.begin_streaming_load()?;
 
         let mut entities: Vec<&'static str> = schema::ENTITIES.to_vec();
@@ -632,11 +668,16 @@ impl ChLoader {
             tracing::info!("no witness payload output present; skipping witnesses table");
         }
 
+        let t_base = Instant::now();
         match mode {
             LoadMode::ServerFile => {
                 run_parallel(entities, 6, |entity| {
+                    let t_ent = Instant::now();
                     tracing::info!(entity, "loading into ClickHouse");
-                    self.load_entity(entity, parquet_dir)
+                    self.load_entity(entity, parquet_dir)?;
+                    let elapsed_ms = t_ent.elapsed().as_millis() as u64;
+                    tracing::info!(entity, elapsed_ms, "finished loading base entity into ClickHouse");
+                    Ok(())
                 })?;
             }
             LoadMode::Upload => {
@@ -650,13 +691,21 @@ impl ChLoader {
                         tasks.push((entity, path));
                     }
                 }
+                let total_files = tasks.len();
                 run_parallel(tasks, Self::UPLOAD_CONCURRENCY, |(entity, path)| {
                     self.upload_parquet_file(entity, &path)
                 })?;
+                let upload_ms = t_base.elapsed().as_millis() as u64;
+                tracing::info!(total_files, upload_ms, "finished uploading Parquet part files");
             }
         }
+        let base_ms = t_base.elapsed().as_millis() as u64;
+        tracing::info!(base_ms, "base entity ingestion complete");
 
-        self.finish_streaming_load_with(opts)
+        self.finish_streaming_load_with(opts)?;
+        let total_ms = t_total.elapsed().as_millis() as u64;
+        tracing::info!(base_ms, total_ms, "full ClickHouse bulk load complete");
+        Ok(())
     }
 
     /// Default byte buffer threshold (`8 MiB`) before flushing `utxos_by_address`
@@ -747,12 +796,15 @@ impl ChLoader {
             &mut dyn FnMut(&[u8; 32], u32, u64, u8, u32, &[u8; 32]) -> Result<(), LoadError>,
         ) -> Result<(), LoadError>,
     {
+        let t0 = Instant::now();
         let db = self.cfg.database.clone();
         self.run_query(&format!("TRUNCATE TABLE {db}.utxos_by_address"))?;
 
         let mut sink: Option<(std::process::Child, std::process::ChildStdin)> = None;
         let mut buf: Vec<u8> = Vec::with_capacity(flush_threshold.clamp(256, 8 << 20));
         let mut count = 0usize;
+        let mut flushes = 0usize;
+        let mut write_nanos = 0u64;
 
         let res = (|| -> Result<(), LoadError> {
             produce(
@@ -773,12 +825,21 @@ impl ChLoader {
                     );
                     count += 1;
                     if buf.len() >= flush_threshold {
+                        let tw = Instant::now();
                         self.flush_utxo_buf(&db, &mut buf, &mut sink)?;
+                        write_nanos += tw.elapsed().as_nanos() as u64;
+                        flushes += 1;
                     }
                     Ok(())
                 },
             )?;
-            self.flush_utxo_buf(&db, &mut buf, &mut sink)
+            if !buf.is_empty() {
+                let tw = Instant::now();
+                self.flush_utxo_buf(&db, &mut buf, &mut sink)?;
+                write_nanos += tw.elapsed().as_nanos() as u64;
+                flushes += 1;
+            }
+            Ok(())
         })();
 
         if let Err(err) = res {
@@ -792,13 +853,20 @@ impl ChLoader {
 
         if let Some((child, stdin)) = sink.take() {
             drop(stdin);
+            let tw = Instant::now();
             let out = child.wait_with_output()?;
+            write_nanos += tw.elapsed().as_nanos() as u64;
             if !out.status.success() {
                 return Err(LoadError::Client(
                     String::from_utf8_lossy(&out.stderr).into_owned(),
                 ));
             }
         }
+        let total_ms = t0.elapsed().as_millis() as u64;
+        let ch_write_ms = write_nanos / 1_000_000;
+        let scan_encode_ms = total_ms.saturating_sub(ch_write_ms);
+        let rows_per_sec = (count as f64 / t0.elapsed().as_secs_f64().max(1e-6)) as u64;
+        tracing::info!(live_utxos = count, flushes, scan_encode_ms, ch_write_ms, total_ms, rows_per_sec, "streamed live UTXO snapshot to ClickHouse utxos_by_address");
         Ok(count)
     }
 
@@ -935,15 +1003,18 @@ impl ChLoader {
         use std::io::BufReader;
         use std::process::{Child, ChildStdin};
 
+        let t_total = Instant::now();
         let db = self.cfg.database.clone();
         self.run_multiquery(&[
             format!("TRUNCATE TABLE {db}.address_prefix"),
             format!("TRUNCATE TABLE {db}.scripthash_map"),
         ])?;
 
+        let t_query = Instant::now();
         let src_stream = self
             .transport
             .query_stream(&schema::address_prefix_binary_source(&db))?;
+        let query_open_ms = t_query.elapsed().as_millis() as u64;
 
         let batch_rows = batch_rows.max(1);
         let mut reader = BufReader::with_capacity(256 << 10, src_stream);
@@ -957,6 +1028,9 @@ impl ChLoader {
             sh_sink: None,
             addr_inserted: 0,
             sh_inserted: 0,
+            compute_nanos: 0,
+            write_nanos: 0,
+            source_rows: 0,
         };
 
         let stream_res = read_fused_binary_stream(
@@ -983,6 +1057,7 @@ impl ChLoader {
             return Err(err);
         }
 
+        let t_wait = Instant::now();
         let mut addr_sink = state.addr_sink;
         let mut sh_sink = state.sh_sink;
         if let Some((child, stdin)) = addr_sink.take() {
@@ -1004,6 +1079,13 @@ impl ChLoader {
                 ));
             }
         }
+        state.write_nanos += t_wait.elapsed().as_nanos() as u64;
+        let total_ms = t_total.elapsed().as_millis() as u64;
+        let compute_ms = state.compute_nanos / 1_000_000;
+        let write_ms = state.write_nanos / 1_000_000;
+        let stream_read_ms = total_ms.saturating_sub(query_open_ms + compute_ms + write_ms);
+        let rows_per_sec = (state.source_rows as f64 / t_total.elapsed().as_secs_f64().max(1e-6)) as u64;
+        tracing::info!(source_rows = state.source_rows, address_prefix_rows = state.addr_inserted, scripthash_map_rows = state.sh_inserted, query_open_ms, stream_read_ms, compute_ms, write_ms, total_ms, rows_per_sec, "completed fused binary address_prefix + scripthash_map rebuild");
         Ok((state.addr_inserted, state.sh_inserted))
     }
 
@@ -1172,6 +1254,21 @@ where
     }
 }
 
+/// Extract a concise human-readable task name from a ClickHouse SQL group
+/// (`ALTER TABLE db.foo MATERIALIZE PROJECTION ...` or `INSERT INTO db.bar ...`)
+/// so per-query completion logs pinpoint which projection or derived index was slowest.
+fn sql_group_label(grp: &[String]) -> &str {
+    for stmt in grp.iter().rev() {
+        for prefix in ["INSERT INTO ", "ALTER TABLE ", "TRUNCATE TABLE "] {
+            if let Some(rest) = stmt.strip_prefix(prefix) {
+                let target = rest.split_whitespace().next().unwrap_or(stmt);
+                return target.rsplit_once('.').map(|(_, t)| t).unwrap_or(target);
+            }
+        }
+    }
+    grp.first().map(|s| s.as_str()).unwrap_or("empty")
+}
+
 struct FusedRebuildState {
     db: String,
     chunk: Vec<(u8, [u8; 32])>,
@@ -1182,6 +1279,9 @@ struct FusedRebuildState {
     sh_sink: Option<(std::process::Child, std::process::ChildStdin)>,
     addr_inserted: usize,
     sh_inserted: usize,
+    compute_nanos: u64,
+    write_nanos: u64,
+    source_rows: usize,
 }
 
 impl FusedRebuildState {
@@ -1199,6 +1299,8 @@ impl FusedRebuildState {
         if self.chunk.is_empty() {
             return Ok(());
         }
+        let tc = Instant::now();
+        self.source_rows += self.chunk.len();
         self.chunk
             .par_iter()
             .map(|(ty, hash)| (render_addr(*ty, hash), compute_scripthash(*ty, hash)))
@@ -1216,6 +1318,9 @@ impl FusedRebuildState {
             }
         }
         self.chunk.clear();
+        self.compute_nanos += tc.elapsed().as_nanos() as u64;
+
+        let tw = Instant::now();
         loader.write_rowbinary_sink(
             &self.db,
             "address_prefix",
@@ -1230,6 +1335,7 @@ impl FusedRebuildState {
             &self.sh_buf,
             &mut self.sh_sink,
         )?;
+        self.write_nanos += tw.elapsed().as_nanos() as u64;
         Ok(())
     }
 }

@@ -53,6 +53,9 @@ struct Pipe {
     table: &'static str,
     /// Rows buffered prior to flushing to ClickHouse.
     buf: Vec<u8>,
+    bytes_flushed: u64,
+    flushes: u64,
+    flush_nanos: u64,
 }
 
 impl Drop for Pipe {
@@ -95,6 +98,9 @@ impl Pipe {
                 backend: PipeBackend::Transport { transport: tr, sql },
                 table,
                 buf: Vec::with_capacity(buf_cap),
+                bytes_flushed: 0,
+                flushes: 0,
+                flush_nanos: 0,
             });
         }
 
@@ -116,6 +122,9 @@ impl Pipe {
             },
             table,
             buf: Vec::with_capacity(buf_cap),
+            bytes_flushed: 0,
+            flushes: 0,
+            flush_nanos: 0,
         })
     }
 
@@ -162,7 +171,9 @@ impl Pipe {
         if self.buf.is_empty() {
             return Ok(());
         }
-        match &mut self.backend {
+        let n_bytes = self.buf.len() as u64;
+        let t0 = std::time::Instant::now();
+        let out = match &mut self.backend {
             PipeBackend::Transport { transport, sql } => {
                 let res = transport
                     .insert_bytes(sql, &self.buf)
@@ -185,18 +196,24 @@ impl Pipe {
                     drop(pipe_in);
                     self.buf.clear();
                     let reap_res = Self::reap_child(child, self.table);
-                    write_res?;
-                    return reap_res;
+                    write_res.and(reap_res)
+                } else {
+                    if let Some(pipe_in) = stdin.as_mut() {
+                        pipe_in
+                            .write_all(&self.buf)
+                            .map_err(|e| LoadError::Client(format!("write to {} failed: {e}", self.table)))?;
+                    }
+                    self.buf.clear();
+                    Ok(())
                 }
-                if let Some(pipe_in) = stdin.as_mut() {
-                    pipe_in
-                        .write_all(&self.buf)
-                        .map_err(|e| LoadError::Client(format!("write to {} failed: {e}", self.table)))?;
-                }
-                self.buf.clear();
-                Ok(())
             }
+        };
+        self.flush_nanos += t0.elapsed().as_nanos() as u64;
+        if out.is_ok() {
+            self.bytes_flushed += n_bytes;
+            self.flushes += 1;
         }
+        out
     }
 
     #[inline]
@@ -208,8 +225,9 @@ impl Pipe {
     }
 
     /// Flush, close stdin (EOF ends the insert), and reap any open child.
-    fn finish(mut self) -> Result<(), LoadError> {
+    fn finish(mut self) -> Result<(u64, u64, u64), LoadError> {
         self.flush()?;
+        let t_reap = std::time::Instant::now();
         if let PipeBackend::Cli {
             ref mut stdin,
             ref mut child,
@@ -221,7 +239,8 @@ impl Pipe {
                 Self::reap_child(c, self.table)?;
             }
         }
-        Ok(())
+        let total_ms = (self.flush_nanos + t_reap.elapsed().as_nanos() as u64) / 1_000_000;
+        Ok((self.bytes_flushed, self.flushes, total_ms))
     }
 }
 
@@ -435,6 +454,7 @@ impl LiveChWriter {
     /// Flush any pending rows and close every insert, surfacing any per-table
     /// failure. Consumes the writer.
     pub fn finish(self) -> Result<(), LoadError> {
+        let t0 = std::time::Instant::now();
         let LiveChWriter {
             blocks,
             txs,
@@ -444,16 +464,44 @@ impl LiveChWriter {
             address_prefix,
             flush_threshold: _,
         } = self;
-        txs.finish()?;
-        outputs.finish()?;
-        inputs.finish()?;
-        if let Some(w) = witnesses {
-            w.finish()?;
-        }
-        if let Some(ap) = address_prefix {
-            ap.finish()?;
-        }
-        blocks.finish()?;
+        let (tx_b, tx_f, tx_ms) = txs.finish()?;
+        let (out_b, out_f, out_ms) = outputs.finish()?;
+        let (in_b, in_f, in_ms) = inputs.finish()?;
+        let (wit_b, wit_ms) = if let Some(w) = witnesses {
+            let (b, _, ms) = w.finish()?;
+            (b, ms)
+        } else {
+            (0, 0)
+        };
+        let (ap_b, ap_ms) = if let Some(ap) = address_prefix {
+            let (b, _, ms) = ap.finish()?;
+            (b, ms)
+        } else {
+            (0, 0)
+        };
+        let (blk_b, _, blk_ms) = blocks.finish()?;
+        let total_bytes = tx_b + out_b + in_b + wit_b + ap_b + blk_b;
+        // coverage-exempt — `tracing::info!` field expressions evaluate only when a subscriber is active
+        tracing::info!(
+            total_mb = total_bytes / (1024 * 1024),
+            txs_mb = tx_b / (1024 * 1024),
+            txs_flushes = tx_f,
+            txs_ms = tx_ms,
+            outputs_mb = out_b / (1024 * 1024),
+            outputs_flushes = out_f,
+            outputs_ms = out_ms,
+            inputs_mb = in_b / (1024 * 1024),
+            inputs_flushes = in_f,
+            inputs_ms = in_ms,
+            witnesses_mb = wit_b / (1024 * 1024),
+            witnesses_ms = wit_ms,
+            address_prefix_kb = ap_b / 1024,
+            address_prefix_ms = ap_ms,
+            blocks_kb = blk_b / 1024,
+            blocks_ms = blk_ms,
+            finish_drain_ms = t0.elapsed().as_millis() as u64,
+            "LiveChWriter closed all RowBinary pipes"
+        );
         Ok(())
     }
 }

@@ -2960,12 +2960,17 @@ impl UtxoStore {
     /// A no-op (returns `false`) for any store not opened via
     /// [`UtxoStore::open_planned_bulk`]. Returns `true` when it finalized.
     pub fn finalize_bulk_load(&self) -> Result<bool, UtxoError> {
+        let t_bg = std::time::Instant::now();
         self.sync_bg_writer()?;
+        let sync_bg_ms = t_bg.elapsed().as_millis() as u64;
         if !self.bulk_deferred_compaction {
             return Ok(false);
         }
+        let t_evict = std::time::Instant::now();
         self.evict_recent_to(0)?;
         bidx_core::trim_allocator();
+        let evict_cache_ms = t_evict.elapsed().as_millis() as u64;
+
         let trigger = L0_COMPACTION_TRIGGER.to_string();
         let slowdown = L0_SLOWDOWN_TRIGGER.to_string();
         let stop = L0_STOP_TRIGGER.to_string();
@@ -2977,9 +2982,22 @@ impl UtxoStore {
                 ("level0_stop_writes_trigger", &stop),
             ],
         )?;
+        let t_flush = std::time::Instant::now();
         self.db.flush()?;
+        let db_flush_ms = t_flush.elapsed().as_millis() as u64;
+
+        let t_cmp = std::time::Instant::now();
         self.db
             .compact_range_cf(self.cf_utxo(), None::<&[u8]>, None::<&[u8]>);
+        let compact_range_ms = t_cmp.elapsed().as_millis() as u64;
+        // coverage-exempt — `tracing::info!` field expressions evaluate only when a subscriber is active
+        tracing::info!(
+            sync_bg_ms,
+            evict_cache_ms,
+            db_flush_ms,
+            compact_range_ms,
+            "UtxoStore::finalize_bulk_load breakdown"
+        );
         Ok(true)
     }
 

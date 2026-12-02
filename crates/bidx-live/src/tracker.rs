@@ -185,8 +185,12 @@ impl LiveTracker {
         // 2. Now local is on the canonical chain. Apply forward to node tip.
         while local.height < node_tip_height {
             let next_height = local.height + 1;
+            let t_rpc = std::time::Instant::now();
             let hash = self.node.get_block_hash(next_height)?;
             let raw = self.node.get_block_raw(&hash)?;
+            let rpc_ms = t_rpc.elapsed().as_millis() as u64;
+
+            let t_parse = std::time::Instant::now();
             let (header, hdr_raw) = parse_header(&raw)?;
             let computed = bidx_core::dsha256(&hdr_raw);
             debug_assert_eq!(computed, hash);
@@ -199,7 +203,9 @@ impl LiveTracker {
                     capture_witness: self.cfg.capture_witness,
                 },
             )?;
+            let parse_us = t_parse.elapsed().as_micros() as u64;
 
+            let t_utxo = std::time::Instant::now();
             let stats = self.utxo.apply_block_in_place(
                 next_height,
                 &mut block.block_row,
@@ -213,7 +219,10 @@ impl LiveTracker {
                 hash,
             };
             self.utxo.set_tip(&new_tip)?;
+            let utxo_ms = t_utxo.elapsed().as_millis() as u64;
             local = new_tip;
+            // coverage-exempt — `debug!` field expressions evaluate only when debug logging is active
+            tracing::debug!(height = next_height, txs = block.txs.len(), rpc_ms, parse_us, utxo_ms, "live tracker applied block via RPC");
             if stats.missing > 0 {
                 // coverage-exempt — `warn!` field expressions are only
                 // evaluated when a subscriber is installed; tests run without
@@ -269,6 +278,7 @@ impl LiveTracker {
         }
 
         let next_height = local.height + 1;
+        let t_parse = std::time::Instant::now();
         let mut block = parse_block_full_opts(
             raw,
             next_height,
@@ -278,7 +288,9 @@ impl LiveTracker {
                 capture_witness: self.cfg.capture_witness,
             },
         )?;
+        let parse_us = t_parse.elapsed().as_micros() as u64;
 
+        let t_utxo = std::time::Instant::now();
         let stats = self.utxo.apply_block_in_place(
             next_height,
             &mut block.block_row,
@@ -292,6 +304,9 @@ impl LiveTracker {
             hash,
         };
         self.utxo.set_tip(&new_tip)?;
+        let utxo_ms = t_utxo.elapsed().as_millis() as u64;
+        // coverage-exempt — `debug!` field expressions evaluate only when debug logging is active
+        tracing::debug!(height = next_height, txs = block.txs.len(), parse_us, utxo_ms, "live tracker applied ZMQ rawblock");
         if stats.missing > 0 {
             // coverage-exempt — `warn!` field expressions are only evaluated when a subscriber is installed
             warn!(

@@ -266,23 +266,38 @@ impl UtxoBackend {
     }
 
     fn finalize_and_flush(&self) -> Result<()> {
+        let t0 = std::time::Instant::now();
         match self {
             Self::Single(utxo) => {
                 if utxo.finalize_bulk_load()? {
-                    info!("finalized bulk load: compacted UTXO store");
+                    info!(
+                        elapsed_ms = t0.elapsed().as_millis() as u64,
+                        "finalized bulk load: flushed recent cache and compacted UTXO store"
+                    );
                 }
                 Ok(())
             }
             Self::Sharded(engine) => {
+                let t_flush = std::time::Instant::now();
                 engine.flush()?;
+                let shard_flush_ms = t_flush.elapsed().as_millis() as u64;
+                let t_cmp = std::time::Instant::now();
                 if engine.backing().finalize_bulk_load()? {
-                    info!("finalized sharded bulk load: compacted UTXO store");
+                    info!(
+                        shard_flush_ms,
+                        compact_ms = t_cmp.elapsed().as_millis() as u64,
+                        elapsed_ms = t0.elapsed().as_millis() as u64,
+                        "finalized sharded bulk load: flushed shards and compacted UTXO store"
+                    );
                 }
                 Ok(())
             }
             Self::Flat(engine) => {
                 engine.flush()?;
-                info!("finalized flat Robin-Hood UTXO engine");
+                info!(
+                    elapsed_ms = t0.elapsed().as_millis() as u64,
+                    "finalized flat Robin-Hood UTXO engine"
+                );
                 Ok(())
             }
             Self::RevResolved => Ok(()),
@@ -299,6 +314,7 @@ pub(crate) enum WorkItem {
 }
 
 pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
+    let t_run = std::time::Instant::now();
     if (cfg.use_rev_files as u8) + (cfg.sharded_utxo as u8) + (cfg.flat_utxo as u8) > 1 {
         anyhow::bail!("--use-rev-files, --sharded-utxo, and --flat-utxo are mutually exclusive");
     }
@@ -322,6 +338,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
              (nofile, memory, directory writability, lock probe, disk space)"
         );
     } else {
+        let t_pre = std::time::Instant::now();
         crate::preflight::run_parse_preflight(
             &cfg.blocks_dir,
             preflight_utxo,
@@ -331,16 +348,23 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
             cfg.utxo_cache_mb,
             cfg.stream_clickhouse.as_ref().map(|s| &s.loader),
         )?;
+        info!(
+            elapsed_ms = t_pre.elapsed().as_millis() as u64,
+            "preflight checks passed"
+        );
     }
 
     info!(?cfg.blocks_dir, "building chain index");
+    let t_hdr = std::time::Instant::now();
     let header_cache_path = cfg.blocks_dir.join(".bidx-header-cache.bin");
     let (mut index, stats) =
         bidx_parser::build_chain_index_cached(&cfg.blocks_dir, &header_cache_path)?;
+    let header_ms = t_hdr.elapsed().as_millis() as u64;
     info!(
         tip = stats.tip_height,
         orphans = stats.orphans,
         files_scanned = stats.files_scanned,
+        elapsed_ms = header_ms,
         "chain index ready"
     );
 
@@ -597,11 +621,15 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     //    every input & tx fee directly inside Rayon workers with zero RocksDB I/O!
     //  - `--sharded-utxo`: 64-shard parallel UTXO engine (`ShardedUtxoEngine`).
     //  - default: single `UtxoStore` with deferred bulk L0 compaction.
+    let t_utxo_open = std::time::Instant::now();
     let (utxo_backend, rev_height_index, rev_cache) = if cfg.use_rev_files {
         let rev_idx = build_rev_height_index(&cfg.blocks_dir, index.as_ref())
             .context("build rev*.dat height index")?;
         let rcache = ThreadRevCache::new(&cfg.blocks_dir, planned.file_cache_files);
-        info!("using Bitcoin Core rev*.dat undo files for parallel zero-RocksDB spend resolution");
+        info!(
+            elapsed_ms = t_utxo_open.elapsed().as_millis() as u64,
+            "using Bitcoin Core rev*.dat undo files for parallel zero-RocksDB spend resolution"
+        );
         (
             Arc::new(UtxoBackend::RevResolved),
             Some(Arc::new(rev_idx)),
@@ -609,14 +637,24 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         )
     } else if cfg.sharded_utxo {
         let engine = ShardedUtxoEngine::open_planned(&cfg.utxo, &planned)?;
-        info!("using 64-shard parallel UTXO engine");
+        info!(
+            elapsed_ms = t_utxo_open.elapsed().as_millis() as u64,
+            "using 64-shard parallel UTXO engine"
+        );
         (Arc::new(UtxoBackend::Sharded(Arc::new(engine))), None, None)
     } else if cfg.flat_utxo {
         let engine = FlatUtxoEngine::open(&cfg.utxo)?;
-        info!("using 64-shard Robin-Hood mmap flat UTXO engine");
+        info!(
+            elapsed_ms = t_utxo_open.elapsed().as_millis() as u64,
+            "using 64-shard Robin-Hood mmap flat UTXO engine"
+        );
         (Arc::new(UtxoBackend::Flat(Arc::new(engine))), None, None)
     } else {
         let store = UtxoStore::open_planned_bulk(&cfg.utxo, &planned)?;
+        info!(
+            elapsed_ms = t_utxo_open.elapsed().as_millis() as u64,
+            "opened RocksDB bulk UTXO store"
+        );
         (Arc::new(UtxoBackend::Single(Arc::new(store))), None, None)
     };
 
@@ -728,6 +766,12 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     let consumer_done_w = Arc::clone(&consumer_done);
 
     let num_workers = pool.current_num_threads();
+    let worker_wait_nanos = Arc::new(AtomicU64::new(0));
+    let worker_io_nanos = Arc::new(AtomicU64::new(0));
+    let worker_parse_nanos = Arc::new(AtomicU64::new(0));
+    let worker_rev_nanos = Arc::new(AtomicU64::new(0));
+    let worker_send_nanos = Arc::new(AtomicU64::new(0));
+    let t_stream = std::time::Instant::now();
     let first_worker_err: parking_lot::Mutex<Option<anyhow::Error>> = parking_lot::Mutex::new(None);
     let parse_result: Result<()> = pool.install(|| {
         (0..num_workers)
@@ -738,12 +782,18 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                 let rindex = rev_height_index.clone();
                 let tx = tx.clone();
                 let recycle_rx = block_recycle_rx.clone();
+                let mut local_wait_ns = 0u64;
+                let mut local_io_ns = 0u64;
+                let mut local_parse_ns = 0u64;
+                let mut local_rev_ns = 0u64;
+                let mut local_send_ns = 0u64;
                 let r = (|| -> Result<()> {
                     loop {
                         let height = height_cursor.fetch_add(1, Ordering::Relaxed);
                         if height >= end {
                             return Ok(());
                         }
+                        let tw = std::time::Instant::now();
                         wait_for_consumer(
                             height,
                             REORDER_HIGH,
@@ -752,6 +802,8 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                             &watchdog_w,
                             &consumer_done_w,
                         )?;
+                        local_wait_ns += tw.elapsed().as_nanos() as u64;
+
                         let hash = index_for_workers.block_hashes[height as usize];
                         // Skip orphaned (stale / side-chain) blocks before touching
                         // `BlkFile` I/O — `hash` was already computed in the header pass.
@@ -763,7 +815,11 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                             }
                         }
                         let loc = &index_for_workers.by_height[height as usize];
+                        let tio = std::time::Instant::now();
                         let bytes = cache.block_bytes(loc)?;
+                        local_io_ns += tio.elapsed().as_nanos() as u64;
+
+                        let tp = std::time::Instant::now();
                         let mut header_raw = [0u8; 80];
                         header_raw.copy_from_slice(&bytes[..80]);
                         let header = bidx_core::BlockHeader::parse(&header_raw);
@@ -777,17 +833,27 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                         // `tx.send` so an evicted 128 MiB file buffer can be freed
                         // immediately rather than lingering across channel backpressure.
                         drop(bytes);
+                        local_parse_ns += tp.elapsed().as_nanos() as u64;
 
                         // Project 5: When `--use-rev-files` is enabled, resolve all
                         // non-coinbase inputs (`spent_*`) and `fee` directly inside
                         // this Rayon worker using the sibling `revNNNNN.dat` undo record!
                         if let (Some(rc), Some(ridx)) = (&rcache, &rindex) {
+                            let trev = std::time::Instant::now();
                             resolve_block_from_rev(height, &header.prev_hash, &mut block, rc, ridx)?;
+                            local_rev_ns += trev.elapsed().as_nanos() as u64;
                         }
 
+                        let ts = std::time::Instant::now();
                         send_work_item(&tx, WorkItem::Block { height, block }, &watchdog_w)?;
+                        local_send_ns += ts.elapsed().as_nanos() as u64;
                     }
                 })();
+                worker_wait_nanos.fetch_add(local_wait_ns, Ordering::Relaxed);
+                worker_io_nanos.fetch_add(local_io_ns, Ordering::Relaxed);
+                worker_parse_nanos.fetch_add(local_parse_ns, Ordering::Relaxed);
+                worker_rev_nanos.fetch_add(local_rev_ns, Ordering::Relaxed);
+                worker_send_nanos.fetch_add(local_send_ns, Ordering::Relaxed);
                 match r {
                     Ok(()) => Ok(()),
                     Err(e) => {
@@ -829,23 +895,53 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         return Err(err);
     }
 
+    let stream_secs = t_stream.elapsed().as_secs_f64();
+    let parsed_count = parsed.load(Ordering::Relaxed);
+    info!(
+        blocks = parsed_count,
+        workers = num_workers,
+        stream_secs = (stream_secs * 100.0).round() / 100.0,
+        blocks_per_sec = if stream_secs > 0.0 {
+            ((parsed_count as f64 / stream_secs) * 10.0).round() / 10.0
+        } else {
+            0.0
+        },
+        mb_per_sec = if stream_secs > 0.0 {
+            (((total_bytes as f64 / (1024.0 * 1024.0)) / stream_secs) * 10.0).round() / 10.0
+        } else {
+            0.0
+        },
+        worker_io_cpu_ms = worker_io_nanos.load(Ordering::Relaxed) / 1_000_000,
+        worker_parse_cpu_ms = worker_parse_nanos.load(Ordering::Relaxed) / 1_000_000,
+        worker_rev_cpu_ms = worker_rev_nanos.load(Ordering::Relaxed) / 1_000_000,
+        worker_wait_cpu_ms = worker_wait_nanos.load(Ordering::Relaxed) / 1_000_000,
+        worker_send_cpu_ms = worker_send_nanos.load(Ordering::Relaxed) / 1_000_000,
+        "parse and UTXO stream phase complete"
+    );
+
     // Re-enable compaction and compact the UTXO family once, paying the
     // deferred write I/O in a single pass instead of interleaving it with the
     // parse. Runs concurrently with the ClickHouse worker loading the final
     // Parquet part.
     utxo_backend.finalize_and_flush()?;
 
+    let t_ch_wait = std::time::Instant::now();
     let ch_finalize = if let Some(h) = ch_part_handle.take() {
-        Some(
-            h.join()
-                // coverage-exempt: ClickHouse worker only panics on a fatal runtime abort
-                .map_err(|_| anyhow::anyhow!("ClickHouse streaming loader panicked"))??,
-        )
+        let joined = h
+            .join()
+            // coverage-exempt: ClickHouse worker only panics on a fatal runtime abort
+            .map_err(|_| anyhow::anyhow!("ClickHouse streaming loader panicked"))??;
+        info!(
+            wait_ms = t_ch_wait.elapsed().as_millis() as u64,
+            "ClickHouse background part loader drained remaining parts"
+        );
+        Some(joined)
     } else {
         ch_direct_finalize.take()
     };
 
     if let Some((loader, profile)) = ch_finalize {
+        let t_post = std::time::Instant::now();
         // When indexing from genesis with no skipped orphan gaps and a live
         // RocksDB UTXO store (`Single` or flushed `Sharded`), stream `utxo`
         // directly into `utxos_by_address` instead of scanning + collapsing
@@ -853,12 +949,14 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         // `--use-rev-files` (`RevResolved`) is active, ClickHouse computes
         // `utxos_by_address` via SQL collapse automatically.
         let skip_utxos_by_address = if start == 0 && cfg.orphan_blocks.is_none() {
+            let t_exp = std::time::Instant::now();
             match utxo_backend.as_ref() {
                 UtxoBackend::Single(store) => {
                     let live_count = export_live_utxos(store, &loader)
                         .context("export live UTXOs from RocksDB to ClickHouse")?;
                     info!(
                         live_utxos = live_count,
+                        elapsed_ms = t_exp.elapsed().as_millis() as u64,
                         "exported live UTXO snapshot to ClickHouse"
                     );
                     true
@@ -868,6 +966,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                         .context("export live UTXOs from ShardedUtxoEngine to ClickHouse")?;
                     info!(
                         live_utxos = live_count,
+                        elapsed_ms = t_exp.elapsed().as_millis() as u64,
                         "exported live UTXO snapshot to ClickHouse"
                     );
                     true
@@ -877,6 +976,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                         .context("export live UTXOs from FlatUtxoEngine to ClickHouse")?;
                     info!(
                         live_utxos = live_count,
+                        elapsed_ms = t_exp.elapsed().as_millis() as u64,
                         "exported live flat UTXO snapshot to ClickHouse"
                     );
                     true
@@ -903,11 +1003,17 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         info!(
             address_prefix_rows = addr_n,
             scripthash_map_rows = sh_n,
+            post_load_ms = t_post.elapsed().as_millis() as u64,
             "rebuilt address_prefix and scripthash_map in fused binary pass"
         );
     }
 
     progress.finish_with_message("parse complete");
+    info!(
+        total_ms = t_run.elapsed().as_millis() as u64,
+        blocks = parsed_count,
+        "run_parse complete"
+    );
     println!("parsed {} blocks", parsed.load(Ordering::Relaxed));
     println!("missing utxos: {}", missing_utxos.load(Ordering::Relaxed));
     let skipped = orphans_skipped.load(Ordering::Relaxed);
@@ -939,9 +1045,14 @@ fn run_parse_parallel_partitions(
     let last_part = (end - 1) / blocks_per_part;
     let parts: Vec<u32> = (first_part..=last_part).collect();
 
+    let t_rev_idx = std::time::Instant::now();
     let rev_idx = Arc::new(
         build_rev_height_index(&cfg.blocks_dir, index.as_ref())
             .context("build rev*.dat height index")?,
+    );
+    info!(
+        elapsed_ms = t_rev_idx.elapsed().as_millis() as u64,
+        "built rev*.dat height index for parallel partition ingestion"
     );
     let file_cache = ThreadFileCache::with_capacity_and_hints(
         &cfg.blocks_dir,
@@ -1041,6 +1152,10 @@ fn run_parse_parallel_partitions(
 
     let parsed = AtomicU64::new(0);
     let orphans_skipped = AtomicU64::new(0);
+    let part_io_nanos = AtomicU64::new(0);
+    let part_parse_nanos = AtomicU64::new(0);
+    let part_rev_nanos = AtomicU64::new(0);
+    let part_sink_nanos = AtomicU64::new(0);
     let parse_opts = bidx_parser::ParseOptions {
         capture_witness: cfg.capture_witness,
     };
@@ -1051,6 +1166,7 @@ fn run_parse_parallel_partitions(
         .num_threads(cfg.threads.unwrap_or(part_workers))
         .build()?;
 
+    let t_part_stream = std::time::Instant::now();
     let part_res: Result<()> = pool.install(|| {
         parts.par_iter().try_for_each(|&part_id| -> Result<()> {
             let p_start = (part_id * blocks_per_part).max(start);
@@ -1058,6 +1174,10 @@ fn run_parse_parallel_partitions(
             let mut block = FullBlock::default();
             let mut part_bytes = 0u64;
             let mut part_parsed = 0u64;
+            let mut local_io_ns = 0u64;
+            let mut local_parse_ns = 0u64;
+            let mut local_rev_ns = 0u64;
+            let mut local_sink_ns = 0u64;
 
             enum ActivePartSink {
                 Parquet(ParquetSink, Option<Sender<u32>>),
@@ -1108,7 +1228,11 @@ fn run_parse_parallel_partitions(
                 }
 
                 let loc = &index.by_height[h as usize];
+                let tio = std::time::Instant::now();
                 let bytes = file_cache.block_bytes(loc)?;
+                local_io_ns += tio.elapsed().as_nanos() as u64;
+
+                let tp = std::time::Instant::now();
                 let mut header_raw = [0u8; 80];
                 header_raw.copy_from_slice(&bytes[..80]);
                 let header = bidx_core::BlockHeader::parse(&header_raw);
@@ -1117,8 +1241,11 @@ fn run_parse_parallel_partitions(
                 block.block_row.blk_file_id = loc.file_id;
                 block.block_row.blk_data_offset = loc.data_offset();
                 drop(bytes);
+                local_parse_ns += tp.elapsed().as_nanos() as u64;
 
+                let trev = std::time::Instant::now();
                 resolve_block_from_rev(h, &header.prev_hash, &mut block, &rev_cache, &rev_idx)?;
+                local_rev_ns += trev.elapsed().as_nanos() as u64;
 
                 if index.is_last_height_in_file(h, loc.file_id) {
                     file_cache.evict_file(loc.file_id);
@@ -1128,6 +1255,7 @@ fn run_parse_parallel_partitions(
                 part_bytes += block.block_row.size as u64;
                 part_parsed += 1;
 
+                let tsink = std::time::Instant::now();
                 match &mut active_sink {
                     ActivePartSink::Parquet(sink, _) => {
                         sink.push_block_rows(
@@ -1157,9 +1285,11 @@ fn run_parse_parallel_partitions(
                             .context("ClickHouse parallel RowBinary write failed")?;
                     }
                 }
+                local_sink_ns += tsink.elapsed().as_nanos() as u64;
                 let _ = recorder.on_block_applied(h)?;
             }
 
+            let tfin = std::time::Instant::now();
             match active_sink {
                 ActivePartSink::Parquet(sink, part_tx) => {
                     sink.finish()?;
@@ -1175,7 +1305,12 @@ fn run_parse_parallel_partitions(
                         .context("ClickHouse parallel RowBinary finish failed")?;
                 }
             }
+            local_sink_ns += tfin.elapsed().as_nanos() as u64;
 
+            part_io_nanos.fetch_add(local_io_ns, Ordering::Relaxed);
+            part_parse_nanos.fetch_add(local_parse_ns, Ordering::Relaxed);
+            part_rev_nanos.fetch_add(local_rev_ns, Ordering::Relaxed);
+            part_sink_nanos.fetch_add(local_sink_ns, Ordering::Relaxed);
             parsed.fetch_add(part_parsed, Ordering::Relaxed);
             progress.inc(part_bytes);
             Ok(())
@@ -1195,16 +1330,45 @@ fn run_parse_parallel_partitions(
         return Err(root);
     }
 
+    let part_stream_secs = t_part_stream.elapsed().as_secs_f64();
+    let parsed_total = parsed.load(Ordering::Relaxed);
+    info!(
+        blocks = parsed_total,
+        part_workers,
+        stream_secs = (part_stream_secs * 100.0).round() / 100.0,
+        blocks_per_sec = if part_stream_secs > 0.0 {
+            ((parsed_total as f64 / part_stream_secs) * 10.0).round() / 10.0
+        } else {
+            0.0
+        },
+        mb_per_sec = if part_stream_secs > 0.0 {
+            (((total_bytes as f64 / (1024.0 * 1024.0)) / part_stream_secs) * 10.0).round() / 10.0
+        } else {
+            0.0
+        },
+        worker_io_cpu_ms = part_io_nanos.load(Ordering::Relaxed) / 1_000_000,
+        worker_parse_cpu_ms = part_parse_nanos.load(Ordering::Relaxed) / 1_000_000,
+        worker_rev_cpu_ms = part_rev_nanos.load(Ordering::Relaxed) / 1_000_000,
+        worker_sink_cpu_ms = part_sink_nanos.load(Ordering::Relaxed) / 1_000_000,
+        "parallel partition parse phase complete"
+    );
+
+    let t_ch_wait = std::time::Instant::now();
     let ch_finalize = if let Some(h) = ch_part_handle.take() {
-        Some(
-            h.join()
-                .map_err(|_| anyhow::anyhow!("ClickHouse streaming loader panicked"))??,
-        )
+        let joined = h
+            .join()
+            .map_err(|_| anyhow::anyhow!("ClickHouse streaming loader panicked"))??;
+        info!(
+            wait_ms = t_ch_wait.elapsed().as_millis() as u64,
+            "ClickHouse background part loader drained remaining parallel parts"
+        );
+        Some(joined)
     } else {
         ch_direct_finalize.take()
     };
 
     if let Some((loader, profile)) = ch_finalize {
+        let t_post = std::time::Instant::now();
         loader
             .finish_streaming_load_with(bidx_loader::BulkLoadOptions {
                 profile,
@@ -1221,6 +1385,7 @@ fn run_parse_parallel_partitions(
         info!(
             address_prefix_rows = addr_n,
             scripthash_map_rows = sh_n,
+            post_load_ms = t_post.elapsed().as_millis() as u64,
             "rebuilt address_prefix and scripthash_map in fused binary pass"
         );
     }
@@ -2034,8 +2199,19 @@ fn consume_ordered(
     });
 
     let mut window: Vec<(u32, FullBlock)> = Vec::with_capacity(DEFAULT_UTXO_WINDOW_BLOCKS);
+    let t_consumer = std::time::Instant::now();
+    let mut rx_wait_nanos = 0u64;
+    let mut apply_total_nanos = 0u64;
+    let mut sink_send_nanos = 0u64;
+    let mut windows_applied = 0u64;
+    let mut blocks_applied = 0u64;
 
-    'consume: while let Ok(first_item) = rx.recv() {
+    'consume: loop {
+        let t_rx = std::time::Instant::now();
+        let Ok(first_item) = rx.recv() else {
+            break;
+        };
+        rx_wait_nanos += t_rx.elapsed().as_nanos() as u64;
         let mut cur = Some(first_item);
         while let Some(item) = cur.take() {
             match item {
@@ -2087,7 +2263,10 @@ fn consume_ordered(
                 if window.is_empty() && buffer.is_empty() {
                     break;
                 }
-                match rx.recv_timeout(WINDOW_COALESCE_WAIT) {
+                let t_coal = std::time::Instant::now();
+                let coal_res = rx.recv_timeout(WINDOW_COALESCE_WAIT);
+                rx_wait_nanos += t_coal.elapsed().as_nanos() as u64;
+                match coal_res {
                     Ok(WorkItem::Block { height, block }) => {
                         buffer.insert(height, block);
                         reorder_depth.fetch_add(1, Ordering::Relaxed);
@@ -2133,6 +2312,9 @@ fn consume_ordered(
             let t_apply = std::time::Instant::now();
             let stats = utxo_backend.apply_window(&mut window)?;
             let apply_dt = t_apply.elapsed().as_nanos() as u64;
+            apply_total_nanos += apply_dt;
+            windows_applied += 1;
+            blocks_applied += drained_n as u64;
             interval_stats.record_apply(&stats, apply_dt);
             missing_utxos.fetch_add(stats.missing, Ordering::Relaxed);
             if let Some(p) = parsed {
@@ -2140,6 +2322,7 @@ fn consume_ordered(
             }
 
             let mut window_bytes = 0u64;
+            let t_send = std::time::Instant::now();
             for (h, block) in window.drain(..) {
                 window_bytes += block.block_row.size as u64;
                 if sink_tx.send(SinkMsg::Block { block }).is_err() {
@@ -2149,6 +2332,7 @@ fn consume_ordered(
                 next = h + 1;
                 next_height.store(next, Ordering::Relaxed);
             }
+            sink_send_nanos += t_send.elapsed().as_nanos() as u64;
             progress.inc(window_bytes);
             progress.set_message(format!("h={}/{end}", next.saturating_sub(1)));
             let cur_sink_ns = sink_nanos.load(Ordering::Relaxed);
@@ -2164,10 +2348,30 @@ fn consume_ordered(
 
     let _ = sink_tx.send(SinkMsg::Finish);
     drop(sink_tx);
+    let t_sink_drain = std::time::Instant::now();
     let sink_res = sink_handle
         .join()
         // coverage-exempt: sink only returns Err by panicking (not in fixtures)
         .unwrap_or_else(|_| Err(anyhow::anyhow!("sink thread panicked")));
+    let sink_drain_ms = t_sink_drain.elapsed().as_millis() as u64;
+    let avg_win_blocks = if windows_applied > 0 {
+        ((blocks_applied as f64 / windows_applied as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    // coverage-exempt: `tracing::info!` field expressions evaluate only when a subscriber is active.
+    info!(
+        windows = windows_applied,
+        blocks = blocks_applied,
+        avg_window_blocks = avg_win_blocks,
+        consumer_wall_ms = t_consumer.elapsed().as_millis() as u64,
+        rx_wait_ms = rx_wait_nanos / 1_000_000,
+        apply_ms = apply_total_nanos / 1_000_000,
+        sink_backpressure_ms = sink_send_nanos / 1_000_000,
+        sink_bg_cpu_ms = sink_nanos.load(Ordering::Relaxed) / 1_000_000,
+        sink_final_drain_ms = sink_drain_ms,
+        "ordered consumer finished"
+    );
 
     if next < end {
         sink_res?;

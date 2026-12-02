@@ -92,6 +92,7 @@ pub fn reconcile_startup_state(
     loader: &ChLoader,
     utxo_path: &Path,
 ) -> Result<Option<u32>> {
+    let t0 = Instant::now();
     let utxo_tip = if utxo_path.exists() && utxo_path.join("CURRENT").exists() {
         let store = UtxoStore::open_live(utxo_path).context("open UTXO store for reconciliation")?;
         store.tip()?
@@ -106,7 +107,7 @@ pub fn reconcile_startup_state(
         .max_any_base_height()
         .context("query ClickHouse max base height")?;
 
-    match (utxo_tip, ch_watermark, ch_max_base) {
+    let res = match (utxo_tip, ch_watermark, ch_max_base) {
         (None, _, Some(max_h)) => {
             warn!(
                 max_ch_height = max_h,
@@ -160,7 +161,15 @@ pub fn reconcile_startup_state(
             }
             Ok(Some(target_height))
         }
+    };
+    if let Ok(ref resumed) = res {
+        info!(
+            resumed_height = ?resumed,
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "startup state reconciliation complete"
+        );
     }
+    res
 }
 
 /// Convert a wire-order 80-byte raw block header (reconstructed from `BlockRow`)
@@ -311,12 +320,16 @@ where
     // Step 2: Check whether on-disk `blk*.dat` files exist and are far enough
     // ahead to warrant running the parallel bulk `DirectRowBinary` ingest pass.
     if cfg.blocks_dir.is_dir() {
-        if let Ok((chain_idx, _)) = bidx_parser::build_chain_index(&cfg.blocks_dir) {
+        let header_cache_path = cfg.blocks_dir.join(".bidx-header-cache.bin");
+        if let Ok((chain_idx, _)) =
+            bidx_parser::build_chain_index_cached(&cfg.blocks_dir, &header_cache_path)
+        {
             if let Some(disk_tip) = chain_idx.tip_height() {
                 let next_start = resumed_height.map(|h| h + 1).unwrap_or(0);
                 if disk_tip >= next_start
                     && (next_start == 0 || disk_tip - next_start >= BULK_HANDOFF_THRESHOLD)
                 {
+                    let t_bulk = Instant::now();
                     info!(
                         start = next_start,
                         disk_tip,
@@ -359,6 +372,12 @@ where
                     if let Some(tip) = store.tip()? {
                         loader.record_sync_watermark(tip.height, tip.hash.as_bytes())?;
                     }
+                    info!(
+                        start = next_start,
+                        disk_tip,
+                        elapsed_ms = t_bulk.elapsed().as_millis() as u64,
+                        "bulk sync phase complete; handing off to live daemon"
+                    );
                 }
             }
         }
@@ -403,7 +422,12 @@ where
         .headers
         .clone()
         .unwrap_or_else(|| Arc::new(bidx_serve::headers_table::DenseHeaderTable::new()));
+    let t_hdr_sync = Instant::now();
     let _ = headers_table.sync_from_store(&base_svc.store);
+    info!(
+        elapsed_ms = t_hdr_sync.elapsed().as_millis() as u64,
+        "synced in-memory DenseHeaderTable from ClickHouse"
+    );
     let txid_cache = base_svc
         .txid_cache
         .clone()
@@ -821,6 +845,7 @@ fn persist_applied_block(
     touched_scripthashes: &mut rustc_hash::FxHashSet<[u8; 32]>,
     latest_tip_hdr: &mut Option<(u32, String)>,
 ) -> Result<()> {
+    let t_encode = Instant::now();
     ch_writer.write_block(&b.block_row);
     for tx in &b.txs {
         ch_writer.write_tx(tx);
@@ -841,9 +866,17 @@ fn persist_applied_block(
     for w in &b.witnesses {
         ch_writer.write_witness(w);
     }
-    ch_writer.flush()?;
-    loader.record_sync_watermark(height, hash.as_bytes())?;
+    let encode_us = t_encode.elapsed().as_micros() as u64;
 
+    let t_flush = Instant::now();
+    ch_writer.flush()?;
+    let ch_flush_ms = t_flush.elapsed().as_millis() as u64;
+
+    let t_wm = Instant::now();
+    loader.record_sync_watermark(height, hash.as_bytes())?;
+    let watermark_ms = t_wm.elapsed().as_millis() as u64;
+
+    let t_mp = Instant::now();
     let confirmed_txids: Vec<[u8; 32]> = b.txs.iter().map(|t| t.txid).collect();
     if let Some(ht) = &service.headers {
         ht.push_core_block_row(&b.block_row);
@@ -857,6 +890,20 @@ fn persist_applied_block(
         touched_scripthashes.insert(sh);
     }
     *latest_tip_hdr = Some((height, block_row_header_hex(&b.block_row)));
+    let mempool_evict_us = t_mp.elapsed().as_micros() as u64;
+
+    // coverage-exempt: `tracing::debug!` field expressions evaluate only when debug logging is active.
+    tracing::debug!(
+        height,
+        txs = b.txs.len(),
+        inputs = b.inputs.len(),
+        outputs = b.outputs.len(),
+        encode_us,
+        ch_flush_ms,
+        watermark_ms,
+        mempool_evict_us,
+        "persisted live block to ClickHouse"
+    );
     Ok(())
 }
 
@@ -866,6 +913,7 @@ fn finalize_block_notifications(
     latest_tip_hdr: Option<(u32, String)>,
     touched_scripthashes: &rustc_hash::FxHashSet<[u8; 32]>,
 ) {
+    let t0 = Instant::now();
     service.invalidate_cache_all();
     service.refresh_health();
     if let Some((h, hdr_hex)) = latest_tip_hdr {
@@ -874,6 +922,12 @@ fn finalize_block_notifications(
     if !touched_scripthashes.is_empty() {
         broker.notify_scripthashes(service, touched_scripthashes.iter());
     }
+    // coverage-exempt: `tracing::debug!` field expressions evaluate only when debug logging is active.
+    tracing::debug!(
+        touched_scripthashes = touched_scripthashes.len(),
+        notify_ms = t0.elapsed().as_millis() as u64,
+        "finalized block cache invalidation and Electrum notifications"
+    );
 }
 
 fn notify_mempool_update(
@@ -902,7 +956,10 @@ fn catch_up_blocks_and_notify(
     broker: &SubscriptionBroker,
     network: Network,
 ) -> Result<()> {
+    let t_total = Instant::now();
     let mut block_mutated = false;
+    let mut applied_count = 0u32;
+    let mut disconnected_count = 0u32;
     let mut latest_tip_hdr: Option<(u32, String)> = None;
     let mut touched_scripthashes: rustc_hash::FxHashSet<[u8; 32]> =
         rustc_hash::FxHashSet::default();
@@ -915,6 +972,7 @@ fn catch_up_blocks_and_notify(
         match event {
             TrackerEvent::Applied { height, hash } => {
                 block_mutated = true;
+                applied_count += 1;
                 if let Some(b) = block {
                     if let Err(e) = persist_applied_block(
                         height,
@@ -935,6 +993,7 @@ fn catch_up_blocks_and_notify(
             }
             TrackerEvent::Disconnected { height, .. } => {
                 block_mutated = true;
+                disconnected_count += 1;
                 seen_addresses.clear();
                 if let Some(ht) = &service.headers {
                     ht.retract_from(height);
@@ -955,7 +1014,16 @@ fn catch_up_blocks_and_notify(
     }
 
     if block_mutated {
-        finalize_block_notifications(service, broker, latest_tip_hdr, &touched_scripthashes);
+        finalize_block_notifications(service, broker, latest_tip_hdr.clone(), &touched_scripthashes);
+        // coverage-exempt: `tracing::info!` field expressions evaluate only when a subscriber is active.
+        info!(
+            applied = applied_count,
+            disconnected = disconnected_count,
+            tip_height = latest_tip_hdr.as_ref().map(|(h, _)| *h),
+            touched_scripthashes = touched_scripthashes.len(),
+            elapsed_ms = t_total.elapsed().as_millis() as u64,
+            "live catch-up cycle applied blocks"
+        );
     }
     Ok(())
 }
@@ -968,8 +1036,24 @@ fn sync_mempool_and_notify(
     broker: &SubscriptionBroker,
     network: Network,
 ) -> Result<()> {
+    let t_sync = Instant::now();
     let upd = mempool.sync_with_node(node, utxo)?;
+    let sync_ms = t_sync.elapsed().as_millis() as u64;
+    let added = upd.added_txids.len();
+    let removed = upd.removed_txids.len();
+    let t_notif = Instant::now();
     notify_mempool_update(upd, service, broker, network);
+    if added > 0 || removed > 0 {
+        // coverage-exempt: `tracing::debug!` field expressions evaluate only when debug logging is active.
+        tracing::debug!(
+            added,
+            removed,
+            mempool_txs = mempool.len(),
+            sync_ms,
+            notify_ms = t_notif.elapsed().as_millis() as u64,
+            "mempool sync cycle updated state"
+        );
+    }
     Ok(())
 }
 

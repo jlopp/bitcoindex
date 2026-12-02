@@ -266,6 +266,7 @@ fn endpoint_url(scheme: &str, host: &str, default_port: u16) -> String {
 
 impl Transport for ChHttpTransport {
     fn query(&self, sql: &str) -> Result<String, StoreError> {
+        let t0 = Instant::now();
         let resp = self.execute_with_failover(sql, "FORMAT JSON")?;
         let (status, bytes) = Self::decode_response_bytes(resp)?;
         let body = String::from_utf8(bytes)
@@ -273,15 +274,26 @@ impl Transport for ChHttpTransport {
         if !(200..300).contains(&status) {
             return Err(StoreError::Transport(format!("HTTP {status}: {body}")));
         }
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        // coverage-exempt — slow-query diagnostic logging triggers only when ClickHouse latency >= 250ms
+        if elapsed_ms >= 250 {
+            tracing::debug!(elapsed_ms, bytes = body.len(), sql, "slow ClickHouse JSON read query");
+        }
         Ok(body)
     }
 
     fn query_row_binary(&self, sql: &str) -> Result<Vec<u8>, StoreError> {
+        let t0 = Instant::now();
         let resp = self.execute_with_failover(sql, "FORMAT RowBinary")?;
         let (status, bytes) = Self::decode_response_bytes(resp)?;
         if !(200..300).contains(&status) {
             let msg = String::from_utf8_lossy(&bytes);
             return Err(StoreError::Transport(format!("HTTP {status}: {msg}")));
+        }
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        // coverage-exempt — slow-query diagnostic logging triggers only when ClickHouse latency >= 250ms
+        if elapsed_ms >= 250 {
+            tracing::debug!(elapsed_ms, bytes = bytes.len(), sql, "slow ClickHouse RowBinary read query");
         }
         Ok(bytes)
     }
@@ -515,23 +527,43 @@ impl AsyncChHttpTransport {
     /// Execute `sql FORMAT JSON` asynchronously, coalescing identical concurrent queries
     /// through [`AsyncSingleflight`] and racing hedged replicas.
     pub async fn query_async(&self, sql: &str) -> Result<String, StoreError> {
-        self.sf_json
+        let t0 = Instant::now();
+        let res = self
+            .sf_json
             .execute(sql.to_string(), || async {
                 let bytes = self.execute_hedged(sql, "FORMAT JSON").await?;
                 String::from_utf8(bytes)
                     .map_err(|e| StoreError::Transport(format!("invalid UTF-8 JSON: {e}")))
             })
-            .await
+            .await;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        // coverage-exempt — slow-query diagnostic logging triggers only when ClickHouse latency >= 250ms
+        if let Ok(ref body) = res {
+            if elapsed_ms >= 250 {
+                tracing::debug!(elapsed_ms, bytes = body.len(), sql, "slow async ClickHouse JSON query");
+            }
+        }
+        res
     }
 
     /// Execute `sql FORMAT RowBinary` asynchronously, coalescing identical concurrent queries
     /// through [`AsyncSingleflight`] and racing hedged replicas with Zstd decompression.
     pub async fn query_row_binary_async(&self, sql: &str) -> Result<Vec<u8>, StoreError> {
-        self.sf_bin
+        let t0 = Instant::now();
+        let res = self
+            .sf_bin
             .execute(sql.to_string(), || async {
                 self.execute_hedged(sql, "FORMAT RowBinary").await
             })
-            .await
+            .await;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        // coverage-exempt — slow-query diagnostic logging triggers only when ClickHouse latency >= 250ms
+        if let Ok(ref bytes) = res {
+            if elapsed_ms >= 250 {
+                tracing::debug!(elapsed_ms, bytes = bytes.len(), sql, "slow async ClickHouse RowBinary query");
+            }
+        }
+        res
     }
 }
 

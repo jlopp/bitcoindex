@@ -10,6 +10,7 @@ use bidx_core::{BlockLocation, ChainIndex, Hash32};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::path::Path;
+use std::time::Instant;
 use tracing::info;
 
 #[derive(Debug, Default)]
@@ -131,6 +132,7 @@ fn resolve_cum(
 /// Tie-breaking follows cumulative work, not chain length, so headers on
 /// stale branches (post-BIP30 fixed duplicates etc.) are handled correctly.
 pub fn build_chain_index(blocks_dir: &Path) -> Result<(ChainIndex, ChainBuildStats), BlkError> {
+    let t_total = Instant::now();
     let files = discover_blk_files(blocks_dir)?;
     let xor_key = read_xor_key_from_dir(blocks_dir);
     info!(
@@ -143,10 +145,13 @@ pub fn build_chain_index(blocks_dir: &Path) -> Result<(ChainIndex, ChainBuildSta
     // `collect` into a `Vec` preserves input order, and `discover_blk_files`
     // returns files sorted by id, so the merge sees records in deterministic
     // file-id order and preserves first-seen-wins on duplicate block hashes.
+    let t_scan = Instant::now();
     let scanned: Vec<(u32, Vec<(Hash32, HeaderEntry)>, usize, u64)> = files
         .par_iter()
         .map(|(file_id, path)| scan_file(path, *file_id, xor_key))
         .collect::<Result<Vec<_>, BlkError>>()?;
+    let scan_ms = t_scan.elapsed().as_millis() as u64;
+    let t_assemble = Instant::now();
 
     let max_file_id = scanned
         .last()
@@ -287,11 +292,9 @@ pub fn build_chain_index(blocks_dir: &Path) -> Result<(ChainIndex, ChainBuildSta
     stats.orphans = headers.len().saturating_sub(chain.len());
     stats.tip_height = chain.len() as u32 - 1;
     stats.tip_hash = tip_hash;
-    info!(
-        height = stats.tip_height,
-        orphans = stats.orphans,
-        "header pass complete"
-    );
+    let assemble_ms = t_assemble.elapsed().as_millis() as u64;
+    let total_ms = t_total.elapsed().as_millis() as u64;
+    info!(height = stats.tip_height, orphans = stats.orphans, scan_ms, assemble_ms, total_ms, "header pass complete");
 
     Ok((
         ChainIndex {
@@ -509,11 +512,14 @@ pub fn build_chain_index_cached(
     blocks_dir: &Path,
     cache_path: &Path,
 ) -> Result<(ChainIndex, ChainBuildStats), BlkError> {
+    let t_total = Instant::now();
     let files = discover_blk_files(blocks_dir)?;
     let xor_key = read_xor_key_from_dir(blocks_dir);
     let max_file_id = files.last().map(|(fid, _)| *fid as usize).unwrap_or(0);
 
+    let t_cache_read = Instant::now();
     if let Some((mut cached_ends, mut cached_records)) = read_header_cache(cache_path) {
+        let cache_read_ms = t_cache_read.elapsed().as_millis() as u64;
         // Verify no previously indexed file shrunk below its cached `data_end`.
         let mut valid_prefix = true;
         for &(fid, ref path) in &files {
@@ -532,6 +538,7 @@ pub fn build_chain_index_cached(
             if cached_ends.len() <= max_file_id {
                 cached_ends.resize(max_file_id + 1, 0);
             }
+            let t_delta = Instant::now();
             let mut delta_scanned = 0usize;
             let mut scan_ok = true;
             let mut new_records: Vec<CachedHeaderRecord> = Vec::new();
@@ -562,8 +569,11 @@ pub fn build_chain_index_cached(
                     }
                 }
             }
+            let delta_scan_ms = t_delta.elapsed().as_millis() as u64;
 
             if scan_ok {
+                let t_assemble = Instant::now();
+                let new_rec_count = new_records.len();
                 let dirty = !new_records.is_empty();
                 cached_records.extend(new_records);
                 let total_records = cached_records.len();
@@ -583,20 +593,26 @@ pub fn build_chain_index_cached(
                     total_records,
                     delta_scanned,
                 )?;
+                let assemble_ms = t_assemble.elapsed().as_millis() as u64;
                 if dirty {
                     let _ = write_header_cache(cache_path, &cached_ends, &cached_records);
                 }
+                let total_ms = t_total.elapsed().as_millis() as u64;
+                info!(cached = true, cache_read_ms, delta_scan_ms, assemble_ms, total_ms, delta_files = delta_scanned, new_records = new_rec_count, total_records, tip = res.1.tip_height, "header cache hit");
                 return Ok(res);
             }
         }
     }
 
     // Cold or invalidated cache: full parallel scan + persist cache.
+    let t_scan = Instant::now();
     let scanned: Vec<(u32, Vec<(Hash32, HeaderEntry)>, usize, u64)> = files
         .par_iter()
         .map(|(file_id, path)| scan_file(path, *file_id, xor_key))
         .collect::<Result<Vec<_>, BlkError>>()?;
+    let scan_ms = t_scan.elapsed().as_millis() as u64;
 
+    let t_assemble = Instant::now();
     let mut file_data_end = vec![0u64; max_file_id + 1];
     let mut all_cached_records: Vec<CachedHeaderRecord> = Vec::new();
     let mut headers: FxHashMap<Hash32, HeaderEntry> = FxHashMap::default();
@@ -625,7 +641,12 @@ pub fn build_chain_index_cached(
         total_records,
         files_scanned,
     )?;
+    let assemble_ms = t_assemble.elapsed().as_millis() as u64;
+    let t_write = Instant::now();
     let _ = write_header_cache(cache_path, &file_data_end, &all_cached_records);
+    let cache_write_ms = t_write.elapsed().as_millis() as u64;
+    let total_ms = t_total.elapsed().as_millis() as u64;
+    info!(cached = false, scan_ms, assemble_ms, cache_write_ms, total_ms, files_scanned, total_records, tip = res.1.tip_height, "header cache cold scan complete");
     Ok(res)
 }
 
