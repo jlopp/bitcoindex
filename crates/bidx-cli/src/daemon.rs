@@ -41,6 +41,10 @@ use bidx_live::{
     TrackerEvent, ZmqConfig, ZmqEnvelope, ZmqEvent, ZmqSubscriber,
 };
 use bidx_loader::{live_insert::LiveChWriter, schema::IndexProfile, ChConfig, ChLoader};
+use bidx_parser::{
+    apply_rev_undo_to_block, build_rev_height_index, parse_block_full_into,
+    read_xor_key_from_dir, BlkFile, RevFile,
+};
 use bidx_serve::config::Config as ServeConfig;
 use bidx_serve::electrum_server::{spawn_electrum_listeners, SubscriptionBroker};
 use bidx_serve::server::{serve_until, ServerOptions};
@@ -55,6 +59,203 @@ use tracing::{info, warn};
 /// Minimum gap between stored UTXO tip and on-disk `blk*.dat` tip that triggers
 /// the parallel `DirectRowBinary` bulk pipeline before switching to live RPC mode.
 pub const BULK_HANDOFF_THRESHOLD: u32 = 64;
+
+/// Snapshot-assisted live UTXO handoff for parallel rev-file bulk ingest.
+///
+/// The snapshot must be based on a block in our local canonical index. We
+/// import it into the live-mode store, then replay the local canonical suffix
+/// `[base_height + 1, disk_tip]` with undo logging enabled. This preserves the
+/// same final UTXO state and undo records as a normal live/apply path.
+fn bootstrap_live_utxo_from_snapshot(
+    node: &NodeClient,
+    blocks_dir: &Path,
+    utxo_dir: &Path,
+    network: Network,
+    chain: &bidx_core::ChainIndex,
+    disk_tip: u32,
+) -> Result<bool> {
+    let t0 = Instant::now();
+    // Never merge a snapshot into a pre-existing store. `reconcile_startup_state`
+    // treats a valid CURRENT as authoritative; if it exists the daemon would
+    // not be starting from genesis anyway. A stale directory without CURRENT
+    // is safe to replace.
+    if utxo_dir.join("CURRENT").exists() {
+        warn!("UTXO store already exists; skipping snapshot handoff");
+        return Ok(false);
+    }
+    let parent = utxo_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)
+        .with_context(|| format!("create snapshot staging dir {}", parent.display()))?;
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let snapshot_path = parent.join(format!(".bidx-utxo-snapshot-{nonce}.dat"));
+    let staging_dir = parent.join(format!(".bidx-utxo-stage-{nonce}"));
+    let _ = std::fs::remove_file(&snapshot_path);
+    let _ = std::fs::remove_dir_all(&staging_dir);
+
+    let result = (|| -> Result<bool> {
+        let meta = node
+            .dump_tx_outset(&snapshot_path)
+            .context("Bitcoin Core dumptxoutset failed")?;
+        let base_hash = bidx_core::Hash32::from_hex(&meta.base_hash)
+            .map_err(|e| anyhow::anyhow!("snapshot base_hash is invalid hex: {e}"))?;
+        let Some(&base_height) = chain.hash_to_height.get(&base_hash) else {
+            warn!(
+                base_hash = %meta.base_hash,
+                "UTXO snapshot base is not in local blk chain; falling back to sharded UTXO build"
+            );
+            return Ok(false);
+        };
+        if base_height > disk_tip {
+            warn!(
+                base_height,
+                disk_tip, "UTXO snapshot is ahead of local blk tip; falling back"
+            );
+            return Ok(false);
+        }
+        // A snapshot at/near genesis would make the serial tail replay as
+        // expensive as the path we are trying to avoid.
+        if disk_tip.saturating_sub(base_height) > 10_000 {
+            warn!(
+                base_height,
+                disk_tip, "UTXO snapshot tail is too long; falling back"
+            );
+            return Ok(false);
+        }
+
+        std::fs::create_dir_all(&staging_dir)
+            .with_context(|| format!("create staging UTXO dir {}", staging_dir.display()))?;
+        let store =
+            UtxoStore::open_live(&staging_dir).context("open staging UTXO store for snapshot")?;
+        let stats = bidx_store::load_snapshot_into_utxo_store(
+            &snapshot_path,
+            &store,
+            Some(network.magic_bytes()),
+            |h| {
+                chain
+                    .hash_to_height
+                    .get(h)
+                    .copied()
+                    .ok_or_else(|| "snapshot base hash not in local chain".to_string())
+            },
+        )
+        .context("import UTXO snapshot into live store")?;
+
+        // Replay only the canonical suffix after the snapshot base. This keeps
+        // undo records available for reorg handling while avoiding a full
+        // chain replay through RocksDB.
+        let xor_key = read_xor_key_from_dir(blocks_dir);
+        let mut blk_cache: std::collections::HashMap<u32, BlkFile> = Default::default();
+        let mut rev_cache: std::collections::HashMap<u32, RevFile> = Default::default();
+        let rev_idx = build_rev_height_index(blocks_dir, chain)
+            .context("build rev index for snapshot tail replay")?;
+        let mut block = bidx_parser::FullBlock::default();
+        for h in (base_height + 1)..=disk_tip {
+            let loc = chain
+                .by_height
+                .get(h as usize)
+                .with_context(|| format!("missing local block location at height {h}"))?;
+            let blk = match blk_cache.entry(loc.file_id) {
+                std::collections::hash_map::Entry::Vacant(v) => v.insert(BlkFile::open_with_key(
+                    &blocks_dir.join(format!("blk{:05}.dat", loc.file_id)),
+                    loc.file_id,
+                    xor_key,
+                )?),
+                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            };
+            let payload = blk.block_bytes(loc)?;
+            let header = bidx_core::BlockHeader::parse(
+                payload[..80]
+                    .try_into()
+                    .context("short block header during snapshot tail replay")?,
+            );
+            let hash = chain.block_hashes[h as usize];
+            block.clear_keep_capacity();
+            parse_block_full_into(
+                payload,
+                h,
+                hash,
+                &header,
+                bidx_parser::ParseOptions::default(),
+                &mut block,
+            )?;
+            let rev_loc = rev_idx
+                .get(h as usize)
+                .and_then(|x| *x)
+                .with_context(|| format!("missing rev undo record for tail replay height {h}"))?;
+            let rev = match rev_cache.entry(rev_loc.file_id) {
+                std::collections::hash_map::Entry::Vacant(v) => v.insert(RevFile::open_with_key(
+                    &blocks_dir.join(format!("rev{:05}.dat", rev_loc.file_id)),
+                    rev_loc.file_id,
+                    xor_key,
+                )?),
+                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            };
+            let (undo_bytes, checksum) = rev.undo_slice(&rev_loc)?;
+            if !RevFile::verify_checksum(&header.prev_hash, undo_bytes, &checksum) {
+                anyhow::bail!("rev checksum mismatch at tail replay height {h}");
+            }
+            apply_rev_undo_to_block(&mut block, undo_bytes)
+                .with_context(|| format!("apply rev undo during tail replay at height {h}"))?;
+            store
+                .apply_block_in_place(
+                    h,
+                    &mut block.block_row,
+                    &mut block.txs,
+                    &mut block.inputs,
+                    &block.outputs,
+                )
+                .with_context(|| format!("replay block {h} into snapshot UTXO store"))?;
+            store
+                .set_tip(&bidx_store::TipState { height: h, hash })
+                .with_context(|| format!("set snapshot replay tip {h}"))?;
+        }
+        store.flush()?;
+        drop(store);
+        info!(
+            base_height = stats.base_height,
+            disk_tip,
+            tail_blocks = disk_tip.saturating_sub(base_height),
+            coins = stats.coins_imported,
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "snapshot-assisted UTXO handoff ready"
+        );
+        Ok(true)
+    })();
+
+    let _ = std::fs::remove_file(&snapshot_path);
+    match result {
+        Ok(true) => {
+            if utxo_dir.exists() {
+                let _ = std::fs::remove_dir_all(utxo_dir);
+            }
+            if let Err(e) = std::fs::rename(&staging_dir, utxo_dir) {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(e).with_context(|| {
+                    format!(
+                        "move staged UTXO store {} -> {}",
+                        staging_dir.display(),
+                        utxo_dir.display()
+                    )
+                });
+            }
+            Ok(true)
+        }
+        other => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            other
+        }
+    }
+}
 
 /// Configuration for the unified `bidx run` daemon.
 pub struct DaemonConfig {
@@ -335,6 +536,48 @@ where
                         disk_tip,
                         "running parallel DirectRowBinary bulk sync before live handoff"
                     );
+                    // Fast path: if local rev files are complete and Core can
+                    // provide a snapshot aligned to this blk chain, use the
+                    // parallel rev-file partitioned ingest for ClickHouse while
+                    // bootstrapping the live UTXO store from the snapshot. Any
+                    // snapshot/coverage mismatch falls back to the established
+                    // sharded-UTXO path, which remains the correctness baseline.
+                    let use_rev = match build_rev_height_index(&cfg.blocks_dir, &chain_idx) {
+                        Ok(rev_idx)
+                            if rev_idx.len() == chain_idx.by_height.len()
+                                && rev_idx
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(h, r)| h == 0 || r.is_some()) =>
+                        {
+                            true
+                        }
+                        Ok(_) => {
+                            info!("rev*.dat coverage incomplete; using sharded UTXO bulk path");
+                            false
+                        }
+                        Err(e) => {
+                            warn!("rev*.dat index unavailable ({e}); using sharded UTXO bulk path");
+                            false
+                        }
+                    };
+                    let mut used_rev = false;
+                    if use_rev && next_start == 0 {
+                        match bootstrap_live_utxo_from_snapshot(
+                            &make_node(&cfg.rpc)?,
+                            &cfg.blocks_dir,
+                            &cfg.utxo_dir,
+                            cfg.network,
+                            &chain_idx,
+                            disk_tip,
+                        ) {
+                            Ok(true) => used_rev = true,
+                            Ok(false) => {}
+                            Err(e) => warn!(
+                                "snapshot-assisted rev-file handoff unavailable ({e:#}); using sharded UTXO bulk path"
+                            ),
+                        }
+                    }
                     let parse_cfg = ParseConfig {
                         blocks_dir: cfg.blocks_dir.clone(),
                         out: PathBuf::new(),
@@ -360,10 +603,11 @@ where
                             mode: StreamChMode::DirectRowBinary,
                             profile: cfg.index_profile,
                         }),
-                        use_rev_files: false,
-                        sharded_utxo: true,
+                        use_rev_files: used_rev,
+                        sharded_utxo: !used_rev,
                         flat_utxo: false,
                         partition_workers: None,
+                        prebuilt_utxo_export: used_rev.then(|| cfg.utxo_dir.clone()),
                     };
                     run_parse(parse_cfg).context("bulk parse phase failed")?;
 
@@ -371,6 +615,10 @@ where
                     let store = UtxoStore::open_live(&cfg.utxo_dir)?;
                     if let Some(tip) = store.tip()? {
                         loader.record_sync_watermark(tip.height, tip.hash.as_bytes())?;
+                    } else if !used_rev {
+                        return Err(anyhow::anyhow!(
+                            "bulk UTXO store has no tip after sharded ingest"
+                        ));
                     }
                     info!(
                         start = next_start,
@@ -2195,4 +2443,136 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn snapshot_bootstrap_replays_tail_and_produces_live_utxo_store() {
+        let dir = temp_dir("snapshot-bootstrap");
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+        let utxo_dir = dir.join("utxo");
+
+        let mut spk = vec![0x00, 0x14];
+        spk.extend_from_slice(&[0x42u8; 20]);
+        let (b0_raw, b0_hash) = build_raw_block(Hash32::ZERO, 0, &spk);
+        let (b1_raw, b1_hash) = build_raw_block(b0_hash, 1, &spk);
+        let (b2_raw, b2_hash) = build_raw_block(b1_hash, 2, &spk);
+        let mut blk = Vec::new();
+        for raw in [&b0_raw, &b1_raw, &b2_raw] {
+            blk.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+            blk.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            blk.extend_from_slice(raw);
+        }
+        std::fs::write(blocks_dir.join("blk00000.dat"), &blk).unwrap();
+        let magic = u32::from_le_bytes(Network::Mainnet.magic_bytes());
+        let mut rev = Vec::new();
+        bidx_parser::encode_rev_record(magic, &b0_hash, &[], &mut rev);
+        bidx_parser::encode_rev_record(magic, &b1_hash, &[], &mut rev);
+        std::fs::write(blocks_dir.join("rev00000.dat"), &rev).unwrap();
+
+        let (chain, _) = bidx_parser::build_chain_index(&blocks_dir).unwrap();
+        assert_eq!(chain.tip_height(), Some(2));
+
+        // Snapshot at height 0 with the genesis coinbase output. Tail replay
+        // must add heights 1 and 2 and leave three live coinbase outputs.
+        let genesis_txid = bidx_core::dsha256(&b0_raw[81..]);
+        let snapshot_bytes = bidx_store::encode_snapshot_v2(
+            Network::Mainnet.magic_bytes(),
+            &b0_hash,
+            &[(
+                *genesis_txid.as_bytes(),
+                vec![(0, 0, true, 5_000_000_000, spk.clone())],
+            )],
+        );
+        #[derive(Clone)]
+        struct SnapshotNode {
+            snapshot_bytes: Vec<u8>,
+            base_hash: Hash32,
+            fail: bool,
+        }
+        impl RpcTransport for SnapshotNode {
+            fn roundtrip(&self, body: &Value) -> Result<Value, bidx_live::RpcError> {
+                assert_eq!(body["method"], "dumptxoutset");
+                if self.fail {
+                    return Ok(json!({
+                        "result": null,
+                        "error": {"code": -1, "message": "no snapshot"}
+                    }));
+                }
+                let path = body["params"][0].as_str().unwrap();
+                std::fs::write(path, &self.snapshot_bytes).unwrap();
+                Ok(json!({
+                    "result": {
+                        "coins_written": 1,
+                        "base_hash": self.base_hash.to_hex(),
+                        "base_height": 0,
+                        "path": path,
+                        "txoutset_hash": "00".repeat(32)
+                    },
+                    "error": null
+                }))
+            }
+        }
+        let node = NodeClient::with_transport(Box::new(SnapshotNode {
+            snapshot_bytes: snapshot_bytes.clone(),
+            base_hash: b0_hash,
+            fail: false,
+        }));
+        assert!(bootstrap_live_utxo_from_snapshot(
+            &node,
+            &blocks_dir,
+            &utxo_dir,
+            Network::Mainnet,
+            &chain,
+            2,
+        )
+        .unwrap());
+        let store = UtxoStore::open_live(&utxo_dir).unwrap();
+        assert_eq!(store.tip().unwrap().unwrap().height, 2);
+        assert_eq!(store.tip().unwrap().unwrap().hash, b2_hash);
+        assert_eq!(
+            store
+                .for_each_live_utxo(|_, _, _| Ok::<(), bidx_store::UtxoError>(()))
+                .unwrap(),
+            3
+        );
+        drop(store);
+
+        // Unknown snapshot base -> clean fallback (false), staging removed.
+        let unknown_dir = dir.join("utxo-unknown");
+        let unknown = NodeClient::with_transport(Box::new(SnapshotNode {
+            snapshot_bytes: snapshot_bytes.clone(),
+            base_hash: Hash32([0xAB; 32]),
+            fail: false,
+        }));
+        assert!(!bootstrap_live_utxo_from_snapshot(
+            &unknown,
+            &blocks_dir,
+            &unknown_dir,
+            Network::Mainnet,
+            &chain,
+            2,
+        )
+        .unwrap());
+        assert!(!unknown_dir.join("CURRENT").exists());
+
+        // RPC failure -> error so the daemon can log and fall back.
+        let fail_dir = dir.join("utxo-fail");
+        let fail = NodeClient::with_transport(Box::new(SnapshotNode {
+            snapshot_bytes,
+            base_hash: b0_hash,
+            fail: true,
+        }));
+        assert!(bootstrap_live_utxo_from_snapshot(
+            &fail,
+            &blocks_dir,
+            &fail_dir,
+            Network::Mainnet,
+            &chain,
+            2,
+        )
+        .is_err());
+        assert!(!fail_dir.join("CURRENT").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

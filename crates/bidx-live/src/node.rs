@@ -5,7 +5,7 @@
 
 use bidx_core::Hash32;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -41,6 +41,17 @@ pub struct BlockHeaderInfo {
     pub previous: Option<String>,
     #[serde(rename = "nextblockhash")]
     pub next: Option<String>,
+}
+
+/// Result of Bitcoin Core's `dumptxoutset` RPC.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct DumpTxOutSetResult {
+    pub coins_written: u64,
+    pub base_hash: String,
+    pub base_height: u32,
+    pub path: String,
+    #[serde(default)]
+    pub txoutset_hash: Option<String>,
 }
 
 /// Entry in `getchaintips` response.
@@ -242,6 +253,16 @@ impl NodeClient {
         parsed
             .result
             .ok_or_else(|| RpcError::BadResponse(format!("{method}: null result")))
+    }
+
+    /// Write a Bitcoin Core `dumptxoutset` v2 snapshot to `path`.
+    ///
+    /// `path` must not already exist; Core rejects overwriting a snapshot.
+    pub fn dump_tx_outset(&self, path: &Path) -> Result<DumpTxOutSetResult, RpcError> {
+        self.call(
+            "dumptxoutset",
+            serde_json::json!([path.to_string_lossy().as_ref()]),
+        )
     }
 
     pub fn get_block_count(&self) -> Result<u32, RpcError> {
@@ -882,5 +903,33 @@ mod tests {
         let fee = c.estimate_smart_fee(6).unwrap();
         assert!((fee.unwrap() - 25.0).abs() < 1e-6);
         assert_eq!(c.estimate_smart_fee(6).unwrap(), None);
+    }
+    #[test]
+    fn node_client_dump_tx_outset_roundtrip() {
+        struct Dump;
+        impl RpcTransport for Dump {
+            fn roundtrip(&self, body: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
+                assert_eq!(body["method"], "dumptxoutset");
+                assert_eq!(body["params"][0], "/tmp/utxo-snapshot.dat");
+                Ok(serde_json::json!({
+                    "result": {
+                        "coins_written": 42,
+                        "base_hash": "00".repeat(32),
+                        "base_height": 7,
+                        "path": "/tmp/utxo-snapshot.dat",
+                        "txoutset_hash": "11".repeat(32)
+                    },
+                    "error": null
+                }))
+            }
+        }
+        let c = NodeClient::with_transport(Box::new(Dump));
+        let r = c
+            .dump_tx_outset(Path::new("/tmp/utxo-snapshot.dat"))
+            .unwrap();
+        assert_eq!(r.coins_written, 42);
+        assert_eq!(r.base_height, 7);
+        assert_eq!(r.path, "/tmp/utxo-snapshot.dat");
+        assert_eq!(r.txoutset_hash.as_deref(), Some("11".repeat(32).as_str()));
     }
 }

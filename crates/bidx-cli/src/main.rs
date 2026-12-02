@@ -785,6 +785,7 @@ fn run(cli: Cli) -> Result<()> {
                 sharded_utxo,
                 flat_utxo,
                 partition_workers,
+                prebuilt_utxo_export: None,
             })?;
         }
 

@@ -196,6 +196,11 @@ pub struct ParseConfig {
     /// when `--use-rev-files` is enabled (`None` auto-selects `min(num_cpus, 8)`, `Some(1)`
     /// forces single-consumer ordered mode).
     pub partition_workers: Option<usize>,
+    /// Optional prebuilt live UTXO store used for direct `utxos_by_address`
+    /// export when `use_rev_files` supplied the ClickHouse rows. The daemon
+    /// sets this after snapshot+tail replay so the rev-only path still avoids
+    /// the full SQL outputs/inputs collapse. `None` keeps the legacy SQL path.
+    pub prebuilt_utxo_export: Option<PathBuf>,
 }
 
 /// Strategy for resolving spent inputs (`spent_*` + `fee`) in `consume_ordered`.
@@ -942,13 +947,32 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
 
     if let Some((loader, profile)) = ch_finalize {
         let t_post = std::time::Instant::now();
+        // The daemon's snapshot+tail replay can supply a complete live UTXO
+        // store even when ClickHouse rows came from the rev-file parallel path.
+        // Export it directly instead of forcing the full SQL collapse.
+        let prebuilt_export = if start == 0 && cfg.prebuilt_utxo_export.is_some() {
+            let path = cfg.prebuilt_utxo_export.as_ref().unwrap();
+            let store = UtxoStore::open_live(path)
+                .context("open prebuilt UTXO store for direct live export")?;
+            let live_count = export_live_utxos(&store, &loader)
+                .context("export prebuilt live UTXOs to ClickHouse")?;
+            info!(
+                live_utxos = live_count,
+                "exported prebuilt snapshot UTXO set to ClickHouse"
+            );
+            true
+        } else {
+            false
+        };
         // When indexing from genesis with no skipped orphan gaps and a live
         // RocksDB UTXO store (`Single` or flushed `Sharded`), stream `utxo`
         // directly into `utxos_by_address` instead of scanning + collapsing
         // 6.17B `outputs UNION ALL inputs` rows in ClickHouse. When
-        // `--use-rev-files` (`RevResolved`) is active, ClickHouse computes
-        // `utxos_by_address` via SQL collapse automatically.
-        let skip_utxos_by_address = if start == 0 && cfg.orphan_blocks.is_none() {
+        // `--use-rev-files` (`RevResolved`) is active without a prebuilt store,
+        // ClickHouse computes `utxos_by_address` via SQL collapse automatically.
+        let skip_utxos_by_address = if prebuilt_export {
+            true
+        } else if start == 0 && cfg.orphan_blocks.is_none() {
             let t_exp = std::time::Instant::now();
             match utxo_backend.as_ref() {
                 UtxoBackend::Single(store) => {
@@ -1369,10 +1393,24 @@ fn run_parse_parallel_partitions(
 
     if let Some((loader, profile)) = ch_finalize {
         let t_post = std::time::Instant::now();
+        let mut skip_utxos_by_address = false;
+        if let Some(path) = cfg.prebuilt_utxo_export.as_ref() {
+            if start == 0 {
+                let store = UtxoStore::open_live(path)
+                    .context("open prebuilt UTXO store for parallel-partition export")?;
+                let live_count = export_live_utxos(&store, &loader)
+                    .context("export prebuilt snapshot UTXOs to ClickHouse")?;
+                info!(
+                    live_utxos = live_count,
+                    "exported prebuilt snapshot UTXO set to ClickHouse"
+                );
+                skip_utxos_by_address = true;
+            }
+        }
         loader
             .finish_streaming_load_with(bidx_loader::BulkLoadOptions {
                 profile,
-                skip_utxos_by_address: false,
+                skip_utxos_by_address,
                 skip_scripthash_map: true,
             })
             .context("finalize ClickHouse derived indexes and views")?;
@@ -2832,6 +2870,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .expect("run_parse");
@@ -2915,6 +2954,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .expect("run_parse with witness capture");
@@ -2969,6 +3009,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .expect("run_parse without witness capture");
@@ -3012,6 +3053,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .err()
@@ -3061,6 +3103,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -3095,6 +3138,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .expect("skip_preflight run should succeed");
@@ -4137,6 +4181,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("run_parse with orphan skip");
@@ -4204,6 +4249,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .expect("run_parse without rpc");
@@ -4248,6 +4294,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .err()
@@ -4314,6 +4361,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: Some(Box::new(TipsFailRpc { node_tip: 1 })),
         })
         .expect("orphan fetch failure must be non-fatal");
@@ -4398,6 +4446,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: Some(Box::new(NoTipsRpc)),
         })
         .expect("run_parse with auto-detected network and default checkpoint path");
@@ -4448,6 +4497,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: Some(Box::new(transport)),
         })
         .expect("orphan at final height must finish cleanly");
@@ -4539,6 +4589,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: Some(Box::new(NoOrphanRpc { node_tip: 2 })),
         })
         .expect("run_parse with no orphans");
@@ -4610,6 +4661,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .expect("run_parse with a spend");
@@ -4722,6 +4774,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .expect("streaming parse to ClickHouse");
@@ -4801,6 +4854,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .expect("direct RowBinary parse to ClickHouse");
@@ -4863,6 +4917,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .is_err());
@@ -4908,6 +4963,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -4957,8 +5013,9 @@ mod tests {
                 }),
                 use_rev_files: false,
                 sharded_utxo: false,
-            flat_utxo: false,
-            partition_workers: None,
+                flat_utxo: false,
+                partition_workers: None,
+                prebuilt_utxo_export: None,
                 rpc_transport: None,
             })
             .unwrap_err();
@@ -5010,6 +5067,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5054,6 +5112,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5098,6 +5157,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5144,6 +5204,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5292,6 +5353,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
             rpc_transport: None,
         })
         .unwrap_err();
@@ -5657,6 +5719,7 @@ mod tests {
             sharded_utxo: true,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
         });
         assert!(conflict.is_err());
 
@@ -5711,6 +5774,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
         })
         .expect("use_rev_files direct parse");
 
@@ -5745,6 +5809,7 @@ mod tests {
             sharded_utxo: true,
             flat_utxo: false,
             partition_workers: None,
+            prebuilt_utxo_export: None,
         })
         .expect("sharded_utxo direct parse");
 
@@ -5776,6 +5841,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: Some(3),
+            prebuilt_utxo_export: None,
         })
         .expect("parallel partition parquet parse");
 
@@ -5826,6 +5892,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: Some(2),
+            prebuilt_utxo_export: None,
         })
         .expect("parallel partition DirectRowBinary parse");
 
