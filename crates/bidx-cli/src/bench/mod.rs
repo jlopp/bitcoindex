@@ -34,7 +34,10 @@
 pub mod metrics;
 
 use anyhow::{Context, Result};
-use bidx_store::{ParquetSink, SinkConfig, UtxoStore, WindowBlock, DEFAULT_UTXO_WINDOW_BLOCKS};
+use bidx_store::{
+    FlatUtxoEngine, ParquetSink, SinkConfig, UtxoStore, WindowBlock,
+    DEFAULT_UTXO_WINDOW_BLOCKS,
+};
 use indicatif::{ProgressBar, ProgressStyle};
 use metrics::{peak_rss_kb, ResourceSample, StageTimer};
 use rayon::prelude::*;
@@ -135,6 +138,14 @@ pub struct BenchConfig {
     #[arg(long)]
     pub utxo_cache_mb: Option<usize>,
 
+    /// UTXO engine to benchmark. `rocksdb` is the production single-store
+    /// baseline; `flat` is the 64-shard mmap Robin-Hood [`FlatUtxoEngine`]
+    /// (Project/Improvement 10), measured with the same parse/consumer
+    /// pipeline so the two are directly comparable. Only meaningful for
+    /// `full`/`utxo` modes.
+    #[arg(long, value_enum, default_value_t = BenchUtxoEngine::Rocksdb)]
+    pub utxo_engine: BenchUtxoEngine,
+
     /// Emit a RocksDB internal-properties snapshot per trial. Off by default
     /// because reading some properties can block briefly on a running DB.
     #[arg(long, default_value_t = false)]
@@ -184,7 +195,42 @@ impl BenchMode {
     fn needs_utxo(self) -> bool {
         matches!(self, BenchMode::Full | BenchMode::Utxo)
     }
+}
 
+/// UTXO engine selector for `--utxo-engine`.
+#[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BenchUtxoEngine {
+    /// Production RocksDB `UtxoStore` with the planned bulk caches.
+    #[default]
+    Rocksdb,
+    /// 64-shard mmap Robin-Hood [`bidx_store::FlatUtxoEngine`].
+    Flat,
+}
+
+impl BenchUtxoEngine {
+    /// True when this engine has RocksDB-specific telemetry
+    /// (perf properties, statistics counters, stall reports).
+    fn has_rocksdb_telemetry(self) -> bool {
+        matches!(self, BenchUtxoEngine::Rocksdb)
+    }
+
+}
+
+impl std::fmt::Display for BenchUtxoEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                BenchUtxoEngine::Rocksdb => "rocksdb",
+                BenchUtxoEngine::Flat => "flat",
+            }
+        )
+    }
+}
+
+impl BenchMode {
     /// True when the ordered consumer should build Parquet rows.
     fn needs_sink(self) -> bool {
         matches!(self, BenchMode::Full | BenchMode::Sink)
@@ -247,6 +293,8 @@ impl LatencyReport {
 struct TrialReport {
     trial: u32,
     mode: BenchMode,
+    /// UTXO engine measured by this trial (`rocksdb` or `flat`).
+    utxo_engine: BenchUtxoEngine,
     blocks: u64,
     /// Blocks per second across the pipeline stages only. Excludes the header
     /// pass, which is a fixed whole-corpus scan and would otherwise dominate
@@ -285,6 +333,13 @@ struct TrialReport {
     cache_bypasses: u64,
     #[serde(default)]
     apply_windows: u64,
+    /// Live UTXOs observed after the final flush/scan. For `flat` this is the
+    /// engine's shard length; for `rocksdb` it is a full-table scan count.
+    live_utxos: usize,
+    /// Seconds spent flushing the UTXO engine at end of trial.
+    utxo_flush_secs: f64,
+    /// Seconds spent iterating the full live UTXO set (handoff cost proxy).
+    utxo_scan_secs: f64,
     stages: Vec<StageReport>,
     parse_latency: LatencyReport,
     utxo_latency: LatencyReport,
@@ -596,6 +651,123 @@ fn open_utxo_for_bench(
     }
 }
 
+/// Engine-erased UTXO backend for one bench trial.
+///
+/// Both variants expose the same surface the bench needs: open, window apply
+/// (returning the shared [`WindowStats`]), flush, live-UTXO count, and the
+/// RocksDB-only telemetry/pressure hooks the bench reports when available.
+enum BenchUtxo<'a> {
+    Rocks(UtxoStore),
+    /// Borrowed RocksDB store for tests that already own a `UtxoStore`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    RocksRef(&'a UtxoStore),
+    Flat(FlatUtxoEngine),
+}
+
+impl<'a> BenchUtxo<'a> {
+    fn open(
+        engine: BenchUtxoEngine,
+        path: &Path,
+        rocksdb_stats: bool,
+        cache_mb: Option<usize>,
+        plan: &bidx_core::MemoryPlan,
+    ) -> Result<Self, bidx_store::UtxoError> {
+        Ok(match engine {
+            BenchUtxoEngine::Rocksdb => {
+                BenchUtxo::Rocks(open_utxo_for_bench(path, rocksdb_stats, cache_mb, plan)?)
+            }
+            BenchUtxoEngine::Flat => BenchUtxo::Flat(FlatUtxoEngine::open(path)?),
+        })
+    }
+
+    /// Apply one lookahead window in place, returning shared stats.
+    fn apply_window(
+        &self,
+        window: &mut [WindowBlock<'_>],
+    ) -> Result<bidx_store::WindowStats, bidx_store::UtxoError> {
+        match self {
+            BenchUtxo::Rocks(store) => store.apply_window_in_place(window),
+            BenchUtxo::RocksRef(store) => store.apply_window_in_place(window),
+            BenchUtxo::Flat(engine) => engine.apply_window_parallel(window),
+        }
+    }
+
+    /// Persist mmap/WAL state. The RocksDB store is called out separately by
+    /// the bench's finalization path; the flat engine must flush all 64 shards.
+    fn flush(&self) -> Result<(), bidx_store::UtxoError> {
+        match self {
+            BenchUtxo::Rocks(_) | BenchUtxo::RocksRef(_) => Ok(()),
+            BenchUtxo::Flat(engine) => engine.flush(),
+        }
+    }
+
+    /// Final live-UTXO iteration throughput is part of the handoff cost, so
+    /// measure a full scan and return live count + elapsed seconds.
+    fn scan_live_utxos(&self) -> (usize, f64) {
+        let t0 = std::time::Instant::now();
+        let n = match self {
+            BenchUtxo::Rocks(store) => store
+                .for_each_live_utxo(|_, _, _| Ok::<(), bidx_store::UtxoError>(()))
+                .unwrap_or(0) as usize,
+            BenchUtxo::RocksRef(store) => store
+                .for_each_live_utxo(|_, _, _| Ok::<(), bidx_store::UtxoError>(()))
+                .unwrap_or(0) as usize,
+            BenchUtxo::Flat(engine) => engine
+                .for_each_live_utxo(|_, _, _| Ok::<(), bidx_store::UtxoError>(()))
+                .unwrap_or(0),
+        };
+        (n, t0.elapsed().as_secs_f64())
+    }
+
+    /// `None` when this engine has no RocksDB-style pressure-relief hook.
+    fn as_rocks(&self) -> Option<&UtxoStore> {
+        match self {
+            BenchUtxo::Rocks(store) => Some(store),
+            BenchUtxo::RocksRef(store) => Some(*store),
+            BenchUtxo::Flat(_) => None,
+        }
+    }
+
+    fn perf_properties(&self) -> Vec<(String, String)> {
+        match self {
+            BenchUtxo::Rocks(store) => store.perf_properties(),
+            BenchUtxo::RocksRef(store) => store.perf_properties(),
+            BenchUtxo::Flat(_) => Vec::new(),
+        }
+    }
+
+    fn statistics_counters(&self) -> Vec<(String, String)> {
+        match self {
+            BenchUtxo::Rocks(store) => store.statistics_counters(),
+            BenchUtxo::RocksRef(store) => store.statistics_counters(),
+            BenchUtxo::Flat(_) => Vec::new(),
+        }
+    }
+
+    fn stall_report(&self) -> Vec<String> {
+        match self {
+            BenchUtxo::Rocks(store) => store.stall_report(),
+            BenchUtxo::RocksRef(store) => store.stall_report(),
+            BenchUtxo::Flat(_) => Vec::new(),
+        }
+    }
+}
+
+/// Build the trial engine from `cfg.utxo_engine`.
+fn open_bench_utxo(
+    cfg: &BenchConfig,
+    path: &Path,
+    plan: &bidx_core::MemoryPlan,
+) -> Result<BenchUtxo<'static>, bidx_store::UtxoError> {
+    BenchUtxo::open(
+        cfg.utxo_engine,
+        path,
+        cfg.rocksdb_stats,
+        cfg.utxo_cache_mb,
+        plan,
+    )
+}
+
 /// Render the `stall_lines` property: `"none"` when statistics were enabled but
 /// no stall lines were recorded, otherwise the joined lines. Distinguishing the
 /// two is the point — an empty vector here means "measured, saw none", not "not
@@ -646,6 +818,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         return Ok(TrialReport {
             trial,
             mode: cfg.mode,
+            utxo_engine: cfg.utxo_engine,
             blocks: tip as u64 + 1,
             blocks_per_sec: (tip as f64 + 1.0) / header_m.wall_secs().max(1e-6),
             blocks_per_sec_ex_header: (tip as f64 + 1.0) / header_m.wall_secs().max(1e-6),
@@ -663,6 +836,9 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
             cache_evictions: 0,
             cache_bypasses: 0,
             apply_windows: 0,
+            live_utxos: 0,
+            utxo_scan_secs: 0.0,
+            utxo_flush_secs: 0.0,
             stages,
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
@@ -692,13 +868,14 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
     // cache (see `open_utxo_for_bench`); the plan is the default.
     let plan = bidx_core::plan_memory_for_host();
     println!(
-        "bench trial {}: {} blocks (heights {}..{}) mode={} threads={} reorder_high={} \
-         channel_depth={} sink_batch_rows={}",
+        "bench trial {}: {} blocks (heights {}..{}) mode={} utxo_engine={} threads={} \
+         reorder_high={} channel_depth={} sink_batch_rows={}",
         trial,
         total,
         start,
         end,
         cfg.mode,
+        cfg.utxo_engine,
         cfg.threads.unwrap_or(num_cpus()),
         tuning.reorder_high,
         tuning.channel_depth,
@@ -728,15 +905,16 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
     let checkpoints_shared: Arc<parking_lot::Mutex<Vec<CheckpointReport>>> =
         Arc::new(parking_lot::Mutex::new(Vec::new()));
 
-    // UTXO store, opened before parse so workers don't wait on consumer.
+    // UTXO engine, opened before parse so workers don't wait on the consumer.
     //
-    // `--rocksdb-stats` implies a statistics-enabled open, because the
-    // stall counters live in `rocksdb.stats` and are only populated when
+    // `--rocksdb-stats` implies a statistics-enabled RocksDB open, because
+    // the stall counters live in `rocksdb.stats` and are only populated when
     // statistics are on. That open has slightly higher per-op overhead, so
-    // it is opt-in and the flag is reported alongside the numbers.
+    // it is opt-in and the flag is reported alongside the numbers. Flat
+    // ignores the RocksDB-only knobs.
     let utxo = if do_utxo {
-        let store = open_utxo_for_bench(utxo_path, cfg.rocksdb_stats, cfg.utxo_cache_mb, &plan);
-        Some(Arc::new(store.context(
+        let engine = open_bench_utxo(cfg, utxo_path, &plan);
+        Some(Arc::new(engine.context(
             "open utxo (delete existing dir to reset between different start heights)",
         )?))
     } else {
@@ -1042,7 +1220,7 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
     let complete = abort.is_none();
     let error = abort.or(cold).map(|e| e.to_string());
 
-    let rocksdb = if cfg.rocksdb_stats {
+    let rocksdb = if cfg.rocksdb_stats && cfg.utxo_engine.has_rocksdb_telemetry() {
         utxo.as_ref()
             .map(|u| {
                 let mut props: Vec<RocksDbProperty> = u
@@ -1071,11 +1249,28 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         Vec::new()
     };
 
+    // Finalize + measure the live-UTXO handoff the way `bidx run` pays for it:
+    // flush the engine, then iterate the entire live set once. Flat flushes 64
+    // mmap shards; the RocksDB store is already durable.
+    let (live_utxos, utxo_scan_secs, utxo_flush_secs) = if let Some(u) = utxo.as_ref() {
+        let t_flush = std::time::Instant::now();
+        let flush_res = u.flush();
+        let flush_secs = t_flush.elapsed().as_secs_f64();
+        let (n, scan_secs) = u.scan_live_utxos();
+        if let Err(e) = flush_res {
+            return Err(anyhow::anyhow!("flush utxo engine: {e}"));
+        }
+        (n, scan_secs, flush_secs)
+    } else {
+        (0, 0.0, 0.0)
+    };
+
     let checkpoints = std::mem::take(&mut *checkpoints_shared.lock());
 
     Ok(TrialReport {
         trial,
         mode: cfg.mode,
+        utxo_engine: cfg.utxo_engine,
         blocks,
         blocks_per_sec,
         blocks_per_sec_ex_header,
@@ -1100,6 +1295,9 @@ fn run_trial(cfg: &BenchConfig, utxo_path: &Path, trial: u32) -> Result<TrialRep
         stages,
         parse_latency: LatencyReport::from_samples(parse_samples),
         utxo_latency: LatencyReport::from_samples(utxo_samples),
+        live_utxos,
+        utxo_scan_secs,
+        utxo_flush_secs,
         rocksdb,
         checkpoints,
         complete,
@@ -1449,7 +1647,7 @@ fn bench_consume(
     do_fees: bool,
     sink_cfg: SinkConfig,
     out_dir: &Path,
-    utxo: Option<&UtxoStore>,
+    utxo: Option<&BenchUtxo<'_>>,
     counters: &BenchCounters,
     progress: &ProgressBar,
     // Shared reorder-buffer depth. The consumer increments it on insert and
@@ -1604,7 +1802,7 @@ fn bench_consume(
                         w.is_pressured(),
                         w.headroom_bytes(),
                         std::time::Instant::now(),
-                        utxo,
+                        utxo.and_then(BenchUtxo::as_rocks),
                         file_cache,
                     ) {
                         let _ = finish_sink(&mut sink_tx, &mut sink_handle);
@@ -1639,7 +1837,7 @@ fn bench_consume(
                                     outputs: &blk.outputs,
                                 })
                                 .collect();
-                            u.apply_window_in_place(&mut refs)?
+                            u.apply_window(&mut refs)?
                         };
                         let dt = t0.elapsed().as_nanos() as u64;
                         counters.record_window(&stats, dt);
@@ -1688,7 +1886,7 @@ fn bench_consume(
                 let sink_delta = cur_sink_ns.saturating_sub(prev_sink_ns);
                 prev_sink_ns = cur_sink_ns;
                 interval_stats.record_blocks(drained_n as u64, sink_delta);
-                interval_stats.maybe_emit(next, utxo, progress);
+                interval_stats.maybe_emit(next, utxo.and_then(BenchUtxo::as_rocks), progress);
                 if next >= end {
                     break 'consume;
                 }
@@ -1898,7 +2096,14 @@ fn print_trial(r: &TrialReport) {
         "user cpu: {:.1}s peak rss: {:.1} MB",
         r.user_cpu_secs, r.peak_rss_mb
     );
+    println!("utxo engine: {}", r.utxo_engine);
     println!("missing utxos: {}", r.missing_utxos);
+    if r.utxo_engine != BenchUtxoEngine::Rocksdb || r.live_utxos > 0 {
+        println!(
+            "live utxos: {}  flush {:.3}s  scan {:.3}s",
+            r.live_utxos, r.utxo_flush_secs, r.utxo_scan_secs
+        );
+    }
     // H2 instrumentation. Read this before considering a batched prefetch:
     // `db_lookups` is the only set a prefetch could cover, and `db_nanos` is
     // the ceiling on what removing it could save. The share is against the
@@ -2027,6 +2232,7 @@ mod tests {
             repeat: 1,
             allow_missing_utxos: false,
             utxo_cache_mb: Some(4),
+            utxo_engine: BenchUtxoEngine::Rocksdb,
             rocksdb_stats: false,
             stats_interval: 0,
             skip_disk_check: false,
@@ -2511,14 +2717,14 @@ mod tests {
         utxo_samples: Vec<u64>,
     }
 
-    fn drive_consume(
+    fn drive_consume_with(
         blocks: Vec<(u32, bidx_parser::FullBlock)>,
         end: u32,
         blocks_per_part: u32,
         do_sink: bool,
         do_utxo: bool,
         do_fees: bool,
-        utxo: Option<&UtxoStore>,
+        utxo: Option<&BenchUtxo<'_>>,
         out_dir: &Path,
     ) -> ConsumeOutcome {
         use crossbeam_channel::bounded;
@@ -2568,6 +2774,29 @@ mod tests {
             utxo_wall: counters.utxo_wall.load(Ordering::Relaxed),
             utxo_samples: us,
         }
+    }
+
+    fn drive_consume(
+        blocks: Vec<(u32, bidx_parser::FullBlock)>,
+        end: u32,
+        blocks_per_part: u32,
+        do_sink: bool,
+        do_utxo: bool,
+        do_fees: bool,
+        utxo: Option<&UtxoStore>,
+        out_dir: &Path,
+    ) -> ConsumeOutcome {
+        let bench_utxo = utxo.map(BenchUtxo::RocksRef);
+        drive_consume_with(
+            blocks,
+            end,
+            blocks_per_part,
+            do_sink,
+            do_utxo,
+            do_fees,
+            bench_utxo.as_ref(),
+            out_dir,
+        )
     }
 
     fn consume_out_dir(tag: &str) -> PathBuf {
@@ -2842,6 +3071,142 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(out_dir);
+    }
+
+    #[test]
+    fn bench_utxo_engine_selection_and_flat_window_apply_match_rocksdb() {
+        use bidx_core::types::{InputRow, OutputRow};
+        let base = std::env::temp_dir().join(format!(
+            "bidx-bench-flat-vs-rocks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Engine selection routes each variant to its backend.
+        let rocks = open_bench_utxo(
+            &test_cfg(BenchMode::Utxo),
+            &base.join("rocks"),
+            &bidx_core::plan_memory_for_host(),
+        )
+        .unwrap();
+        assert!(matches!(rocks, BenchUtxo::Rocks(_)));
+        assert!(rocks.as_rocks().is_some());
+        // RocksDB exposes perf properties after bulk open.
+        assert!(!rocks.perf_properties().is_empty());
+
+        let flat = BenchUtxo::open(
+            BenchUtxoEngine::Flat,
+            &base.join("flat"),
+            false,
+            None,
+            &bidx_core::plan_memory_for_host(),
+        )
+        .unwrap();
+        assert!(matches!(flat, BenchUtxo::Flat(_)));
+        assert!(flat.as_rocks().is_none());
+        assert!(flat.perf_properties().is_empty());
+        assert!(flat.statistics_counters().is_empty());
+        assert!(flat.stall_report().is_empty());
+
+        // Build one block funding an output, then one block spending it.
+        let fund_txid = {
+            let mut fund = synth_block(0);
+            fund.outputs[0].value_sat = 123_456_789;
+            fund.outputs[0].script_type = 2;
+            fund.outputs[0].address_hash = [7u8; 32];
+            fund.txs[0].txid
+        };
+        let make_spend = || {
+            let mut spend = synth_block(1);
+            spend.inputs = vec![InputRow {
+                height: 1,
+                tx_index: 0,
+                input_index: 0,
+                prev_txid: fund_txid,
+                prev_vout: 0,
+                script_sig_len: 0,
+                sequence: 0xffff_fffe,
+                witness_items: 0,
+                witness_bytes: 0,
+                is_coinbase: false,
+                spent_value_sat: 0,
+                spent_script_type: 0,
+                spent_address_hash: [0u8; 32],
+                spent_height: 0,
+            }];
+            spend.outputs = vec![OutputRow {
+                height: 1,
+                tx_index: 0,
+                output_index: 0,
+                value_sat: 123_456_000,
+                script_pubkey_len: 0,
+                script_type: 2,
+                address_hash: [9u8; 32],
+            }];
+            spend.txs[0].input_count = 1;
+            spend.txs[0].output_count = 1;
+            spend
+        };
+        let make_fund = || {
+            let mut fund = synth_block(0);
+            fund.outputs[0].value_sat = 123_456_789;
+            fund.outputs[0].script_type = 2;
+            fund.outputs[0].address_hash = [7u8; 32];
+            fund
+        };
+
+        // Apply the same window through both engines.
+        let apply = |engine: &BenchUtxo<'_>| {
+            let mut b0 = make_fund();
+            let mut b1 = make_spend();
+            let mut window = [
+                WindowBlock {
+                    height: 0,
+                    block_row: &mut b0.block_row,
+                    txs: &mut b0.txs,
+                    inputs: &mut b0.inputs,
+                    outputs: &b0.outputs,
+                },
+                WindowBlock {
+                    height: 1,
+                    block_row: &mut b1.block_row,
+                    txs: &mut b1.txs,
+                    inputs: &mut b1.inputs,
+                    outputs: &b1.outputs,
+                },
+            ];
+            let stats = engine.apply_window(&mut window).unwrap();
+            assert_eq!(stats.missing, 0, "both engines must resolve the spend");
+            assert_eq!(b0.txs[0].fee, 0);
+            assert_eq!(b1.txs[0].fee, 789);
+            let (live, _) = engine.scan_live_utxos();
+            assert_eq!(live, 1, "only the change output remains");
+            engine.flush().unwrap();
+        };
+        apply(&rocks);
+        apply(&flat);
+
+        // Flat's own stats vocabulary is exposed through the shared path.
+        let mut b = make_spend();
+        let mut window = [WindowBlock {
+            height: 1,
+            block_row: &mut b.block_row,
+            txs: &mut b.txs,
+            inputs: &mut b.inputs,
+            outputs: &b.outputs,
+        }];
+        let stats = flat.apply_window(&mut window).unwrap();
+        assert_eq!(stats.missing, 1, "spent outpoint is gone after the first run");
+
+        // Enum telemetry helpers and display are covered for both variants.
+        assert_eq!(BenchUtxoEngine::Rocksdb.to_string(), "rocksdb");
+        assert_eq!(BenchUtxoEngine::Flat.to_string(), "flat");
+        assert!(BenchUtxoEngine::Rocksdb.has_rocksdb_telemetry());
+        assert!(!BenchUtxoEngine::Flat.has_rocksdb_telemetry());
+        assert_eq!(BenchUtxoEngine::default(), BenchUtxoEngine::Rocksdb);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -3176,6 +3541,7 @@ mod tests {
         }
         assert!(watchdog.is_tripped());
 
+        let bench_utxo = BenchUtxo::RocksRef(&store);
         let e = bench_consume(
             rx,
             0,
@@ -3186,7 +3552,7 @@ mod tests {
             true,
             SinkConfig::default(),
             &out_dir,
-            Some(&store),
+            Some(&bench_utxo),
             &counters,
             &progress,
             None,
@@ -3358,6 +3724,7 @@ mod tests {
         let mut t = TrialReport {
             trial: 7,
             mode: BenchMode::Parse,
+            utxo_engine: BenchUtxoEngine::Rocksdb,
             blocks: 4,
             blocks_per_sec: 2.0,
             blocks_per_sec_ex_header: 1.5,
@@ -3375,6 +3742,9 @@ mod tests {
             cache_evictions: 0,
             cache_bypasses: 0,
             apply_windows: 0,
+            live_utxos: 0,
+            utxo_scan_secs: 0.0,
+            utxo_flush_secs: 0.0,
             stages: vec![],
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
@@ -3435,6 +3805,7 @@ mod tests {
         let t = TrialReport {
             trial: 0,
             mode: BenchMode::Headers,
+            utxo_engine: BenchUtxoEngine::Rocksdb,
             blocks: 1,
             blocks_per_sec: 1.0,
             blocks_per_sec_ex_header: 1.0,
@@ -3452,6 +3823,9 @@ mod tests {
             cache_evictions: 0,
             cache_bypasses: 0,
             apply_windows: 0,
+            live_utxos: 0,
+            utxo_scan_secs: 0.0,
+            utxo_flush_secs: 0.0,
             stages: vec![],
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
@@ -3556,6 +3930,7 @@ mod tests {
         let t0 = TrialReport {
             trial: 0,
             mode: BenchMode::Full,
+            utxo_engine: BenchUtxoEngine::Rocksdb,
             blocks: 100,
             blocks_per_sec: 5.0,
             blocks_per_sec_ex_header: 4.5,
@@ -3573,6 +3948,9 @@ mod tests {
             cache_evictions: 0,
             cache_bypasses: 0,
             apply_windows: 0,
+            live_utxos: 0,
+            utxo_scan_secs: 0.0,
+            utxo_flush_secs: 0.0,
             stages: vec![
                 StageReport {
                     name: "header_pass",
@@ -3615,6 +3993,7 @@ mod tests {
         let t = TrialReport {
             trial: 0,
             mode: BenchMode::Headers,
+            utxo_engine: BenchUtxoEngine::Rocksdb,
             blocks: 10,
             blocks_per_sec: 1.0,
             blocks_per_sec_ex_header: 0.9,
@@ -3632,6 +4011,9 @@ mod tests {
             cache_evictions: 0,
             cache_bypasses: 0,
             apply_windows: 0,
+            live_utxos: 0,
+            utxo_scan_secs: 0.0,
+            utxo_flush_secs: 0.0,
             stages: vec![StageReport {
                 name: "header_pass",
                 wall_secs: 1.0,
@@ -3941,6 +4323,7 @@ mod tests {
         let t = TrialReport {
             trial: 0,
             mode: BenchMode::Utxo,
+            utxo_engine: BenchUtxoEngine::Rocksdb,
             blocks: 10,
             blocks_per_sec: 1.0,
             blocks_per_sec_ex_header: 0.9,
@@ -3958,6 +4341,9 @@ mod tests {
             cache_evictions: 2,
             cache_bypasses: 1,
             apply_windows: 2,
+            live_utxos: 0,
+            utxo_scan_secs: 0.0,
+            utxo_flush_secs: 0.0,
             stages: vec![StageReport {
                 name: "utxo_apply",
                 wall_secs: 0.5,
@@ -3981,6 +4367,7 @@ mod tests {
         let mut t = TrialReport {
             trial: 0,
             mode: BenchMode::Utxo,
+            utxo_engine: BenchUtxoEngine::Rocksdb,
             blocks: 16,
             blocks_per_sec: 1.0,
             blocks_per_sec_ex_header: 1.0,
@@ -3998,6 +4385,9 @@ mod tests {
             cache_evictions: 0,
             cache_bypasses: 0,
             apply_windows: 0,
+            live_utxos: 0,
+            utxo_scan_secs: 0.0,
+            utxo_flush_secs: 0.0,
             stages: vec![],
             parse_latency: LatencyReport::default(),
             utxo_latency: LatencyReport::default(),
