@@ -1469,6 +1469,12 @@ eliminate them (`SCHEMA_VERSION = 3`):
    ~9.06B MergeTree rows / ~565 GB on mainnet) are never queried by any Esplora
    or Electrum endpoint. `IndexProfile::Serving` is now the default, skipping
    their backfills and MVs unless `--index-profile full` is explicitly requested.
+   It also omits the remaining indexes no serving endpoint reads: the
+   `blocks_by_miner` table's backfill/MV and the `blocks_by_time`,
+   `outputs_by_script_type`, and `spends_by_spent_height` projections are no
+   longer created during `init_schema_with_profile` nor rebuilt by
+   `restore_bulk_projection_groups_for_profile`, eliminating their sort/merge
+   amplification from the initial load and from every live block insert.
 10. **Direct RocksDB -> `utxos_by_address` live UTXO snapshot export
     (`for_each_live_utxo` + `stream_utxos_by_address`; `utxo.rs`, `lib.rs`,
     `pipeline.rs`).**

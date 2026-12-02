@@ -512,7 +512,7 @@ where
     }
     info!(db = %cfg.ch.database, "ensuring ClickHouse schema & _bidx_sync_state");
     loader
-        .init_schema()
+        .init_schema_with_profile(cfg.index_profile)
         .context("initialize ClickHouse schema")?;
 
     // Step 1: Crash-atomic reconciliation between UtxoStore and ClickHouse.

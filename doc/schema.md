@@ -98,7 +98,7 @@ One row per main-chain block, ordered by `height`.
 
 - Engine: `MergeTree`, `PARTITION BY intDiv(height, 10000)`, `ORDER BY height`.
 - Projections: `blocks_by_hash` (order by `hash`), `blocks_by_time` (order by
-  `time`).
+  `time`; `IndexProfile::Full` only).
 - Skip index: `idx_blocks_time` (minmax on `time`, granularity 4).
 
 ### `transactions`
@@ -163,7 +163,8 @@ This is the table every address-keyed index is derived from.
 
 - Engine: `MergeTree`, `PARTITION BY intDiv(height, 10000)`,
   `ORDER BY (height, tx_index, output_index)`.
-- Projection: `outputs_by_script_type` (order by `(script_type, height)`).
+- Projection: `outputs_by_script_type` (order by `(script_type, height)`;
+  `IndexProfile::Full` only).
 - Skip index: `idx_outputs_value` (minmax on `value_sat`, granularity 4).
 
 ### `spends`
@@ -188,7 +189,8 @@ otherwise need to look up in `outputs` by outpoint is already here.
 - Engine: `MergeTree`, `PARTITION BY intDiv(height, 10000)`,
   `ORDER BY (height, spending_tx_index, spending_input_index)`.
 - Projection: `spends_by_spent_height` (order by `(spent_height, height)`) —
-  serves output-lifespan / coin-days-destroyed queries.
+  serves output-lifespan / coin-days-destroyed queries (`IndexProfile::Full`
+  only).
 
 ### `witnesses` (optional)
 

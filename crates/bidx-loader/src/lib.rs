@@ -194,11 +194,22 @@ impl ChLoader {
     /// Create database, all base + index tables, and all materialized views
     /// (idempotent), then record the current schema version.
     pub fn init_schema(&self) -> Result<(), LoadError> {
+        self.init_schema_with_profile(schema::IndexProfile::Full)
+    }
+
+    /// Profile-aware schema creation. [`schema::IndexProfile::Serving`] skips
+    /// the full-only analytical projections and the `blocks_by_miner`
+    /// materialized view, so a `bidx run` / `bidx load` under the default
+    /// profile never pays to create or maintain them.
+    pub fn init_schema_with_profile(
+        &self,
+        profile: schema::IndexProfile,
+    ) -> Result<(), LoadError> {
         self.run_query(&format!(
             "CREATE DATABASE IF NOT EXISTS {}",
             self.cfg.database
         ))?;
-        for ddl in schema::all_ddl(&self.cfg.database) {
+        for ddl in schema::all_ddl_for_profile(&self.cfg.database, profile) {
             self.run_query(&ddl)?;
         }
         self.run_query(&schema::meta_schema(&self.cfg.database))?;
@@ -582,7 +593,8 @@ impl ChLoader {
             opts.skip_utxos_by_address,
             opts.skip_scripthash_map,
         );
-        let mut stage1 = schema::restore_bulk_projection_groups(&self.cfg.database);
+        let mut stage1 =
+            schema::restore_bulk_projection_groups_for_profile(&self.cfg.database, opts.profile);
         stage1.append(&mut wave1);
         let stage1_count = stage1.len();
         let t_wave1 = Instant::now();
@@ -2022,6 +2034,38 @@ mod tests {
             other => panic!("expected Client error, got {other:?}"),
         }
         let _ = std::fs::remove_file(&client);
+
+        // Profile-aware init: Serving skips full-only projections + the
+        // blocks_by_miner MV; Full still emits the entire catalogue.
+        let serving_client = logging_client("init-serving", false);
+        loader_with(serving_client.clone())
+            .init_schema_with_profile(schema::IndexProfile::Serving)
+            .unwrap();
+        let log = read_log(&serving_client);
+        assert!(log.contains("ADD PROJECTION IF NOT EXISTS blocks_by_hash"));
+        assert!(!log.contains("ADD PROJECTION IF NOT EXISTS blocks_by_time"));
+        assert!(!log.contains("ADD PROJECTION IF NOT EXISTS outputs_by_script_type"));
+        assert!(!log.contains("ADD PROJECTION IF NOT EXISTS spends_by_spent_height"));
+        assert!(!log.contains("blocks_by_miner_mv"));
+        assert!(log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.scripthash_map_mv"));
+        let _ = std::fs::remove_file(&serving_client);
+        let _ = std::fs::remove_file(format!("{}.log", serving_client.display()));
+
+        let full_client = logging_client("init-full", false);
+        loader_with(full_client.clone())
+            .init_schema_with_profile(schema::IndexProfile::Full)
+            .unwrap();
+        let full_log = read_log(&full_client);
+        for needle in [
+            "ADD PROJECTION IF NOT EXISTS blocks_by_time",
+            "ADD PROJECTION IF NOT EXISTS outputs_by_script_type",
+            "ADD PROJECTION IF NOT EXISTS spends_by_spent_height",
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS db.blocks_by_miner_mv",
+        ] {
+            assert!(full_log.contains(needle), "Full init missing {needle}");
+        }
+        let _ = std::fs::remove_file(&full_client);
+        let _ = std::fs::remove_file(format!("{}.log", full_client.display()));
     }
 
     #[test]
@@ -2595,7 +2639,13 @@ mod tests {
         let log = read_log(&ok_client);
         assert!(log.contains("DROP PROJECTION IF EXISTS blocks_by_hash"));
         assert!(log.contains("MATERIALIZE PROJECTION blocks_by_hash"));
+        // Serving restore rebuilds only blocks_by_hash; the three analytical
+        // projections are neither restored nor backfilled.
+        assert!(!log.contains("MATERIALIZE PROJECTION blocks_by_time"));
+        assert!(!log.contains("MATERIALIZE PROJECTION outputs_by_script_type"));
+        assert!(!log.contains("MATERIALIZE PROJECTION spends_by_spent_height"));
         assert!(!log.contains("INSERT INTO db.outputs_by_address "));
+        assert!(!log.contains("INSERT INTO db.blocks_by_miner "));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(format!("{}.utxo.bin", ok_client.display()));
         let _ = std::fs::remove_file(format!("{}.log", ok_client.display()));

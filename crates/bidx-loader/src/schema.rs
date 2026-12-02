@@ -78,17 +78,38 @@ pub const HEIGHT_DERIVED_TABLES: [&str; 9] = [
 /// carries no spendable value.
 const SCRIPT_TYPE_OP_RETURN: u8 = 7;
 
-/// Controls which MV-backed derived index tables are populated during bulk load
-/// and maintained in live mode.
+/// Index objects that no `bidx serve` endpoint reads. They are created and
+/// maintained only under [`IndexProfile::Full`]; [`IndexProfile::Serving`]
+/// omits the three projections from schema creation and skips the
+/// `blocks_by_miner` table's backfill + materialized view.
+pub const FULL_ONLY_INDEXES: [&str; 4] = [
+    "blocks_by_miner",
+    "blocks_by_time",
+    "outputs_by_script_type",
+    "spends_by_spent_height",
+];
+
+/// Controls which derived index objects are created, populated during bulk
+/// load, and maintained in live mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IndexProfile {
     /// Populate and maintain only the indexes queried by `bidx serve` (Esplora +
-    /// Electrum), skipping `inputs_by_prev_output`, `outputs_by_address`, and
-    /// `spends_by_address` (~565 GB of unqueried duplicate tables on mainnet).
+    /// Electrum). In addition to the three large unqueried duplicate tables
+    /// (`inputs_by_prev_output`, `outputs_by_address`, `spends_by_address`,
+    /// ~565 GB on mainnet), this skips the `blocks_by_miner` MV/backfill and the
+    /// `blocks_by_time` / `outputs_by_script_type` /
+    /// `spends_by_spent_height` projections, which no serving endpoint reads.
     #[default]
     Serving,
     /// Populate and maintain all 19 catalogued indexes plus `inputs_by_prev_output`.
     Full,
+}
+
+impl IndexProfile {
+    /// True when `name` is an index the serving layer never queries.
+    pub fn is_full_only_index(self, name: &str) -> bool {
+        self == IndexProfile::Full && FULL_ONLY_INDEXES.contains(&name)
+    }
 }
 
 /// One entry in the query-index catalogue, for `bidx index list` and tests.
@@ -204,6 +225,15 @@ pub fn index_catalog() -> Vec<IndexSpec> {
 /// in dependency order (base tables -> base-table indexes -> index tables ->
 /// materialized views). All statements are idempotent.
 pub fn all_ddl(db: &str) -> Vec<String> {
+    all_ddl_for_profile(db, IndexProfile::Full)
+}
+
+/// Profile-aware schema DDL. [`IndexProfile::Serving`] still creates every
+/// table (empty tables are cheap and keep `bidx index rebuild` usable), but
+/// skips the three full-only projections and the `blocks_by_miner`
+/// materialized view, which are the expensive objects to build and maintain.
+pub fn all_ddl_for_profile(db: &str, profile: IndexProfile) -> Vec<String> {
+    let full = profile == IndexProfile::Full;
     let mut out = vec![
         // --- base entity tables ---
         blocks(db),
@@ -213,14 +243,24 @@ pub fn all_ddl(db: &str) -> Vec<String> {
         witnesses(db),
         // --- indexes added in place on base tables (projections, skip
         //     indexes, materialized column) ---
-        proj_blocks_by_hash(db),         // 1
-        proj_outputs_by_script_type(db), // 8
-        skip_blocks_time(db),            // 9
-        skip_outputs_value(db),          // 10
-        skip_txs_fee(db),                // 11
-        proj_blocks_by_time(db),         // 12
-        col_fee_rate(db),                // 13
-        proj_spends_by_spent_height(db), // 14
+        proj_blocks_by_hash(db), // 1 (serving reads /block/:hash via this)
+    ];
+    if full {
+        out.push(proj_outputs_by_script_type(db)); // 8
+    }
+    out.extend([
+        skip_blocks_time(db),   // 9
+        skip_outputs_value(db), // 10
+        skip_txs_fee(db),       // 11
+    ]);
+    if full {
+        out.push(proj_blocks_by_time(db)); // 12
+    }
+    out.push(col_fee_rate(db)); // 13
+    if full {
+        out.push(proj_spends_by_spent_height(db)); // 14
+    }
+    out.extend([
         // --- standalone index tables (populated by the MVs below) ---
         transactions_by_txid(db), // 2
         inputs_by_prev_output(db),
@@ -231,15 +271,13 @@ pub fn all_ddl(db: &str) -> Vec<String> {
         utxos_by_address(db),         // 7
         address_stats(db),            // 15
         coinstats_by_height(db),      // 16
-        blocks_by_miner(db),          // 17
+        blocks_by_miner(db),          // 17 (table only; MV/backfill are Full)
         address_prefix(db),           // 18
         scripthash_map(db),           // 19
         block_filters(db),            // BIP-158 compact block filters (Project 15)
-    ];
+    ]);
     // --- materialized views (source + target both exist by now) ---
-    // Kept in `materialized_views` so the bulk-load path can drop and recreate
-    // exactly the same set around a deferred backfill.
-    out.extend(materialized_views(db));
+    out.extend(materialized_views_for_profile(db, profile));
     out
 }
 
@@ -630,14 +668,31 @@ pub fn drop_bulk_projections(db: &str) -> Vec<String> {
 /// Per-base-table `[ADD PROJECTION ..., MATERIALIZE PROJECTION ...]` groups run
 /// after a bulk load finishes to rebuild base-table projections in parallel.
 pub fn restore_bulk_projection_groups(db: &str) -> Vec<Vec<String>> {
+    restore_bulk_projection_groups_for_profile(db, IndexProfile::Full)
+}
+
+/// Profile-aware projection restore. [`IndexProfile::Serving`] rebuilds only
+/// `blocks_by_hash` (used by Esplora `/block/:hash`); the three analytical
+/// projections stay absent so live inserts never maintain them.
+pub fn restore_bulk_projection_groups_for_profile(
+    db: &str,
+    profile: IndexProfile,
+) -> Vec<Vec<String>> {
+    let blocks_by_hash = vec![
+        proj_blocks_by_hash(db),
+        format!(
+            "ALTER TABLE {db}.blocks MATERIALIZE PROJECTION blocks_by_hash \
+             SETTINGS mutations_sync = 1"
+        ),
+    ];
+    if profile == IndexProfile::Serving {
+        return vec![blocks_by_hash];
+    }
     vec![
         vec![
-            proj_blocks_by_hash(db),
+            blocks_by_hash[0].clone(),
             proj_blocks_by_time(db),
-            format!(
-                "ALTER TABLE {db}.blocks MATERIALIZE PROJECTION blocks_by_hash \
-                 SETTINGS mutations_sync = 1"
-            ),
+            blocks_by_hash[1].clone(),
             format!(
                 "ALTER TABLE {db}.blocks MATERIALIZE PROJECTION blocks_by_time \
                  SETTINGS mutations_sync = 1"
@@ -1004,15 +1059,16 @@ pub fn materialized_views(db: &str) -> Vec<String> {
 
 /// Materialized views active under `profile`. [`IndexProfile::Serving`] omits
 /// the three unqueried duplicate tables (`inputs_by_prev_output`,
-/// `outputs_by_address`, `spends_by_address`).
+/// `outputs_by_address`, `spends_by_address`) and `blocks_by_miner`.
 pub fn materialized_views_for_profile(db: &str, profile: IndexProfile) -> Vec<String> {
+    let full = profile == IndexProfile::Full;
     let mut out = vec![mv_transactions_by_txid(db)]; // 2
-    if profile == IndexProfile::Full {
+    if full {
         out.push(mv_inputs_by_prev_output(db));
         out.push(mv_outputs_by_address(db)); // 4
     }
     out.push(mv_spends_by_spent_outpoint(db)); // 3
-    if profile == IndexProfile::Full {
+    if full {
         out.push(mv_spends_by_address(db)); // 5
     }
     out.extend([
@@ -1022,9 +1078,11 @@ pub fn materialized_views_for_profile(db: &str, profile: IndexProfile) -> Vec<St
         mv_utxos_spend(db),           // 7
         mv_address_stats_fund(db),    // 15
         mv_address_stats_spend(db),   // 15
-        mv_blocks_by_miner(db),       // 17
-        mv_scripthash_map(db),        // 19
     ]);
+    if full {
+        out.push(mv_blocks_by_miner(db)); // 17
+    }
+    out.push(mv_scripthash_map(db)); // 19
     out
 }
 
@@ -1195,15 +1253,17 @@ pub fn backfill_derived_index_waves(
         ]);
     }
 
-    // 17. blocks_by_miner
-    wave1.push(vec![
-        format!("TRUNCATE TABLE {db}.blocks_by_miner"),
-        format!(
-            "INSERT INTO {db}.blocks_by_miner (miner_hash, height, tx_index, coinbase_value) \
-             SELECT address_hash AS miner_hash, height, tx_index, value_sat AS coinbase_value \
-             FROM {db}.outputs WHERE tx_index = 0 AND script_type != {SCRIPT_TYPE_OP_RETURN}"
-        ),
-    ]);
+    // 17. blocks_by_miner — no serving endpoint reads miner analytics.
+    if profile == IndexProfile::Full {
+        wave1.push(vec![
+            format!("TRUNCATE TABLE {db}.blocks_by_miner"),
+            format!(
+                "INSERT INTO {db}.blocks_by_miner (miner_hash, height, tx_index, coinbase_value) \
+                 SELECT address_hash AS miner_hash, height, tx_index, value_sat AS coinbase_value \
+                 FROM {db}.outputs WHERE tx_index = 0 AND script_type != {SCRIPT_TYPE_OP_RETURN}"
+            ),
+        ]);
+    }
 
     // 19. scripthash_map — DISTINCT, skipped when fused with `address_prefix`.
     if !skip_scripthash_map {
@@ -2014,6 +2074,90 @@ mod tests {
         assert!(body.contains("SELECT DISTINCT"));
         assert!(body.contains("unhex('76a914')"));
         assert!(body.contains("WHERE script_type IN (2, 3, 4, 5, 6)"));
+    }
+
+    #[test]
+    fn serving_profile_omits_full_only_indexes_from_schema_mvs_backfill_and_restore() {
+        // `is_full_only_index` is Full-only and recognizes exactly the four
+        // analytical objects no serving endpoint queries.
+        for name in FULL_ONLY_INDEXES {
+            assert!(IndexProfile::Full.is_full_only_index(name));
+            assert!(!IndexProfile::Serving.is_full_only_index(name));
+        }
+        assert!(!IndexProfile::Full.is_full_only_index("blocks_by_hash"));
+        assert!(!IndexProfile::Full.is_full_only_index("utxos_by_address"));
+
+        let serving = all_ddl_for_profile("db", IndexProfile::Serving).join("\n");
+        let full = all_ddl_for_profile("db", IndexProfile::Full).join("\n");
+
+        // Serving keeps the block-hash projection (Esplora /block/:hash) and
+        // the `blocks_by_miner` table (cheap empty target), but omits the three
+        // analytical projections and the miner MV entirely.
+        assert!(serving.contains("ADD PROJECTION IF NOT EXISTS blocks_by_hash"));
+        assert!(!serving.contains("ADD PROJECTION IF NOT EXISTS blocks_by_time"));
+        assert!(!serving.contains("ADD PROJECTION IF NOT EXISTS outputs_by_script_type"));
+        assert!(!serving.contains("ADD PROJECTION IF NOT EXISTS spends_by_spent_height"));
+        assert!(serving.contains("CREATE TABLE IF NOT EXISTS db.blocks_by_miner"));
+        assert!(!serving.contains("blocks_by_miner_mv"));
+        assert!(serving.contains("scripthash_map_mv"));
+
+        // Full retains the complete catalogue.
+        for needle in [
+            "ADD PROJECTION IF NOT EXISTS blocks_by_time",
+            "ADD PROJECTION IF NOT EXISTS outputs_by_script_type",
+            "ADD PROJECTION IF NOT EXISTS spends_by_spent_height",
+            "blocks_by_miner_mv",
+            "inputs_by_prev_output_mv",
+            "outputs_by_address_mv",
+            "spends_by_address_mv",
+        ] {
+            assert!(full.contains(needle), "Full DDL missing {needle}");
+        }
+        // `all_ddl` remains the Full definition.
+        assert_eq!(all_ddl("db"), all_ddl_for_profile("db", IndexProfile::Full));
+
+        // Projection restore: Serving rebuilds only blocks_by_hash.
+        let serving_restore = restore_bulk_projection_groups_for_profile(
+            "db",
+            IndexProfile::Serving,
+        );
+        assert_eq!(serving_restore.len(), 1);
+        let serving_restore_body = serving_restore[0].join("\n");
+        assert!(serving_restore_body.contains("MATERIALIZE PROJECTION blocks_by_hash"));
+        assert!(!serving_restore_body.contains("blocks_by_time"));
+        assert_eq!(
+            restore_bulk_projection_groups("db"),
+            restore_bulk_projection_groups_for_profile("db", IndexProfile::Full)
+        );
+        let full_restore_body = restore_bulk_projection_groups("db")
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        for p in [
+            "blocks_by_hash",
+            "blocks_by_time",
+            "outputs_by_script_type",
+            "spends_by_spent_height",
+        ] {
+            assert!(full_restore_body.contains(&format!("MATERIALIZE PROJECTION {p}")));
+        }
+
+        // MV + backfill omission for Serving.
+        let serving_mvs = materialized_views_for_profile("db", IndexProfile::Serving).join("\n");
+        assert!(!serving_mvs.contains("blocks_by_miner_mv"));
+        assert!(serving_mvs.contains("scripthash_map_mv"));
+        let [w1, _w2] =
+            backfill_derived_index_waves("db", IndexProfile::Serving, false, false);
+        let w1_body = w1.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        assert!(!w1_body.contains("blocks_by_miner"));
+        assert!(w1_body.contains("scripthash_map"));
+        let [full_w1, _] =
+            backfill_derived_index_waves("db", IndexProfile::Full, false, false);
+        assert!(full_w1
+            .into_iter()
+            .flatten()
+            .any(|s| s.contains("INSERT INTO db.blocks_by_miner ")));
     }
 
     #[test]
