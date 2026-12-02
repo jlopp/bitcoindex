@@ -19,6 +19,7 @@ toml.workspace = true
 sha2.workspace = true
 reqwest.workspace = true
 zstd.workspace = true
+flate2.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
 crossbeam-channel.workspace = true

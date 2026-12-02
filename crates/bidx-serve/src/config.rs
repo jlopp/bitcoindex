@@ -115,6 +115,12 @@ pub struct ServerConfig {
     /// Use the rightmost `X-Forwarded-For` entry as the client IP (only
     /// safe behind a proxy that sets it).
     pub trust_forwarded_for: bool,
+    /// Enable gzip/zstd response compression when the client negotiates it.
+    pub compression_enabled: bool,
+    /// Minimum response body size eligible for compression.
+    pub compression_min_bytes: usize,
+    /// zstd compression level (1-22; 3 is a balanced default).
+    pub compression_zstd_level: i32,
 }
 
 /// In-process response cache.
@@ -171,6 +177,9 @@ impl Default for ServerConfig {
             drain_delay_secs: 5,
             shutdown_timeout_secs: 25,
             trust_forwarded_for: false,
+            compression_enabled: true,
+            compression_min_bytes: 1024,
+            compression_zstd_level: 3,
         }
     }
 }
@@ -445,6 +454,21 @@ impl Config {
             "BIDX_SERVER__TRUST_FORWARDED_FOR",
             &mut s.trust_forwarded_for,
         )?;
+        env_bool(
+            &get,
+            "BIDX_SERVER__COMPRESSION_ENABLED",
+            &mut s.compression_enabled,
+        )?;
+        env_num(
+            &get,
+            "BIDX_SERVER__COMPRESSION_MIN_BYTES",
+            &mut s.compression_min_bytes,
+        )?;
+        env_num(
+            &get,
+            "BIDX_SERVER__COMPRESSION_ZSTD_LEVEL",
+            &mut s.compression_zstd_level,
+        )?;
         let c = &mut self.cache;
         env_bool(&get, "BIDX_CACHE__ENABLED", &mut c.enabled)?;
         env_num(&get, "BIDX_CACHE__MAX_ENTRIES", &mut c.max_entries)?;
@@ -534,6 +558,9 @@ impl Config {
         }
         if self.server.max_requests_per_conn == 0 {
             return invalid("server.max_requests_per_conn must be > 0");
+        }
+        if !(1..=22).contains(&self.server.compression_zstd_level) {
+            return invalid("server.compression_zstd_level must be in 1..=22");
         }
         if self.cache.enabled && self.cache.max_entries == 0 {
             return invalid("cache.max_entries must be > 0 when the cache is enabled");
@@ -701,6 +728,9 @@ struct FileServer {
     drain_delay_secs: Option<u64>,
     shutdown_timeout_secs: Option<u64>,
     trust_forwarded_for: Option<bool>,
+    compression_enabled: Option<bool>,
+    compression_min_bytes: Option<usize>,
+    compression_zstd_level: Option<i32>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -807,6 +837,9 @@ impl FileConfig {
             set(&mut d.drain_delay_secs, s.drain_delay_secs);
             set(&mut d.shutdown_timeout_secs, s.shutdown_timeout_secs);
             set(&mut d.trust_forwarded_for, s.trust_forwarded_for);
+            set(&mut d.compression_enabled, s.compression_enabled);
+            set(&mut d.compression_min_bytes, s.compression_min_bytes);
+            set(&mut d.compression_zstd_level, s.compression_zstd_level);
         }
         if let Some(c) = self.cache {
             let d = &mut cfg.cache;
@@ -1243,6 +1276,9 @@ mod tests {
                 drain_delay_secs: 1,
                 shutdown_timeout_secs: 2,
                 trust_forwarded_for: true,
+                compression_enabled: true,
+                compression_min_bytes: 1024,
+                compression_zstd_level: 3,
             }
         );
         assert_eq!(
@@ -1277,6 +1313,9 @@ mod tests {
             ("BIDX_SERVER__DRAIN_DELAY_SECS", "0"),
             ("BIDX_SERVER__SHUTDOWN_TIMEOUT_SECS", "1"),
             ("BIDX_SERVER__TRUST_FORWARDED_FOR", "yes"),
+            ("BIDX_SERVER__COMPRESSION_ENABLED", "0"),
+            ("BIDX_SERVER__COMPRESSION_MIN_BYTES", "2048"),
+            ("BIDX_SERVER__COMPRESSION_ZSTD_LEVEL", "7"),
             ("BIDX_CACHE__ENABLED", "0"),
             ("BIDX_CACHE__MAX_ENTRIES", "5"),
             ("BIDX_CACHE__TIP_TTL_MS", "6"),
@@ -1297,6 +1336,9 @@ mod tests {
             (0, 1)
         );
         assert!(c.server.trust_forwarded_for);
+        assert!(!c.server.compression_enabled);
+        assert_eq!(c.server.compression_min_bytes, 2048);
+        assert_eq!(c.server.compression_zstd_level, 7);
         assert!(!c.cache.enabled);
         assert_eq!(
             (
@@ -1423,6 +1465,8 @@ mod tests {
             &|c| c.server.max_requests_per_conn = 0,
             "max_requests_per_conn",
         );
+        check(&|c| c.server.compression_zstd_level = 0, "compression_zstd_level");
+        check(&|c| c.server.compression_zstd_level = 23, "compression_zstd_level");
         check(&|c| c.cache.max_entries = 0, "max_entries");
         check(&|c| c.auth.required = true, "no auth.keys");
         check(&|c| c.auth.keys = vec![key("", "t", 0.0, 1.0)], "names");

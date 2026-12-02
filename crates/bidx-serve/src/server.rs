@@ -12,6 +12,7 @@
 //!   request. [`serve_until`] returns once workers finish or
 //!   `shutdown_timeout` passes.
 
+use crate::compression::{self, ContentCoding};
 use crate::config::ServerConfig;
 use crate::service::{HttpResponse, Request, Service};
 use crate::shutdown::Shutdown;
@@ -157,20 +158,42 @@ pub fn read_request<R: BufRead>(
     Ok(Some(req))
 }
 
-/// Serialize one response. Buffered: headers and body go out in one write.
+/// Serialize one response with no compression. Kept as the stable public
+/// entry point for callers that do not negotiate content codings.
 pub fn write_response<W: Write>(
     w: &mut W,
     resp: &HttpResponse,
     keep_alive: bool,
 ) -> std::io::Result<()> {
-    let (status, reason, ct, len, cc) = (
+    write_response_encoded(w, resp, keep_alive, ContentCoding::Identity, false)
+}
+
+/// Serialize one response. Buffered: headers and body go out in one write.
+pub fn write_response_encoded<W: Write>(
+    w: &mut W,
+    resp: &HttpResponse,
+    keep_alive: bool,
+    coding: ContentCoding,
+    advertise_vary: bool,
+) -> std::io::Result<()> {
+    let (status, reason, ct, cc) = (
         resp.status,
         resp.reason(),
         resp.content_type,
-        resp.body.len(),
         resp.cache_control,
     );
-    write!(w, "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {len}\r\nCache-Control: {cc}\r\n")?;
+    write!(w, "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\n")?;
+    if coding != ContentCoding::Identity {
+        write!(w, "Content-Encoding: {}\r\n", coding.as_str())?;
+    }
+    if advertise_vary {
+        w.write_all(b"Vary: Accept-Encoding\r\n")?;
+    }
+    write!(
+        w,
+        "Content-Length: {}\r\nCache-Control: {cc}\r\n",
+        resp.body.len()
+    )?;
     if let Some(s) = resp.retry_after {
         write!(w, "Retry-After: {s}\r\n")?;
     }
@@ -273,15 +296,42 @@ async fn write_response_async<W: tokio::io::AsyncWrite + Unpin>(
     w: &mut W,
     resp: &HttpResponse,
     keep_alive: bool,
+    coding: ContentCoding,
+    advertise_vary: bool,
 ) -> std::io::Result<()> {
     let mut head = Vec::with_capacity(256 + resp.body.len());
-    write_response(&mut Cursor::new(&mut head), resp, keep_alive)?;
+    write_response_encoded(&mut Cursor::new(&mut head), resp, keep_alive, coding, advertise_vary)?;
     tokio::time::timeout(IO_TIMEOUT, async {
         w.write_all(&head).await?;
         w.flush().await
     })
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))?
+}
+
+/// Negotiate and apply compression to a response using the server config.
+fn encode_response(
+    resp: &mut HttpResponse,
+    cfg: &ServerConfig,
+    accept_encoding: Option<&str>,
+) -> ContentCoding {
+    if !cfg.compression_enabled
+        || resp.body.len() < cfg.compression_min_bytes
+        || !compression::compressible_content_type(resp.content_type)
+    {
+        return ContentCoding::Identity;
+    }
+    let coding = compression::negotiate(accept_encoding);
+    if coding == ContentCoding::Identity {
+        return coding;
+    }
+    match compression::compress(coding, resp.body.as_bytes(), cfg.compression_zstd_level) {
+        Ok(out) => {
+            resp.body = out.body.into();
+            out.coding
+        }
+        Err(_) => ContentCoding::Identity,
+    }
 }
 
 async fn handle_connection_async(
@@ -307,22 +357,33 @@ async fn handle_connection_async(
             Ok(Ok(None)) | Err(_) => return,
             Ok(Err(_)) => {
                 let bad = HttpResponse::json(400, "{\"error\":\"bad request\"}".to_string());
-                let _ = write_response_async(&mut write_half, &bad, false).await;
+                let _ = write_response_async(
+                    &mut write_half,
+                    &bad,
+                    false,
+                    ContentCoding::Identity,
+                    false,
+                )
+                .await;
                 return;
             }
         };
         served += 1;
+        let accept_encoding = req.header("accept-encoding").map(str::to_owned);
         let svc_c = Arc::clone(&svc);
         let req_ka = req.keep_alive;
-        let resp = match tokio::task::spawn_blocking(move || svc_c.handle(&req)).await {
+        let mut resp = match tokio::task::spawn_blocking(move || svc_c.handle(&req)).await {
             Ok(r) => r,
             Err(_) => return,
         };
+        let cfg = &svc.cfg.server;
+        let coding = encode_response(&mut resp, cfg, accept_encoding.as_deref());
+        let advertise_vary = cfg.compression_enabled;
         let keep = req_ka
             && opts.keep_alive.is_some()
             && served < opts.max_requests_per_conn
             && !stop.is_stopping();
-        if write_response_async(&mut write_half, &resp, keep)
+        if write_response_async(&mut write_half, &resp, keep, coding, advertise_vary)
             .await
             .is_err()
             || !keep
@@ -629,6 +690,74 @@ mod tests {
         assert!(s.contains("Cache-Control: public, max-age=60\r\n"));
         assert!(s.contains("Connection: keep-alive\r\n"));
         assert!(!s.contains("Retry-After"));
+    }
+
+    #[test]
+    fn write_response_encoded_emits_gzip_headers_and_roundtrips_body() {
+        let payload = "{\"hello\":\"world\"}".repeat(64);
+        let mut r = HttpResponse::json(200, payload.clone());
+        let out = compression::maybe_compress(
+            true,
+            1,
+            3,
+            Some("gzip"),
+            r.content_type,
+            r.body.as_bytes(),
+        )
+        .unwrap();
+        r.body = out.body.clone().into();
+        let mut wire = Vec::new();
+        write_response_encoded(&mut wire, &r, false, out.coding, true).unwrap();
+        let text = String::from_utf8_lossy(&wire);
+        assert!(text.contains("Content-Encoding: gzip\r\n"));
+        assert!(text.contains("Vary: Accept-Encoding\r\n"));
+        assert!(text.contains(&format!("Content-Length: {}\r\n", out.body.len())));
+        let split = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        let mut decoded = String::new();
+        GzDecoder::new(&wire[split..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn encode_response_respects_config_threshold_and_negotiation() {
+        let mut cfg = ServerConfig::default();
+        let mut resp = HttpResponse::json(200, "x".repeat(2048));
+        assert_eq!(
+            encode_response(&mut resp, &cfg, Some("zstd")),
+            ContentCoding::Zstd
+        );
+        assert!(resp.body.len() < 2048);
+
+        let mut resp = HttpResponse::json(200, "small".into());
+        assert_eq!(
+            encode_response(&mut resp, &cfg, Some("gzip")),
+            ContentCoding::Identity
+        );
+
+        cfg.compression_enabled = false;
+        let mut resp = HttpResponse::json(200, "x".repeat(2048));
+        assert_eq!(
+            encode_response(&mut resp, &cfg, Some("gzip")),
+            ContentCoding::Identity
+        );
+        assert_eq!(resp.body.len(), 2048);
+
+        cfg.compression_enabled = true;
+        let mut resp = HttpResponse::text(200, "y".repeat(2048));
+        assert_eq!(
+            encode_response(&mut resp, &cfg, None),
+            ContentCoding::Identity
+        );
+
+        let mut resp = HttpResponse::binary(200, vec![7u8; 2048]);
+        assert_eq!(
+            encode_response(&mut resp, &cfg, Some("gzip")),
+            ContentCoding::Gzip
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@
 
 pub mod address;
 pub mod cache;
+pub mod compression;
 pub mod config;
 pub mod electrum;
 pub mod electrum_server;

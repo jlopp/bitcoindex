@@ -163,6 +163,7 @@ hosts and secrets without editing the file:
 | `BIDX_CLICKHOUSE__SCHEME` | `clickhouse.scheme`. |
 | `BIDX_SERVER__WORKERS` / `__QUEUE` / `__KEEP_ALIVE_SECS` / `__MAX_REQUESTS_PER_CONN` | `server.*`. |
 | `BIDX_SERVER__DRAIN_DELAY_SECS` / `__SHUTDOWN_TIMEOUT_SECS` / `__TRUST_FORWARDED_FOR` | `server.*`. |
+| `BIDX_SERVER__COMPRESSION_ENABLED` / `__COMPRESSION_MIN_BYTES` / `__COMPRESSION_ZSTD_LEVEL` | gzip/zstd response compression (`server.compression_*`; default on, >=1024 bytes, zstd level 3). |
 | `BIDX_CACHE__ENABLED` / `__MAX_ENTRIES` / `__TIP_TTL_MS` / `__ADDRESS_TTL_MS` / `__IMMUTABLE_TTL_SECS` / `__CONFIRMATIONS` | `cache.*`. |
 | `BIDX_AUTH__REQUIRED` | `auth.required`. |
 | `BIDX_AUTH__KEYS` | Replaces `auth.keys`: `name:token[:rps[:burst]]`, comma-separated. |

@@ -564,8 +564,12 @@ impl<'a> Esplora<'a> {
         let mut in_pos = 0usize;
         let mut out_pos = 0usize;
         let net = self.network();
+        // One input/output per tx is the common shape; pre-sizing avoids the
+        // repeated reallocation of a bare `Vec::new()` on block pages.
+        let in_per_tx = (inputs.len() / txs.len().max(1)).max(1);
+        let out_per_tx = (outputs.len() / txs.len().max(1)).max(1);
         for tx in &txs {
-            let mut vin = Vec::new();
+            let mut vin = Vec::with_capacity(in_per_tx);
             while in_pos < inputs.len() && inputs[in_pos].tx_index == tx.tx_index {
                 let i = &inputs[in_pos];
                 let is_cb = i.is_coinbase != 0
@@ -591,7 +595,7 @@ impl<'a> Esplora<'a> {
                 }));
                 in_pos += 1;
             }
-            let mut vout = Vec::new();
+            let mut vout = Vec::with_capacity(out_per_tx);
             while out_pos < outputs.len() && outputs[out_pos].tx_index == tx.tx_index {
                 let o = &outputs[out_pos];
                 vout.push(render_txout_value(

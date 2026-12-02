@@ -860,8 +860,32 @@ fn render_esplora(r: esplora::Response) -> HttpResponse {
     if let Some(text) = r.text {
         return HttpResponse::text(r.status, text);
     }
-    let body = serde_json::to_string(&r.body).unwrap_or_else(|_| "{}".to_string());
-    HttpResponse::json(r.status, body)
+    // Serialize straight into a reusable byte buffer: `to_string` would
+    // allocate a String and then `Body::from` would copy it into an Arc.
+    // A `Vec` also lets serde_json use its io writer path without a second
+    // full-size allocation for large block/tx pages.
+    let mut buf = Vec::with_capacity(json_capacity_hint(&r.body));
+    if serde_json::to_writer(&mut buf, &r.body).is_err() {
+        buf.clear();
+        buf.extend_from_slice(b"{}");
+    }
+    HttpResponse {
+        status: r.status,
+        content_type: "application/json",
+        body: buf.into(),
+        cache_control: CacheControl::NoStore,
+        retry_after: None,
+    }
+}
+
+/// Estimate the serialized size so the JSON writer rarely grows the buffer.
+fn json_capacity_hint(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Array(a) => 2 + a.len().saturating_mul(64),
+        serde_json::Value::Object(o) => 2 + o.len().saturating_mul(48),
+        serde_json::Value::String(s) => s.len() + 2,
+        _ => 32,
+    }
 }
 
 fn height_freshness(v: Option<&serde_json::Value>) -> Freshness {
