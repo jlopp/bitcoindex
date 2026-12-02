@@ -962,90 +962,23 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     };
 
     if let Some((loader, profile)) = ch_finalize {
-        let t_post = std::time::Instant::now();
         // The daemon's snapshot+tail replay can supply a complete live UTXO
         // store even when ClickHouse rows came from the rev-file parallel path.
         // Export it directly instead of forcing the full SQL collapse.
-        let prebuilt_export = if start == 0 && cfg.prebuilt_utxo_export.is_some() {
-            let path = cfg.prebuilt_utxo_export.as_ref().unwrap();
-            let store = UtxoStore::open_live(path)
-                .context("open prebuilt UTXO store for direct live export")?;
-            let live_count = export_live_utxos(&store, &loader)
-                .context("export prebuilt live UTXOs to ClickHouse")?;
-            info!(
-                live_utxos = live_count,
-                "exported prebuilt snapshot UTXO set to ClickHouse"
-            );
-            true
+        let export = if start == 0 && cfg.prebuilt_utxo_export.is_some() {
+            Some(LiveUtxoExport::Prebuilt(
+                cfg.prebuilt_utxo_export.as_deref().unwrap(),
+            ))
+        } else if should_export_live_utxos(
+            start,
+            utxo_backend.as_ref(),
+            cfg.orphan_blocks.as_deref(),
+        ) {
+            live_utxo_export_for_backend(utxo_backend.as_ref())
         } else {
-            false
+            None
         };
-        // When indexing from genesis with no skipped orphan gaps and a live
-        // RocksDB UTXO store (`Single` or flushed `Sharded`), stream `utxo`
-        // directly into `utxos_by_address` instead of scanning + collapsing
-        // 6.17B `outputs UNION ALL inputs` rows in ClickHouse. When
-        // `--use-rev-files` (`RevResolved`) is active without a prebuilt store,
-        // ClickHouse computes `utxos_by_address` via SQL collapse automatically.
-        let skip_utxos_by_address = if prebuilt_export {
-            true
-        } else if should_export_live_utxos(start, utxo_backend.as_ref(), cfg.orphan_blocks.as_deref()) {
-            let t_exp = std::time::Instant::now();
-            match utxo_backend.as_ref() {
-                UtxoBackend::Single(store) => {
-                    let live_count = export_live_utxos(store, &loader)
-                        .context("export live UTXOs from RocksDB to ClickHouse")?;
-                    info!(
-                        live_utxos = live_count,
-                        elapsed_ms = t_exp.elapsed().as_millis() as u64,
-                        "exported live UTXO snapshot to ClickHouse"
-                    );
-                    true
-                }
-                UtxoBackend::Sharded(engine) => {
-                    let live_count = export_live_utxos(engine.backing(), &loader)
-                        .context("export live UTXOs from ShardedUtxoEngine to ClickHouse")?;
-                    info!(
-                        live_utxos = live_count,
-                        elapsed_ms = t_exp.elapsed().as_millis() as u64,
-                        "exported live UTXO snapshot to ClickHouse"
-                    );
-                    true
-                }
-                UtxoBackend::Flat(engine) => {
-                    let live_count = export_live_utxos_flat(engine, &loader)
-                        .context("export live UTXOs from FlatUtxoEngine to ClickHouse")?;
-                    info!(
-                        live_utxos = live_count,
-                        elapsed_ms = t_exp.elapsed().as_millis() as u64,
-                        "exported live flat UTXO snapshot to ClickHouse"
-                    );
-                    true
-                }
-                UtxoBackend::RevResolved => false,
-            }
-        } else {
-            false
-        };
-        let skip_scripthash_map = true;
-        loader
-            .finish_streaming_load_with(bidx_loader::BulkLoadOptions {
-                profile,
-                skip_utxos_by_address,
-                skip_scripthash_map,
-            })
-            .context("finalize ClickHouse derived indexes and views")?;
-        let (addr_n, sh_n) = loader
-            .rebuild_address_and_scripthash_par(
-                |ty, hash| bidx_serve::address::render_address(network, ty, hash),
-                bidx_serve::address::scripthash_of,
-            )
-            .context("rebuild address_prefix and scripthash_map")?;
-        info!(
-            address_prefix_rows = addr_n,
-            scripthash_map_rows = sh_n,
-            post_load_ms = t_post.elapsed().as_millis() as u64,
-            "rebuilt address_prefix and scripthash_map in fused binary pass"
-        );
+        run_post_load_lanes(&loader, network, profile, export)?;
     }
 
     progress.finish_with_message("parse complete");
@@ -1408,40 +1341,14 @@ fn run_parse_parallel_partitions(
     };
 
     if let Some((loader, profile)) = ch_finalize {
-        let t_post = std::time::Instant::now();
-        let mut skip_utxos_by_address = false;
-        if let Some(path) = cfg.prebuilt_utxo_export.as_ref() {
-            if start == 0 {
-                let store = UtxoStore::open_live(path)
-                    .context("open prebuilt UTXO store for parallel-partition export")?;
-                let live_count = export_live_utxos(&store, &loader)
-                    .context("export prebuilt snapshot UTXOs to ClickHouse")?;
-                info!(
-                    live_utxos = live_count,
-                    "exported prebuilt snapshot UTXO set to ClickHouse"
-                );
-                skip_utxos_by_address = true;
-            }
-        }
-        loader
-            .finish_streaming_load_with(bidx_loader::BulkLoadOptions {
-                profile,
-                skip_utxos_by_address,
-                skip_scripthash_map: true,
-            })
-            .context("finalize ClickHouse derived indexes and views")?;
-        let (addr_n, sh_n) = loader
-            .rebuild_address_and_scripthash_par(
-                |ty, hash| bidx_serve::address::render_address(network, ty, hash),
-                bidx_serve::address::scripthash_of,
-            )
-            .context("rebuild address_prefix and scripthash_map")?;
-        info!(
-            address_prefix_rows = addr_n,
-            scripthash_map_rows = sh_n,
-            post_load_ms = t_post.elapsed().as_millis() as u64,
-            "rebuilt address_prefix and scripthash_map in fused binary pass"
-        );
+        let export = if start == 0 {
+            cfg.prebuilt_utxo_export
+                .as_deref()
+                .map(LiveUtxoExport::Prebuilt)
+        } else {
+            None
+        };
+        run_post_load_lanes(&loader, network, profile, export)?;
     }
 
     progress.finish_with_message("parallel partition parse complete");
@@ -1473,6 +1380,163 @@ impl From<ExportLiveUtxoErr> for bidx_loader::LoadError {
             ExportLiveUtxoErr::Utxo(ue) => bidx_loader::LoadError::Client(ue.to_string()),
         }
     }
+}
+
+/// A live UTXO source for the post-load direct-export lane.
+enum LiveUtxoExport<'a> {
+    /// Snapshot store produced by the daemon's `dumptxoutset` + tail replay.
+    Prebuilt(&'a Path),
+    /// Single-store RocksDB backend.
+    Single(&'a UtxoStore),
+    /// Flushed sharded engine's backing store.
+    Sharded(&'a ShardedUtxoEngine),
+    /// Flat Robin-Hood mmap engine.
+    Flat(&'a FlatUtxoEngine),
+}
+
+/// Select the direct-export lane for a UTXO backend, or `None` when the
+/// backend has no complete live store (`RevResolved`).
+fn live_utxo_export_for_backend(backend: &UtxoBackend) -> Option<LiveUtxoExport<'_>> {
+    match backend {
+        UtxoBackend::Single(store) => Some(LiveUtxoExport::Single(store.as_ref())),
+        UtxoBackend::Sharded(engine) => Some(LiveUtxoExport::Sharded(engine.as_ref())),
+        UtxoBackend::Flat(engine) => Some(LiveUtxoExport::Flat(engine.as_ref())),
+        UtxoBackend::RevResolved => None,
+    }
+}
+
+/// Execute one direct-export lane, preserving the context strings each backend
+/// historically surfaced.
+fn export_live_utxos_lane(
+    kind: LiveUtxoExport<'_>,
+    loader: &bidx_loader::ChLoader,
+) -> Result<usize> {
+    let t_exp = std::time::Instant::now();
+    match kind {
+        LiveUtxoExport::Prebuilt(path) => {
+            let store = UtxoStore::open_live(path)
+                .context("open prebuilt UTXO store for direct live export")?;
+            let n = export_live_utxos(&store, loader)
+                .context("export prebuilt live UTXOs to ClickHouse")?;
+            info!(
+                live_utxos = n,
+                elapsed_ms = t_exp.elapsed().as_millis() as u64,
+                "exported prebuilt snapshot UTXO set to ClickHouse"
+            );
+            Ok(n)
+        }
+        LiveUtxoExport::Single(store) => {
+            let n = export_live_utxos(store, loader)
+                .context("export live UTXOs from RocksDB to ClickHouse")?;
+            info!(
+                live_utxos = n,
+                elapsed_ms = t_exp.elapsed().as_millis() as u64,
+                "exported live UTXO snapshot to ClickHouse"
+            );
+            Ok(n)
+        }
+        LiveUtxoExport::Sharded(engine) => {
+            let n = export_live_utxos(engine.backing(), loader)
+                .context("export live UTXOs from ShardedUtxoEngine to ClickHouse")?;
+            info!(
+                live_utxos = n,
+                elapsed_ms = t_exp.elapsed().as_millis() as u64,
+                "exported live UTXO snapshot to ClickHouse"
+            );
+            Ok(n)
+        }
+        LiveUtxoExport::Flat(engine) => {
+            let n = export_live_utxos_flat(engine, loader)
+                .context("export live UTXOs from FlatUtxoEngine to ClickHouse")?;
+            info!(
+                live_utxos = n,
+                elapsed_ms = t_exp.elapsed().as_millis() as u64,
+                "exported live flat UTXO snapshot to ClickHouse"
+            );
+            Ok(n)
+        }
+    }
+}
+
+/// Run the three independent post-load lanes concurrently:
+///
+/// * direct live-UTXO export (when a complete store exists),
+/// * Wave 1 + Wave 2 derived-index construction,
+/// * fused `address_prefix` + `scripthash_map` rebuild.
+///
+/// The lanes touch disjoint tables. Materialized views remain disabled until
+/// every lane succeeds, then [`ChLoader::recreate_materialized_views`] enables
+/// live fan-out in one final step. Concurrency is bounded to these three lanes;
+/// the derived lane itself keeps its `BACKFILL_CONCURRENCY` pool.
+fn run_post_load_lanes(
+    loader: &bidx_loader::ChLoader,
+    network: bidx_core::Network,
+    profile: bidx_loader::schema::IndexProfile,
+    export: Option<LiveUtxoExport<'_>>,
+) -> Result<(usize, usize)> {
+    let t_post = std::time::Instant::now();
+    let opts = bidx_loader::BulkLoadOptions {
+        profile,
+        skip_utxos_by_address: export.is_some(),
+        // The fused lane below always rebuilds scripthash_map.
+        skip_scripthash_map: true,
+    };
+
+    let (export_join, derived_join, fused_join) = std::thread::scope(|scope| {
+        let export_handle = export.map(|kind| {
+            scope.spawn(move || export_live_utxos_lane(kind, loader))
+        });
+        let derived_handle = scope.spawn(|| {
+            loader
+                .build_derived_indexes(opts)
+                .context("finalize ClickHouse derived indexes and views")
+        });
+        let fused_handle = scope.spawn(|| {
+            loader
+                .rebuild_address_and_scripthash_par(
+                    |ty, hash| bidx_serve::address::render_address(network, ty, hash),
+                    bidx_serve::address::scripthash_of,
+                )
+                .context("rebuild address_prefix and scripthash_map")
+        });
+        (
+            export_handle.map(|h| h.join()),
+            derived_handle.join(),
+            fused_handle.join(),
+        )
+    });
+
+    // Preserve the historical error precedence: export, derived waves, fused
+    // rebuild, then MV recreation.
+    let live_utxos = match export_join {
+        Some(Ok(res)) => res?,
+        // coverage-exempt: a panic in a lane thread is a fatal runtime bug, not
+        // a recoverable parse outcome; mirrors the consumer-thread join guards.
+        Some(Err(_)) => return Err(anyhow::anyhow!("live UTXO export lane panicked")),
+        None => 0,
+    };
+    match derived_join {
+        Ok(res) => res?,
+        // coverage-exempt: see above.
+        Err(_) => return Err(anyhow::anyhow!("derived-index lane panicked")),
+    }
+    let (addr_n, sh_n) = match fused_join {
+        Ok(res) => res?,
+        // coverage-exempt: see above.
+        Err(_) => return Err(anyhow::anyhow!("address/scripthash lane panicked")),
+    };
+
+    loader
+        .recreate_materialized_views(profile)
+        .context("finalize ClickHouse derived indexes and views")?;
+    info!(
+        live_utxos,
+        address_prefix_rows = addr_n,
+        scripthash_map_rows = sh_n,
+        post_load_ms = t_post.elapsed().as_millis() as u64,
+        "post-load lanes complete"
+    );
+    Ok((addr_n, sh_n))
 }
 
 fn export_live_utxos(

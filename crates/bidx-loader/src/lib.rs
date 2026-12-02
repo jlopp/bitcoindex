@@ -584,8 +584,28 @@ impl ChLoader {
     ///    parallel;
     /// 2. Compute Wave 2 (`address_stats` in-order from `address_history`);
     /// 3. Recreate the materialized views configured for `opts.profile`.
+    ///
+    /// This is the serial entry point used by `bidx load` and callers that do
+    /// not run post-load lanes. The `bidx run` pipeline calls
+    /// [`Self::build_derived_indexes`] concurrently with UTXO export and the
+    /// fused address/scripthash rebuild, then calls
+    /// [`Self::recreate_materialized_views`] after all lanes finish.
     pub fn finish_streaming_load_with(&self, opts: BulkLoadOptions) -> Result<(), LoadError> {
         let t_total = Instant::now();
+        self.build_derived_indexes(opts)?;
+        let t_mv = Instant::now();
+        self.recreate_materialized_views(opts.profile)?;
+        let mv_ms = t_mv.elapsed().as_millis() as u64;
+        let total_ms = t_total.elapsed().as_millis() as u64;
+        tracing::info!(mv_ms, total_ms, "ClickHouse streaming load finalization complete");
+        Ok(())
+    }
+
+    /// Wave 1 + Wave 2 derived-index construction only. Materialized views are
+    /// left disabled so callers can run independent post-load lanes (live UTXO
+    /// export, fused address/scripthash rebuild) concurrently before
+    /// [`Self::recreate_materialized_views`].
+    pub fn build_derived_indexes(&self, opts: BulkLoadOptions) -> Result<(), LoadError> {
         tracing::info!(?opts, "restoring projections and building derived index tables in parallel");
         let [mut wave1, wave2] = schema::backfill_derived_index_waves(
             &self.cfg.database,
@@ -621,15 +641,24 @@ impl ChLoader {
         })?;
         let wave2_ms = t_wave2.elapsed().as_millis() as u64;
         tracing::info!(tasks = wave2_count, wave2_ms, "ClickHouse Wave 2 backfills complete");
+        Ok(())
+    }
 
+    /// Recreate the materialized views for `profile` after all post-load lanes
+    /// (derived indexes, direct UTXO export, fused address/scripthash rebuild)
+    /// have completed. Keeping this as the final step prevents live inserts
+    /// from fanning out into half-built derived tables.
+    pub fn recreate_materialized_views(
+        &self,
+        profile: schema::IndexProfile,
+    ) -> Result<(), LoadError> {
         let t_mv = Instant::now();
         tracing::info!("recreating materialized views for live tracking");
-        let mvs = schema::materialized_views_for_profile(&self.cfg.database, opts.profile);
+        let mvs = schema::materialized_views_for_profile(&self.cfg.database, profile);
         let mv_count = mvs.len();
         self.run_multiquery(&mvs)?;
         let mv_ms = t_mv.elapsed().as_millis() as u64;
-        let total_ms = t_total.elapsed().as_millis() as u64;
-        tracing::info!(mv_count, mv_ms, wave1_ms, wave2_ms, total_ms, "ClickHouse streaming load finalization complete");
+        tracing::info!(mv_count, mv_ms, "materialized views recreated");
         Ok(())
     }
 
@@ -2576,6 +2605,43 @@ mod tests {
             Err(LoadError::Client(_))
         ));
         let _ = std::fs::remove_file(&pipe_fail);
+    }
+
+    #[test]
+    fn build_derived_indexes_leaves_mvs_disabled_until_recreate() {
+        let _g = fork_guard();
+        let client = logging_client("lane-split", false);
+        let loader = loader_with(client.clone());
+        let opts = BulkLoadOptions {
+            profile: schema::IndexProfile::Serving,
+            skip_utxos_by_address: true,
+            skip_scripthash_map: true,
+        };
+        loader.build_derived_indexes(opts).unwrap();
+        let build_log = read_log(&client);
+        // Derived construction runs waves but must not re-enable live fan-out.
+        assert!(build_log.contains("INSERT INTO db.address_history "));
+        assert!(build_log.contains("INSERT INTO db.address_stats "));
+        assert!(!build_log.contains("CREATE MATERIALIZED VIEW"));
+        // Serving profile omits the full-only analytical objects.
+        assert!(!build_log.contains("INSERT INTO db.blocks_by_miner "));
+        assert!(!build_log.contains("MATERIALIZE PROJECTION blocks_by_time"));
+        assert!(!build_log.contains("MATERIALIZE PROJECTION outputs_by_script_type"));
+        assert!(!build_log.contains("MATERIALIZE PROJECTION spends_by_spent_height"));
+        assert!(build_log.contains("MATERIALIZE PROJECTION blocks_by_hash"));
+
+        loader
+            .recreate_materialized_views(schema::IndexProfile::Serving)
+            .unwrap();
+        let mv_log = read_log(&client);
+        assert!(mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.address_history_fund_mv"));
+        assert!(mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.scripthash_map_mv"));
+        assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.blocks_by_miner_mv"));
+        assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.inputs_by_prev_output_mv"));
+        assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.outputs_by_address_mv"));
+        assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.spends_by_address_mv"));
+        let _ = std::fs::remove_file(&client);
+        let _ = std::fs::remove_file(format!("{}.log", client.display()));
     }
 
     #[test]
