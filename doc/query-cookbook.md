@@ -214,8 +214,10 @@ GROUP BY script_type ORDER BY outputs DESC;
 
 ## Spends
 
-The `spends` table is the derived join: one row per input, enriched with the
-spent output's value, script type, address hash, and creation height.
+Spend data lives on the `inputs` table (Schema v3+): every input row carries
+`spent_value_sat`, `spent_script_type`, `spent_address_hash`, and
+`spent_height` enriched from the output it spends. `prev_txid`/`prev_vout`
+identify the outpoint.
 
 ### Is an output spent? (outspend lookup)
 
@@ -250,21 +252,22 @@ ORDER BY o.output_index;
 
 ```sql
 SELECT sum(spent_value_sat) AS spent_sat, count() AS inputs
-FROM bitcoin.spends
-WHERE height = 840000;
+FROM bitcoin.inputs
+WHERE height = 840000 AND is_coinbase = 0;
 ```
 
 ### How long outputs sat before being spent (lifespan)
 
-The `spends_by_spent_height` projection orders by `(spent_height, height)`.
+The `spends_by_spent_height` aggregate projection on `inputs` groups by
+`(spent_height, height)`.
 
 ```sql
 SELECT
   (height - spent_height)         AS lifespan_blocks,
   count()                         AS spends,
   sum(spent_value_sat)            AS value_sat
-FROM bitcoin.spends
-WHERE height BETWEEN 839000 AND 840000
+FROM bitcoin.inputs
+WHERE height BETWEEN 839000 AND 840000 AND is_coinbase = 0
 GROUP BY lifespan_blocks
 ORDER BY lifespan_blocks;
 ```
@@ -276,13 +279,13 @@ CDD = value (in BTC) x age (in days) for each spent output.
 ```sql
 SELECT
   sum(spent_value_sat / 1e8 * (height - spent_height) / 144.0) AS cdd
-FROM bitcoin.spends
-WHERE height BETWEEN 839000 AND 840000;
+FROM bitcoin.inputs
+WHERE height BETWEEN 839000 AND 840000 AND is_coinbase = 0;
 ```
 
 ## Addresses
 
-Every address-keyed index is derived from `outputs`/`spends` and excludes
+Every address-keyed index is derived from `outputs`/`inputs` and excludes
 `OP_RETURN`.
 
 ### Address balance and stats (Esplora `chain_stats`)
@@ -466,8 +469,8 @@ SELECT
   s.height AS spent_at,
   o.value_sat
 FROM bitcoin.outputs o
-JOIN bitcoin.spends s
-  ON s.spent_txid = o.txid AND s.spent_vout = o.output_index
+JOIN bitcoin.inputs s
+  ON s.prev_txid = o.txid AND s.prev_vout = o.output_index
 WHERE o.txid = unhex('<byte-reversed txid>') AND o.output_index = 0;
 ```
 
@@ -484,7 +487,8 @@ ORDER BY height;
 ## Performance notes
 
 - **Projections are automatic.** ClickHouse picks `blocks_by_hash`,
-  `blocks_by_time`, `outputs_by_script_type`, `spends_by_spent_height` on its
+  `blocks_by_time`, `outputs_by_script_type`, and the `inputs`
+  `spends_by_spent_height` projection on its
   own — don't reference them in SQL.
 - **Skip indexes** (`idx_blocks_time`, `idx_outputs_value`, `idx_txs_fee`)
   prune granules for range predicates. Keep `time`, `value_sat` and `fee`

@@ -16,7 +16,6 @@ wins — see [Keeping this document honest](#keeping-this-document-honest).
   - [`transactions`](#transactions)
   - [`inputs`](#inputs)
   - [`outputs`](#outputs)
-  - [`spends`](#spends)
   - [`witnesses` (optional)](#witnesses-optional)
 - [Index tables](#index-tables)
   - [`transactions_by_txid`](#transactions_by_txid)
@@ -72,7 +71,7 @@ query return nothing?" surprises.
 
 ## Base entity tables
 
-The five core tables are bulk-loaded from Parquet (one part-file set per
+The four core tables are bulk-loaded from Parquet (one part-file set per
 entity). They are the source of truth; every index table below is derived from
 them.
 
@@ -141,9 +140,16 @@ One row per transaction input, ordered by `(height, tx_index, input_index)`.
 | `witness_items` | `UInt32` | Number of witness stack items. |
 | `witness_bytes` | `UInt32` | Total witness payload size in bytes. |
 | `is_coinbase` | `UInt8` | 1 if this is the coinbase input, else 0. |
+| `spent_value_sat` | `UInt64` | Value of the spent output, in satoshis. |
+| `spent_script_type` | `UInt8` | Script type of the spent output. |
+| `spent_address_hash` | `FixedString(32)` | Address hash of the spent output. |
+| `spent_height` | `UInt32` | Height at which the spent output was created. |
 
 - Engine: `MergeTree`, `PARTITION BY intDiv(height, 10000)`,
   `ORDER BY (height, tx_index, input_index)`.
+- Spend columns are the enriched half of the old standalone `spends` table:
+  one `inputs` row already carries its spent-output context, so all spend
+  queries read from `inputs` directly (Schema v3+).
 
 ### `outputs`
 
@@ -166,31 +172,6 @@ This is the table every address-keyed index is derived from.
 - Projection: `outputs_by_script_type` (order by `(script_type, height)`;
   `IndexProfile::Full` only).
 - Skip index: `idx_outputs_value` (minmax on `value_sat`, granularity 4).
-
-### `spends`
-
-One row per input, enriched with the spent output's data. This is the derived
-join that powers fees, balances and coin-flow queries — everything you would
-otherwise need to look up in `outputs` by outpoint is already here.
-
-| Column | Type | Description |
-|--------|------|-------------|
-| `height` | `UInt32` | Block height containing the *spending* transaction. |
-| `spending_tx_index` | `UInt32` | Position of the spending transaction in its block. |
-| `spending_input_index` | `UInt32` | Position of the spending input within the transaction. |
-| `spending_txid` | `FixedString(32)` | Txid of the transaction doing the spending. |
-| `spent_txid` | `FixedString(32)` | Txid of the output that was spent. |
-| `spent_vout` | `UInt32` | Output index that was spent. |
-| `spent_value_sat` | `UInt64` | Value of the spent output, in satoshis. |
-| `spent_script_type` | `UInt8` | Script type of the spent output. |
-| `spent_address_hash` | `FixedString(32)` | Address hash of the spent output. |
-| `spent_height` | `UInt32` | Height at which the spent output was created. |
-
-- Engine: `MergeTree`, `PARTITION BY intDiv(height, 10000)`,
-  `ORDER BY (height, spending_tx_index, spending_input_index)`.
-- Projection: `spends_by_spent_height` (order by `(spent_height, height)`) —
-  serves output-lifespan / coin-days-destroyed queries (`IndexProfile::Full`
-  only).
 
 ### `witnesses` (optional)
 
@@ -444,7 +425,7 @@ migrations.
 | `applied_at` | `DateTime` | When the version was recorded (default `now()`). |
 
 - Engine: `ReplacingMergeTree(applied_at)`, `ORDER BY version`.
-- Current baseline version: `1` (see `SCHEMA_VERSION` in `schema.rs`).
+- Current baseline version: `5` (see `SCHEMA_VERSION` in `schema.rs`).
 
 ## In-place indexes on base tables
 
@@ -456,7 +437,7 @@ TABLE ... ADD ... IF NOT EXISTS`.
 | `blocks_by_hash` | `blocks` | projection (`ORDER BY hash`) | block detail by hash |
 | `outputs_by_script_type` | `outputs` | projection (`ORDER BY (script_type, height)`) | type grouping |
 | `blocks_by_time` | `blocks` | projection (`ORDER BY time`) | time-ordered blocks |
-| `spends_by_spent_height` | `spends` | projection (`ORDER BY (spent_height, height)`) | lifespan / CDD |
+| `spends_by_spent_height` | `inputs` | aggregate projection (`GROUP BY spent_height, height`, `count()`/`sum(spent_value_sat)`) | lifespan / CDD |
 | `idx_blocks_time` | `blocks` | minmax skip index on `time`, gran 4 | block range by date |
 | `idx_outputs_value` | `outputs` | minmax skip index on `value_sat`, gran 4 | value-band filters |
 | `idx_txs_fee` | `transactions` | minmax skip index on `fee`, gran 4 | fee-band filters |
@@ -476,14 +457,14 @@ sync.
 | `transactions_by_txid_mv` | `transactions` | `transactions_by_txid` |
 | `inputs_by_prev_output_mv` | `inputs` | `inputs_by_prev_output` |
 | `outputs_by_address_mv` | `outputs` | `outputs_by_address` |
-| `spends_by_spent_outpoint_mv` | `spends` | `spends_by_spent_outpoint` |
-| `spends_by_address_mv` | `spends` | `spends_by_address` |
+| `spends_by_spent_outpoint_mv` | `inputs` | `spends_by_spent_outpoint` |
+| `spends_by_address_mv` | `inputs` | `spends_by_address` |
 | `address_history_fund_mv` | `outputs` | `address_history` (`kind = 0`) |
-| `address_history_spend_mv` | `spends` | `address_history` (`kind = 1`) |
+| `address_history_spend_mv` | `inputs` | `address_history` (`kind = 1`) |
 | `utxos_fund_mv` | `outputs` | `utxos_by_address` (`sign = +1`) |
-| `utxos_spend_mv` | `spends` | `utxos_by_address` (`sign = -1`) |
+| `utxos_spend_mv` | `inputs` | `utxos_by_address` (`sign = -1`) |
 | `address_stats_fund_mv` | `outputs` | `address_stats` |
-| `address_stats_spend_mv` | `spends` | `address_stats` |
+| `address_stats_spend_mv` | `inputs` | `address_stats` |
 | `blocks_by_miner_mv` | `outputs` (coinbase only) | `blocks_by_miner` |
 | `scripthash_map_mv` | `outputs` (types 2–6) | `scripthash_map` |
 
