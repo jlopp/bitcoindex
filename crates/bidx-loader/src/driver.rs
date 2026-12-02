@@ -41,6 +41,33 @@ pub trait ChTransport: Send + Sync {
     /// Stream an `INSERT INTO ... FORMAT RowBinary` (or `FORMAT Parquet`) payload.
     fn insert_bytes(&self, sql: &str, payload: &[u8]) -> Result<(), LoadError>;
 
+    /// Owned-buffer variant used by pipelined writers so an 8 MiB RowBinary
+    /// batch can be handed to a background compressor without a memcpy.
+    /// The default implementation preserves the borrowed-path semantics.
+    fn insert_bytes_owned(&self, sql: &str, payload: Vec<u8>) -> Result<(), LoadError> {
+        self.insert_bytes(sql, &payload)
+    }
+
+    /// True for transports that take ownership of insert buffers and complete
+    /// the write asynchronously (e.g. [`AsyncFlushTransport`]). Synchronous
+    /// transports keep the borrowed `&[u8]` path, which lets callers retain
+    /// their buffer capacity.
+    fn pipelined(&self) -> bool {
+        false
+    }
+
+    /// Obtain a reusable insert buffer. Pipelined transports recycle buffers
+    /// returned by their worker; the default allocates a fresh one.
+    fn take_insert_buffer(&self, capacity: usize) -> Vec<u8> {
+        Vec::with_capacity(capacity)
+    }
+
+    /// Wait until all previously enqueued inserts have completed, surfacing
+    /// the first background failure. No-op for synchronous transports.
+    fn sync(&self) -> Result<(), LoadError> {
+        Ok(())
+    }
+
     /// Stream a file from disk (`INSERT INTO ... FORMAT Parquet`).
     fn insert_file(&self, sql: &str, path: &Path) -> Result<(), LoadError>;
 }
@@ -82,6 +109,54 @@ pub fn url_encode(input: &str) -> String {
 
 /// Minimum `RowBinary` payload byte length (`4 KiB`) before applying HTTP Zstd wire compression.
 pub const ZSTD_INSERT_MIN_BYTES: usize = 4096;
+
+/// Log-backed transport used by tests (and benches) to prove that owned
+/// buffers handed to a transport preserve their full content.
+#[cfg(test)]
+pub(crate) struct MemInsertTransport {
+    pub inserts: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    pub fail: bool,
+}
+
+#[cfg(test)]
+impl MemInsertTransport {
+    pub(crate) fn new(fail: bool) -> Self {
+        Self {
+            inserts: std::sync::Mutex::new(Vec::new()),
+            fail,
+        }
+    }
+
+    pub(crate) fn recorded(&self) -> Vec<(String, Vec<u8>)> {
+        self.inserts.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl ChTransport for MemInsertTransport {
+    fn execute(&self, _sql: &str) -> Result<(), LoadError> {
+        Ok(())
+    }
+    fn query_scalar(&self, _sql: &str) -> Result<String, LoadError> {
+        Ok(String::new())
+    }
+    fn query_stream(&self, _sql: &str) -> Result<Box<dyn Read + Send>, LoadError> {
+        Ok(Box::new(std::io::empty()))
+    }
+    fn insert_bytes(&self, sql: &str, payload: &[u8]) -> Result<(), LoadError> {
+        self.insert_bytes_owned(sql, payload.to_vec())
+    }
+    fn insert_bytes_owned(&self, sql: &str, payload: Vec<u8>) -> Result<(), LoadError> {
+        if self.fail {
+            return Err(LoadError::Client("mem transport fail".into()));
+        }
+        self.inserts.lock().unwrap().push((sql.to_string(), payload));
+        Ok(())
+    }
+    fn insert_file(&self, _sql: &str, _path: &Path) -> Result<(), LoadError> {
+        Ok(())
+    }
+}
 
 /// Pooled native HTTP/HTTPS ClickHouse transport (with optional Zstd HTTP wire compression).
 #[derive(Clone)]
@@ -270,6 +345,266 @@ impl ChTransport for NativeHttpDriver {
         })?;
         Self::check_response(resp, &format!("upload of {} failed", path.display()))?;
         Ok(())
+    }
+}
+
+struct AsyncFlushJob {
+    sql: String,
+    payload: Vec<u8>,
+}
+
+enum AsyncFlushMsg {
+    Insert(AsyncFlushJob),
+    /// FIFO barrier: the worker acknowledges after every earlier insert has
+    /// completed, making `sync()` reusable without joining the thread.
+    Barrier(std::sync::mpsc::SyncSender<()>),
+}
+
+struct AsyncFlushInner {
+    /// Bounded so a slow ClickHouse backpressures the parse thread instead of
+    /// accumulating unbounded 8 MiB RowBinary buffers.
+    tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<AsyncFlushMsg>>>,
+    recycle_rx: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    error: std::sync::Mutex<Option<String>>,
+    sync_lock: std::sync::Mutex<()>,
+}
+
+impl AsyncFlushInner {
+    fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record_error(&self, err: &LoadError) {
+        let mut slot = Self::lock(&self.error);
+        if slot.is_none() {
+            *slot = Some(err.to_string());
+        }
+    }
+
+    fn take_or_clone_error(&self) -> Option<LoadError> {
+        Self::lock(&self.error)
+            .as_ref()
+            .map(|m| LoadError::Client(m.clone()))
+    }
+}
+
+/// [`ChTransport`] decorator that moves Zstd compression and HTTP flushes onto
+/// a dedicated background thread.
+///
+/// The DirectRowBinary parse hot path calls `insert_bytes_owned` with the
+/// per-table buffer it just filled. The buffer is handed (not copied) to the
+/// worker; the worker compresses + sends through the wrapped transport and
+/// returns the allocation for reuse. `sync()` drains the queue via a FIFO
+/// barrier, preserving the ordering required by `finish()` and by callers
+/// that need the payload durable before proceeding.
+pub struct AsyncFlushTransport {
+    inner: Arc<dyn ChTransport>,
+    state: Arc<AsyncFlushInner>,
+}
+
+impl AsyncFlushTransport {
+    /// Default queue depth. Two in-flight 8 MiB buffers keep one compressing
+    /// while another is on the wire without letting RAM run away.
+    pub const DEFAULT_QUEUE_DEPTH: usize = 2;
+
+    pub fn new(inner: Arc<dyn ChTransport>) -> Self {
+        Self::with_queue_depth(inner, Self::DEFAULT_QUEUE_DEPTH)
+    }
+
+    pub fn with_queue_depth(inner: Arc<dyn ChTransport>, depth: usize) -> Self {
+        let depth = depth.max(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AsyncFlushMsg>(depth);
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(depth + 1);
+        let worker_inner = Arc::clone(&inner);
+        let state = Arc::new(AsyncFlushInner {
+            tx: std::sync::Mutex::new(Some(tx)),
+            recycle_rx: std::sync::Mutex::new(recycle_rx),
+            worker: std::sync::Mutex::new(None),
+            error: std::sync::Mutex::new(None),
+            sync_lock: std::sync::Mutex::new(()),
+        });
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            let mut failed = false;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    AsyncFlushMsg::Insert(job) => {
+                        if failed {
+                            continue;
+                        }
+                        let cap = job.payload.capacity();
+                        if let Err(err) =
+                            worker_inner.insert_bytes_owned(&job.sql, job.payload)
+                        {
+                            worker_state.record_error(&err);
+                            failed = true;
+                            continue;
+                        }
+                        let mut recycled = worker_inner.take_insert_buffer(cap);
+                        if recycled.capacity() == 0 {
+                            recycled = Vec::with_capacity(cap);
+                        }
+                        if recycle_tx.try_send(recycled).is_err() {
+                            // Receiver full/dropped: drop the spare allocation.
+                        }
+                    }
+                    AsyncFlushMsg::Barrier(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+            // On failure the worker keeps draining/ACKing barriers so
+            // `sync()` never hangs; the stored error is surfaced by
+            // `flush_queue`.
+        });
+        *AsyncFlushInner::lock(&state.worker) = Some(worker);
+        AsyncFlushTransport { inner, state }
+    }
+
+    fn send_msg(&self, mut msg: AsyncFlushMsg) -> Result<(), LoadError> {
+        loop {
+            let send_res = {
+                let guard = AsyncFlushInner::lock(&self.state.tx);
+                match guard.as_ref() {
+                    Some(tx) => tx.try_send(msg),
+                    None => {
+                        return Err(LoadError::Client(
+                            "background ClickHouse insert worker stopped".into(),
+                        ))
+                    }
+                }
+            };
+            match send_res {
+                Ok(()) => return Ok(()),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(self.state.take_or_clone_error().unwrap_or_else(|| {
+                        LoadError::Client("background ClickHouse insert worker stopped".into())
+                    }));
+                }
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    msg = returned;
+                    if let Some(err) = self.state.take_or_clone_error() {
+                        return Err(err);
+                    }
+                    let worker_done = AsyncFlushInner::lock(&self.state.worker)
+                        .as_ref()
+                        .is_some_and(|h| h.is_finished());
+                    if worker_done {
+                        return Err(self.state.take_or_clone_error().unwrap_or_else(|| {
+                            LoadError::Client(
+                                "background ClickHouse insert worker stopped".into(),
+                            )
+                        }));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    fn flush_queue(&self) -> Result<(), LoadError> {
+        let _guard = AsyncFlushInner::lock(&self.state.sync_lock);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let sent = self.send_msg(AsyncFlushMsg::Barrier(ack_tx));
+        if let Err(err) = sent {
+            return Err(err);
+        }
+        if ack_rx.recv().is_err() {
+            if let Some(err) = self.state.take_or_clone_error() {
+                return Err(err);
+            }
+            return Err(LoadError::Client(
+                "background ClickHouse insert worker stopped before draining".into(),
+            ));
+        }
+        if let Some(err) = self.state.take_or_clone_error() {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AsyncFlushTransport {
+    fn drop(&mut self) {
+        // Best-effort drain. Callers should use `sync()`/`finish()` to observe
+        // errors; Drop must not panic.
+        let _ = self.flush_queue();
+        // Dropping the sender lets the worker finish the remaining queue and exit.
+        drop(AsyncFlushInner::lock(&self.state.tx).take());
+        if let Some(handle) = AsyncFlushInner::lock(&self.state.worker).take() {
+            let _ = handle.join();
+        }
+        self.inner.sync().ok();
+    }
+}
+
+impl ChTransport for AsyncFlushTransport {
+    fn execute(&self, sql: &str) -> Result<(), LoadError> {
+        self.flush_queue()?;
+        self.inner.execute(sql)
+    }
+
+    fn execute_batch(&self, statements: &[String]) -> Result<(), LoadError> {
+        self.flush_queue()?;
+        self.inner.execute_batch(statements)
+    }
+
+    fn query_scalar(&self, sql: &str) -> Result<String, LoadError> {
+        self.flush_queue()?;
+        self.inner.query_scalar(sql)
+    }
+
+    fn query_stream(&self, sql: &str) -> Result<Box<dyn Read + Send>, LoadError> {
+        self.flush_queue()?;
+        self.inner.query_stream(sql)
+    }
+
+    fn insert_bytes(&self, sql: &str, payload: &[u8]) -> Result<(), LoadError> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let mut owned = self.take_insert_buffer(payload.len());
+        owned.extend_from_slice(payload);
+        self.insert_bytes_owned(sql, owned)
+    }
+
+    fn pipelined(&self) -> bool {
+        true
+    }
+
+    fn insert_bytes_owned(&self, sql: &str, payload: Vec<u8>) -> Result<(), LoadError> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        if let Some(err) = self.state.take_or_clone_error() {
+            return Err(err);
+        }
+        self.send_msg(AsyncFlushMsg::Insert(AsyncFlushJob {
+            sql: sql.to_string(),
+            payload,
+        }))
+    }
+
+    fn take_insert_buffer(&self, capacity: usize) -> Vec<u8> {
+        if let Some(mut buf) = AsyncFlushInner::lock(&self.state.recycle_rx).try_recv().ok() {
+            buf.clear();
+            if buf.capacity() < capacity {
+                buf.reserve(capacity - buf.len());
+            }
+            return buf;
+        }
+        self.inner.take_insert_buffer(capacity)
+    }
+
+    fn sync(&self) -> Result<(), LoadError> {
+        self.flush_queue()?;
+        self.inner.sync()
+    }
+
+    fn insert_file(&self, sql: &str, path: &Path) -> Result<(), LoadError> {
+        self.flush_queue()?;
+        self.inner.insert_file(sql, path)
     }
 }
 
@@ -1086,5 +1421,68 @@ mod tests {
         assert_eq!(adrv2_plain.query_bytes("SELECT 1").await.unwrap(), b"raw");
         assert!(adrv2_plain.query_bytes("SELECT bad").await.is_err());
         srv2.join().unwrap();
+    }
+
+    #[test]
+    fn async_flush_transport_pipelines_owned_inserts_and_surfaces_errors() {
+        let mem = Arc::new(MemInsertTransport::new(false));
+        let async_drv = AsyncFlushTransport::with_queue_depth(mem.clone(), 2);
+        assert!(async_drv.pipelined());
+
+        // Borrowed and owned paths; the owned path hands over the allocation.
+        async_drv
+            .insert_bytes("INSERT INTO t FORMAT RowBinary", &[1, 2, 3])
+            .unwrap();
+        let mut owned = async_drv.take_insert_buffer(8);
+        owned.extend_from_slice(&[4, 5, 6, 7]);
+        async_drv
+            .insert_bytes_owned("INSERT INTO t FORMAT RowBinary", owned)
+            .unwrap();
+        // Empty payloads are no-ops.
+        async_drv
+            .insert_bytes("INSERT INTO t FORMAT RowBinary", &[])
+            .unwrap();
+        async_drv
+            .insert_bytes_owned("INSERT INTO t FORMAT RowBinary", Vec::new())
+            .unwrap();
+        async_drv.sync().unwrap();
+        let rows = mem.recorded();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, vec![1, 2, 3]);
+        assert_eq!(rows[1].1, vec![4, 5, 6, 7]);
+
+        // Query/DDL methods flush the queue before delegating.
+        async_drv.execute("CREATE TABLE t (x UInt8) ENGINE=Memory").unwrap();
+        async_drv
+            .execute_batch(&["CREATE TABLE a (x UInt8) ENGINE=Memory".into()])
+            .unwrap();
+        assert_eq!(async_drv.query_scalar("SELECT 1").unwrap(), "");
+        let mut stream = async_drv.query_stream("SELECT 1").unwrap();
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut stream, &mut out).unwrap();
+        assert!(out.is_empty());
+        let tmp = std::env::temp_dir().join(format!("bidx-async-drv-{}", std::process::id()));
+        std::fs::write(&tmp, b"x").unwrap();
+        async_drv
+            .insert_file("INSERT INTO t FORMAT RowBinary", &tmp)
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        // Drop drains and joins the worker.
+        drop(async_drv);
+
+        // A failing worker records the error and never hangs `sync()`.
+        let bad = Arc::new(MemInsertTransport::new(true));
+        let async_bad = AsyncFlushTransport::new(bad);
+        async_bad
+            .insert_bytes("INSERT INTO t FORMAT RowBinary", &[9; 16])
+            .unwrap();
+        let err = async_bad.sync().unwrap_err();
+        assert!(err.to_string().contains("mem transport fail"), "{err}");
+        // Subsequent calls surface the same stored error.
+        assert!(async_bad
+            .insert_bytes("INSERT INTO t FORMAT RowBinary", &[8; 16])
+            .is_err());
+        assert!(async_bad.execute("SELECT 1").is_err());
+        drop(async_bad);
     }
 }

@@ -615,11 +615,22 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                 .context("prepare ClickHouse for streaming load")?;
             match stream_ch.mode {
                 StreamChMode::DirectRowBinary => {
-                    let writer = bidx_loader::live_insert::LiveChWriter::open_bulk(
-                        &stream_ch.loader.cfg,
-                        stream_ch.loader.client_path(),
-                        cfg.capture_witness,
-                    )
+                    let client_path = stream_ch.loader.client_path();
+                    let writer = if client_path.as_os_str().is_empty() {
+                        // Native HTTP path: compress + flush on a dedicated
+                        // background thread so parsing never waits on zstd/HTTP.
+                        bidx_loader::live_insert::LiveChWriter::open_bulk_pipelined(
+                            &stream_ch.loader.cfg,
+                            stream_ch.loader.transport(),
+                            cfg.capture_witness,
+                        )
+                    } else {
+                        bidx_loader::live_insert::LiveChWriter::open_bulk(
+                            &stream_ch.loader.cfg,
+                            client_path,
+                            cfg.capture_witness,
+                        )
+                    }
                     .context("open ClickHouse RowBinary bulk pipes")?;
                     (
                         SinkBackend::DirectCh(writer),
@@ -1234,7 +1245,7 @@ fn run_parse_parallel_partitions(
                 PartSinkSpec::DirectCh { loader } => {
                     let client_path = loader.client_path();
                     let writer = if client_path.as_os_str().is_empty() {
-                        bidx_loader::live_insert::LiveChWriter::open_bulk_transport(
+                        bidx_loader::live_insert::LiveChWriter::open_bulk_pipelined(
                             &loader.cfg,
                             loader.transport(),
                             cfg.capture_witness,

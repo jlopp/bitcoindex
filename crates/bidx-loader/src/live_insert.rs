@@ -20,7 +20,7 @@
 //! becomes visible only after the block's transactions and derived indexes are
 //! committed.
 
-use crate::driver::{NativeHttpDriver, SharedTransport};
+use crate::driver::{AsyncFlushTransport, NativeHttpDriver, SharedTransport};
 use crate::rowbinary as rb;
 use crate::{ChConfig, LoadError};
 use std::io::Write;
@@ -56,6 +56,9 @@ struct Pipe {
     bytes_flushed: u64,
     flushes: u64,
     flush_nanos: u64,
+    /// Configured per-table buffer capacity, used to request recycled
+    /// allocations from a pipelined transport.
+    buf_capacity: usize,
 }
 
 impl Drop for Pipe {
@@ -94,13 +97,15 @@ impl Pipe {
                 Some(t) => Arc::clone(t),
                 None => Arc::new(NativeHttpDriver::new(cfg)?) as SharedTransport,
             };
+            let buf = tr.take_insert_buffer(buf_cap);
             return Ok(Pipe {
                 backend: PipeBackend::Transport { transport: tr, sql },
                 table,
-                buf: Vec::with_capacity(buf_cap),
+                buf,
                 bytes_flushed: 0,
                 flushes: 0,
                 flush_nanos: 0,
+                buf_capacity: buf_cap,
             });
         }
 
@@ -125,6 +130,7 @@ impl Pipe {
             bytes_flushed: 0,
             flushes: 0,
             flush_nanos: 0,
+            buf_capacity: buf_cap,
         })
     }
 
@@ -175,11 +181,24 @@ impl Pipe {
         let t0 = std::time::Instant::now();
         let out = match &mut self.backend {
             PipeBackend::Transport { transport, sql } => {
-                let res = transport
-                    .insert_bytes(sql, &self.buf)
-                    .map_err(|e| LoadError::Client(format!("insert into {} failed: {e}", self.table)));
-                self.buf.clear();
-                res
+                if transport.pipelined() {
+                    // Hand the filled allocation to the background compressor
+                    // and immediately reclaim a recycled buffer for the next
+                    // batch — no 8 MiB memcpy on the parse hot path.
+                    let payload = std::mem::take(&mut self.buf);
+                    let capacity = self.buf_capacity;
+                    let res = transport
+                        .insert_bytes_owned(sql, payload)
+                        .map_err(|e| LoadError::Client(format!("insert into {} failed: {e}", self.table)));
+                    self.buf = transport.take_insert_buffer(capacity);
+                    res
+                } else {
+                    let res = transport
+                        .insert_bytes(sql, &self.buf)
+                        .map_err(|e| LoadError::Client(format!("insert into {} failed: {e}", self.table)));
+                    self.buf.clear();
+                    res
+                }
             }
             PipeBackend::Cli {
                 client,
@@ -238,6 +257,13 @@ impl Pipe {
             if let Some(c) = child.take() {
                 Self::reap_child(c, self.table)?;
             }
+        }
+        if let PipeBackend::Transport { transport, .. } = &self.backend {
+            // Block until every enqueued background compression + HTTP insert
+            // for this table is durable, and surface the first failure.
+            transport
+                .sync()
+                .map_err(|e| LoadError::Client(format!("insert into {} failed: {e}", self.table)))?;
         }
         let total_ms = (self.flush_nanos + t_reap.elapsed().as_nanos() as u64) / 1_000_000;
         Ok((self.bytes_flushed, self.flushes, total_ms))
@@ -312,6 +338,29 @@ impl LiveChWriter {
         flush_threshold: usize,
     ) -> Result<Self, LoadError> {
         Self::open_inner(cfg, client, None, capture_witness, false, flush_threshold)
+    }
+
+    /// Open bulk pipes over a shared transport with Zstd compression and HTTP
+    /// flushes moved off the parse thread.
+    ///
+    /// The returned writer's `flush()` enqueues filled RowBinary buffers into
+    /// [`AsyncFlushTransport`], and `finish()` drains them in order. This is
+    /// the DirectRowBinary hot-path constructor used by the pipeline.
+    pub fn open_bulk_pipelined(
+        cfg: &ChConfig,
+        transport: SharedTransport,
+        capture_witness: bool,
+    ) -> Result<Self, LoadError> {
+        let async_transport: SharedTransport =
+            Arc::new(AsyncFlushTransport::new(transport));
+        Self::open_inner(
+            cfg,
+            PathBuf::new(),
+            Some(async_transport),
+            capture_witness,
+            false,
+            BULK_PIPE_FLUSH_BYTES,
+        )
     }
 
     fn open_inner(
