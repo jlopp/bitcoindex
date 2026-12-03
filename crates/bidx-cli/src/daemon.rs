@@ -89,6 +89,16 @@ fn bootstrap_live_utxo_from_snapshot(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // `dumptxoutset` resolves a relative output path against Bitcoin Core's
+    // datadir, while bidx opens it relative to its own cwd. With a custom
+    // `datadir` those differ, so send Core an absolute path.
+    let parent = if parent.is_absolute() {
+        parent
+    } else {
+        std::env::current_dir()
+            .context("resolve current directory for snapshot staging")?
+            .join(parent)
+    };
     std::fs::create_dir_all(&parent)
         .with_context(|| format!("create snapshot staging dir {}", parent.display()))?;
     let nonce = format!(
@@ -162,7 +172,12 @@ fn bootstrap_live_utxo_from_snapshot(
                     .ok_or_else(|| "snapshot base hash not in local chain".to_string())
             },
         )
-        .context("import UTXO snapshot into live store")?;
+        .with_context(|| {
+            format!(
+                "import UTXO snapshot {} into live store",
+                snapshot_path.display()
+            )
+        })?;
 
         // Replay only the canonical suffix after the snapshot base. This keeps
         // undo records available for reorg handling while avoiding a full
@@ -2836,6 +2851,12 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].as_array().unwrap().len(), 1);
         assert_eq!(calls[1][1], "latest");
+        let sent_path = Path::new(calls[0][0].as_str().unwrap());
+        assert!(
+            sent_path.is_absolute(),
+            "dumptxoutset path must be absolute so Core and bidx resolve it identically: {}",
+            sent_path.display()
+        );
         drop(calls);
         let store = UtxoStore::open_live(&utxo_dir).unwrap();
         assert_eq!(store.tip().unwrap().unwrap().height, 2);
