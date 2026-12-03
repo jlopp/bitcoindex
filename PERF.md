@@ -1496,8 +1496,17 @@ eliminate them (`SCHEMA_VERSION = 3`):
       `proj_spends_by_spent_height` during base-table ingestion and materializes
       them once in `finish_streaming_load_with`.
     - `spends_by_spent_outpoint` backfills from `inputs` joined with
-      `transactions` on `(height, tx_index)` using
-      `SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'`.
+      `transactions` on `(height, tx_index)`, sliced into 100k-block
+      partitions so no single join spans the whole chain.
+    - Join-based backfills use
+      `SETTINGS join_algorithm = 'direct,prefer_partial_merge,grace_hash',
+      max_bytes_before_external_join = 4294967296`.
+      `grace_hash` spills to disk instead of growing an unbounded in-memory
+      right-side hash table. The prior `hash` fallback OOM'd the server at
+      `FillingRightJoinSide` on 2026-12-02.
+    - `address_history` uses 10k-block slices, and heavy join/distinct/
+      projection tasks run serially (`HEAVY_BACKFILL_CONCURRENCY = 1`) while
+      light tasks use `BACKFILL_CONCURRENCY = 2`.
     - Wave 2 computes `address_stats` from `address_history` (already sorted by
       `(address_hash, script_type)`) with `optimize_aggregation_in_order = 1`,
       reducing aggregation RAM from tens of GiB to \(O(1)\).

@@ -1143,10 +1143,25 @@ pub const BASE_PARTITION_BLOCKS: u32 = 10_000;
 
 /// Default height span per sliced `address_history` backfill insert.
 ///
-/// Ten base partitions per slice keeps the slice count modest (~9 for
-/// mainnet) while splitting the single giant joined `UNION ALL` tail across
-/// the Wave 1 worker pool.
-pub const ADDRESS_HISTORY_SLICE_BLOCKS: u32 = 100_000;
+/// One base partition per slice bounds the two joined `UNION ALL` branches to
+/// roughly one partition on each side. A 100k-block slice still put enough
+/// inputs/outputs/transactions into a hash join to OOM a 22.8 GiB ClickHouse
+/// server when run concurrently with the other Wave 1 joins.
+pub const ADDRESS_HISTORY_SLICE_BLOCKS: u32 = 10_000;
+
+/// Default height span per sliced `spends_by_spent_outpoint` backfill insert.
+///
+/// This index has one join and a narrower result than `address_history`, so it
+/// can use larger slices while still avoiding a whole-chain hash join.
+pub const SPENDS_BACKFILL_SLICE_BLOCKS: u32 = 100_000;
+
+/// Join settings shared by Wave 1 index backfills.
+///
+/// `direct`/`partial_merge` avoid materializing the right side for the common
+/// primary-key-aligned cases. `grace_hash` is the fallback that can partition
+/// to disk instead of growing an unbounded in-memory hash table; the explicit
+/// spill threshold is required for `grace_hash` to be eligible.
+pub const BACKFILL_JOIN_SETTINGS: &str = "join_algorithm = 'direct,prefer_partial_merge,grace_hash', max_bytes_before_external_join = 4294967296";
 
 /// Two-wave `[TRUNCATE TABLE ..., INSERT INTO ...]` backfill plan:
 /// * **Wave 1** populates disjoint derived index tables from the base tables in
@@ -1186,7 +1201,7 @@ pub fn backfill_derived_index_waves(
                  SELECT i.prev_txid, i.prev_vout, i.height, i.tx_index, i.input_index, t.txid \
                  FROM {db}.inputs AS i \
                  INNER JOIN {db}.transactions AS t ON i.height = t.height AND i.tx_index = t.tx_index \
-                 SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'"
+                 SETTINGS {BACKFILL_JOIN_SETTINGS}"
             ),
         ]);
         // 4. outputs_by_address
@@ -1197,22 +1212,16 @@ pub fn backfill_derived_index_waves(
                  SELECT o.address_hash, o.script_type, o.height, o.tx_index, o.output_index, t.txid, o.value_sat \
                  FROM {db}.outputs AS o \
                  INNER JOIN {db}.transactions AS t ON o.height = t.height AND o.tx_index = t.tx_index \
-                 SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'"
+                 SETTINGS {BACKFILL_JOIN_SETTINGS}"
             ),
         ]);
     }
 
-    // 3. spends_by_spent_outpoint
+    // 3. spends_by_spent_outpoint. The caller may expand this group into
+    // height-range inserts after running its TRUNCATE barrier.
     wave1.push(vec![
         format!("TRUNCATE TABLE {db}.spends_by_spent_outpoint"),
-        format!(
-            "INSERT INTO {db}.spends_by_spent_outpoint (spent_txid, spent_vout, height, spending_tx_index, spending_input_index, spending_txid) \
-             SELECT i.prev_txid, i.prev_vout, i.height, i.tx_index, i.input_index, t.txid \
-             FROM {db}.inputs AS i \
-             INNER JOIN {db}.transactions AS t ON i.height = t.height AND i.tx_index = t.tx_index \
-             WHERE i.is_coinbase = 0 \
-             SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'"
-        ),
+        spends_by_spent_outpoint_insert(db, None),
     ]);
 
     if profile == IndexProfile::Full {
@@ -1247,7 +1256,7 @@ pub fn backfill_derived_index_waves(
                  FROM {db}.outputs AS o \
                  INNER JOIN {db}.transactions AS t ON o.height = t.height AND o.tx_index = t.tx_index \
                  WHERE o.script_type != {SCRIPT_TYPE_OP_RETURN} \
-                 SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'"
+                 SETTINGS {BACKFILL_JOIN_SETTINGS}"
             ),
             format!(
                 "INSERT INTO {db}.utxos_by_address (address_hash, script_type, height, tx_index, output_index, txid, value_sat, sign) \
@@ -1320,12 +1329,14 @@ pub fn backfill_derived_index_waves(
 /// uses the primary-key prefix. `None` reproduces the original full-chain
 /// statement (used by the unsliced fallback and tests).
 fn address_history_insert(db: &str, range: Option<(u32, u32)>) -> String {
-    let (fund_pred, spend_pred, fund_join, spend_join) = match range {
+    let (fund_pred, spend_pred, fund_t_pred, spend_t_pred) = match range {
         Some((lo, hi)) => (
             format!("o.height >= {lo} AND o.height < {hi} AND "),
             format!("i.height >= {lo} AND i.height < {hi} AND "),
-            // Repeat the height bound on the joined `transactions` side so
-            // both primary-key prefixes/partitions are pruned.
+            // Bound the joined `transactions` side from `WHERE`, not from a
+            // non-equality `JOIN ON` condition. Equality-only join keys let
+            // ClickHouse use direct/partial-merge joins; the spill settings
+            // bound the remaining hash-join fallback.
             format!(" AND t.height >= {lo} AND t.height < {hi}"),
             format!(" AND t.height >= {lo} AND t.height < {hi}"),
         ),
@@ -1340,16 +1351,57 @@ fn address_history_insert(db: &str, range: Option<(u32, u32)>) -> String {
         "INSERT INTO {db}.address_history (address_hash, height, tx_index, txid, value_sat, kind) \
          SELECT o.address_hash, o.height, o.tx_index, t.txid, toInt64(o.value_sat) AS value_sat, toUInt8(0) AS kind \
          FROM {db}.outputs AS o \
-         INNER JOIN {db}.transactions AS t ON o.height = t.height AND o.tx_index = t.tx_index{fund_join} \
-         WHERE {fund_pred}o.script_type != {SCRIPT_TYPE_OP_RETURN} \
+         INNER JOIN {db}.transactions AS t ON o.height = t.height AND o.tx_index = t.tx_index \
+         WHERE {fund_pred}o.script_type != {SCRIPT_TYPE_OP_RETURN}{fund_t_pred} \
          UNION ALL \
          SELECT i.spent_address_hash AS address_hash, i.height, i.tx_index, \
                 t.txid, toInt64(-i.spent_value_sat) AS value_sat, toUInt8(1) AS kind \
          FROM {db}.inputs AS i \
-         INNER JOIN {db}.transactions AS t ON i.height = t.height AND i.tx_index = t.tx_index{spend_join} \
-         WHERE {spend_pred}i.is_coinbase = 0 AND i.spent_script_type != {SCRIPT_TYPE_OP_RETURN} \
-         SETTINGS join_algorithm = 'direct,prefer_partial_merge,hash'"
+         INNER JOIN {db}.transactions AS t ON i.height = t.height AND i.tx_index = t.tx_index \
+         WHERE {spend_pred}i.is_coinbase = 0 AND i.spent_script_type != {SCRIPT_TYPE_OP_RETURN}{spend_t_pred} \
+         SETTINGS {BACKFILL_JOIN_SETTINGS}"
     )
+}
+
+/// One `spends_by_spent_outpoint` insert, optionally restricted to `[lo, hi)`.
+///
+/// The height predicate remains on the left (`inputs`) side of the join; the
+/// `transactions` side is pruned through the equality keys and partition
+/// layout, without adding non-equality conditions to the join itself.
+fn spends_by_spent_outpoint_insert(db: &str, range: Option<(u32, u32)>) -> String {
+    let pred = match range {
+        Some((lo, hi)) => format!("i.height >= {lo} AND i.height < {hi} AND "),
+        None => String::new(),
+    };
+    format!(
+        "INSERT INTO {db}.spends_by_spent_outpoint (spent_txid, spent_vout, height, spending_tx_index, spending_input_index, spending_txid) \
+         SELECT i.prev_txid, i.prev_vout, i.height, i.tx_index, i.input_index, t.txid \
+         FROM {db}.inputs AS i \
+         INNER JOIN {db}.transactions AS t ON i.height = t.height AND i.tx_index = t.tx_index \
+         WHERE {pred}i.is_coinbase = 0 \
+         SETTINGS {BACKFILL_JOIN_SETTINGS}"
+    )
+}
+
+/// Partition-aligned, non-overlapping `[lo, hi)` ranges covering
+/// `[0, max_height]`. Returns an empty vector when there is no work.
+fn height_ranges(max_height: u32, slice_blocks: u32) -> Vec<(u32, u32)> {
+    if max_height == 0 {
+        return Vec::new();
+    }
+    let slice = slice_blocks
+        .max(BASE_PARTITION_BLOCKS)
+        .div_ceil(BASE_PARTITION_BLOCKS)
+        * BASE_PARTITION_BLOCKS;
+    let end = max_height.saturating_add(1);
+    let mut ranges = Vec::new();
+    let mut lo = 0u32;
+    while lo < end {
+        let hi = lo.saturating_add(slice).min(end);
+        ranges.push((lo, hi));
+        lo = lo.saturating_add(slice);
+    }
+    ranges
 }
 
 /// Disjoint height-range insert statements for the `address_history` backfill.
@@ -1364,29 +1416,39 @@ pub fn address_history_range_inserts(
     max_height: u32,
     slice_blocks: u32,
 ) -> Vec<String> {
-    if max_height == 0 {
-        return Vec::new();
+    let ranges = height_ranges(max_height, slice_blocks);
+    if ranges.len() <= 1 {
+        return ranges
+            .into_iter()
+            .map(|_| address_history_insert(db, None))
+            .collect();
     }
-    let slice = slice_blocks
-        .max(BASE_PARTITION_BLOCKS)
-        .div_ceil(BASE_PARTITION_BLOCKS)
-        * BASE_PARTITION_BLOCKS;
-    let end = max_height.saturating_add(1);
-    let mut starts = Vec::new();
-    let mut lo = 0u32;
-    while lo < end {
-        starts.push(lo);
-        lo = lo.saturating_add(slice);
-    }
-    if starts.len() == 1 {
-        return vec![address_history_insert(db, None)];
-    }
-    starts
+    ranges
         .into_iter()
-        .map(|lo| {
-            let hi = lo.saturating_add(slice).min(end);
-            address_history_insert(db, Some((lo, hi)))
-        })
+        .map(|(lo, hi)| address_history_insert(db, Some((lo, hi))))
+        .collect()
+}
+
+/// Disjoint height-range inserts for `spends_by_spent_outpoint`.
+///
+/// The unsliced full-chain join was the long pole in Wave 1 and the query that
+/// exhausted the server memory limit in the 2026-12-02 mainnet run. Slicing
+/// bounds each join to a small number of 10k-block base partitions.
+pub fn spends_by_spent_outpoint_range_inserts(
+    db: &str,
+    max_height: u32,
+    slice_blocks: u32,
+) -> Vec<String> {
+    let ranges = height_ranges(max_height, slice_blocks);
+    if ranges.len() <= 1 {
+        return ranges
+            .into_iter()
+            .map(|_| spends_by_spent_outpoint_insert(db, None))
+            .collect();
+    }
+    ranges
+        .into_iter()
+        .map(|(lo, hi)| spends_by_spent_outpoint_insert(db, Some((lo, hi))))
         .collect()
 }
 
@@ -2176,33 +2238,73 @@ mod tests {
         assert!(!one[0].contains("o.height >="));
         assert!(!one[0].contains("i.height >="));
 
-        // Mainnet-scale: 100k slices aligned to 10k partitions, last slice
+        // Mainnet-scale: 10k slices aligned to 10k partitions, last slice
         // clamped to max_height + 1.
         let max_height = 840_123u32;
         let stmts =
             address_history_range_inserts("db", max_height, ADDRESS_HISTORY_SLICE_BLOCKS);
-        assert_eq!(stmts.len(), 9);
+        assert_eq!(stmts.len(), 85);
         for (idx, stmt) in stmts.iter().enumerate() {
             let lo = idx as u32 * ADDRESS_HISTORY_SLICE_BLOCKS;
             let hi = ((idx as u32 + 1) * ADDRESS_HISTORY_SLICE_BLOCKS).min(max_height + 1);
             assert!(stmt.contains(&format!("o.height >= {lo} AND o.height < {hi} AND ")), "{stmt}");
             assert!(stmt.contains(&format!("i.height >= {lo} AND i.height < {hi} AND ")), "{stmt}");
+            // Join keys stay equality-only; the transactions range is a
+            // `WHERE` predicate, not a non-equality JOIN ON condition.
+            let fund_join = stmt
+                .split("INNER JOIN")
+                .nth(1)
+                .and_then(|rest| rest.split("WHERE").next())
+                .unwrap_or_else(|| panic!("missing fund join: {stmt}"));
+            let spend_join = stmt
+                .split("INNER JOIN")
+                .nth(2)
+                .and_then(|rest| rest.split("WHERE").next())
+                .unwrap_or_else(|| panic!("missing spend join: {stmt}"));
             assert!(
-                stmt.contains(&format!(
-                    "ON o.height = t.height AND o.tx_index = t.tx_index AND t.height >= {lo} AND t.height < {hi}"
-                )),
-                "fund join must prune transactions: {stmt}"
+                fund_join.contains("o.height = t.height AND o.tx_index = t.tx_index")
+                    && !fund_join.contains("t.height >="),
+                "fund join must keep equality-only keys: {stmt}"
+            );
+            assert!(
+                spend_join.contains("i.height = t.height AND i.tx_index = t.tx_index")
+                    && !spend_join.contains("t.height >="),
+                "spend join must keep equality-only keys: {stmt}"
             );
             assert!(
                 stmt.contains(&format!(
-                    "ON i.height = t.height AND i.tx_index = t.tx_index AND t.height >= {lo} AND t.height < {hi}"
+                    "o.script_type != {SCRIPT_TYPE_OP_RETURN} AND t.height >= {lo} AND t.height < {hi}"
                 )),
-                "spend join must prune transactions: {stmt}"
+                "fund WHERE must prune transactions: {stmt}"
+            );
+            assert!(
+                stmt.contains(&format!(
+                    "i.is_coinbase = 0 AND i.spent_script_type != {SCRIPT_TYPE_OP_RETURN} AND t.height >= {lo} AND t.height < {hi}"
+                )),
+                "spend WHERE must prune transactions: {stmt}"
             );
             assert!(stmt.contains("UNION ALL"), "{stmt}");
+            assert!(stmt.contains(BACKFILL_JOIN_SETTINGS), "{stmt}");
             assert_eq!(lo % BASE_PARTITION_BLOCKS, 0, "slice start must be partition aligned");
             assert!(hi <= max_height + 1);
         }
+
+        // The other large join backfill is sliced through the same aligned
+        // range machinery, with a larger independent slice size.
+        let spends =
+            spends_by_spent_outpoint_range_inserts("db", max_height, SPENDS_BACKFILL_SLICE_BLOCKS);
+        assert_eq!(spends.len(), 9);
+        for (idx, stmt) in spends.iter().enumerate() {
+            let lo = idx as u32 * SPENDS_BACKFILL_SLICE_BLOCKS;
+            let hi = ((idx as u32 + 1) * SPENDS_BACKFILL_SLICE_BLOCKS).min(max_height + 1);
+            assert!(stmt.contains("INSERT INTO db.spends_by_spent_outpoint "), "{stmt}");
+            assert!(
+                stmt.contains(&format!("i.height >= {lo} AND i.height < {hi} AND ")),
+                "{stmt}"
+            );
+            assert!(stmt.contains(BACKFILL_JOIN_SETTINGS), "{stmt}");
+        }
+        assert!(spends_by_spent_outpoint_range_inserts("db", 0, SPENDS_BACKFILL_SLICE_BLOCKS).is_empty());
 
         // Sub-partition slice requests are clamped up to one partition.
         let clamped = address_history_range_inserts("db", 25_000, 1);

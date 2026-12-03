@@ -201,10 +201,7 @@ impl ChLoader {
     /// the full-only analytical projections and the `blocks_by_miner`
     /// materialized view, so a `bidx run` / `bidx load` under the default
     /// profile never pays to create or maintain them.
-    pub fn init_schema_with_profile(
-        &self,
-        profile: schema::IndexProfile,
-    ) -> Result<(), LoadError> {
+    pub fn init_schema_with_profile(&self, profile: schema::IndexProfile) -> Result<(), LoadError> {
         self.run_query(&format!(
             "CREATE DATABASE IF NOT EXISTS {}",
             self.cfg.database
@@ -271,11 +268,7 @@ impl ChLoader {
 
         // 2. Retract height-keyed derived index tables when present.
         for table in schema::HEIGHT_DERIVED_TABLES {
-            if self
-                .query_scalar(&schema::table_exists(db, table))?
-                .trim()
-                == "1"
-            {
+            if self.query_scalar(&schema::table_exists(db, table))?.trim() == "1" {
                 self.run_query(&format!(
                     "ALTER TABLE {db}.{table} DELETE WHERE height >= {height} SETTINGS mutations_sync = 1"
                 ))?;
@@ -309,7 +302,11 @@ impl ChLoader {
             ))?;
         }
         let elapsed_ms = t0.elapsed().as_millis() as u64;
-        tracing::info!(from_height = height, elapsed_ms, "retracted ClickHouse base & derived tables");
+        tracing::info!(
+            from_height = height,
+            elapsed_ms,
+            "retracted ClickHouse base & derived tables"
+        );
         Ok(())
     }
 
@@ -472,9 +469,16 @@ impl ChLoader {
     }
 
     /// Maximum concurrent `clickhouse-client` streams when uploading Parquet
-    /// parts or backfilling independent derived index tables.
+    /// parts or running independent, low-memory derived-index backfills.
     pub const UPLOAD_CONCURRENCY: usize = 4;
-    pub const BACKFILL_CONCURRENCY: usize = 4;
+    pub const BACKFILL_CONCURRENCY: usize = 2;
+
+    /// Join/distinct/projection backfills are memory-heavy and run serially.
+    /// A 2026-12-02 mainnet run OOM'd a 22.8 GiB ClickHouse server when four
+    /// such tasks (including a full-chain `spends_by_spent_outpoint` join) ran
+    /// concurrently. Light metadata tasks may still use
+    /// [`Self::BACKFILL_CONCURRENCY`].
+    pub const HEAVY_BACKFILL_CONCURRENCY: usize = 1;
 
     /// Upload a single Parquet file to `entity` over the active ClickHouse transport.
     pub fn upload_parquet_file(&self, entity: &str, path: &Path) -> Result<(), LoadError> {
@@ -525,7 +529,11 @@ impl ChLoader {
         let count = stmts.len();
         self.run_multiquery(&stmts)?;
         let elapsed_ms = t0.elapsed().as_millis() as u64;
-        tracing::info!(statements = count, elapsed_ms, "dropped materialized views and bulk projections");
+        tracing::info!(
+            statements = count,
+            elapsed_ms,
+            "dropped materialized views and bulk projections"
+        );
         Ok(())
     }
 
@@ -548,28 +556,38 @@ impl ChLoader {
             entities.push(schema::WITNESS_ENTITY);
         }
         let file_name = format!("part-{part_id:05}.parquet");
-        run_parallel(entities, 6, |entity| {
-            let path = parquet_dir.join(entity).join(&file_name);
-            match mode {
-                LoadMode::ServerFile => {
-                    let sql = format!(
-                        "INSERT INTO {db}.{entity} SELECT * FROM file('{p}', Parquet)",
-                        db = self.cfg.database,
-                        p = path.display(),
-                    );
-                    self.run_query(&sql)?;
+        run_parallel(
+            entities,
+            6,
+            |entity| entity.to_string(),
+            |entity| {
+                let path = parquet_dir.join(entity).join(&file_name);
+                match mode {
+                    LoadMode::ServerFile => {
+                        let sql = format!(
+                            "INSERT INTO {db}.{entity} SELECT * FROM file('{p}', Parquet)",
+                            db = self.cfg.database,
+                            p = path.display(),
+                        );
+                        self.run_query(&sql)?;
+                    }
+                    LoadMode::Upload => {
+                        self.upload_parquet_file(entity, &path)?;
+                    }
                 }
-                LoadMode::Upload => {
-                    self.upload_parquet_file(entity, &path)?;
+                if unlink_after {
+                    std::fs::remove_file(&path)?;
                 }
-            }
-            if unlink_after {
-                std::fs::remove_file(&path)?;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         let elapsed_ms = t0.elapsed().as_millis() as u64;
-        tracing::info!(part_id, elapsed_ms, unlinked = unlink_after, "loaded Parquet part into ClickHouse");
+        tracing::info!(
+            part_id,
+            elapsed_ms,
+            unlinked = unlink_after,
+            "loaded Parquet part into ClickHouse"
+        );
         Ok(())
     }
 
@@ -597,7 +615,11 @@ impl ChLoader {
         self.recreate_materialized_views(opts.profile)?;
         let mv_ms = t_mv.elapsed().as_millis() as u64;
         let total_ms = t_total.elapsed().as_millis() as u64;
-        tracing::info!(mv_ms, total_ms, "ClickHouse streaming load finalization complete");
+        tracing::info!(
+            mv_ms,
+            total_ms,
+            "ClickHouse streaming load finalization complete"
+        );
         Ok(())
     }
 
@@ -606,30 +628,93 @@ impl ChLoader {
     /// export, fused address/scripthash rebuild) concurrently before
     /// [`Self::recreate_materialized_views`].
     ///
-    /// The `address_history` backfill is split into disjoint height-range
-    /// inserts (Improvement 9) so the single giant joined `UNION ALL` no
-    /// longer serializes the Wave 1 tail. Its `TRUNCATE` runs as a barrier
-    /// before the sliced inserts enter the worker pool.
+    /// Join-heavy backfills are split into disjoint height-range inserts and
+    /// run with [`Self::HEAVY_BACKFILL_CONCURRENCY`]; light index builds use
+    /// [`Self::BACKFILL_CONCURRENCY`]. Each shared table's `TRUNCATE` is a
+    /// barrier before its slices enter the worker pool.
     pub fn build_derived_indexes(&self, opts: BulkLoadOptions) -> Result<(), LoadError> {
-        tracing::info!(?opts, "restoring projections and building derived index tables in parallel");
+        tracing::info!(
+            ?opts,
+            "restoring projections and building derived index tables in parallel"
+        );
         let [mut wave1, wave2] = schema::backfill_derived_index_waves(
             &self.cfg.database,
             opts.profile,
             opts.skip_utxos_by_address,
             opts.skip_scripthash_map,
         );
+        let max_height = self.max_any_base_height()?;
+
+        // Remove the two join-based groups that must be range-sliced, leaving
+        // their TRUNCATE barriers to run before the inserts.
         let address_history_truncate =
             format!("TRUNCATE TABLE {}.address_history", self.cfg.database);
         let address_history_group = wave1
             .iter()
             .position(|grp| grp.first() == Some(&address_history_truncate))
             .map(|idx| wave1.remove(idx));
-        let mut stage1 =
-            schema::restore_bulk_projection_groups_for_profile(&self.cfg.database, opts.profile);
-        stage1.append(&mut wave1);
+        let spends_truncate = format!(
+            "TRUNCATE TABLE {}.spends_by_spent_outpoint",
+            self.cfg.database
+        );
+        let spends_group = wave1
+            .iter()
+            .position(|grp| grp.first() == Some(&spends_truncate))
+            .map(|idx| wave1.remove(idx));
+
+        let mut light: Vec<BackfillTask> = Vec::new();
+        let mut heavy: Vec<BackfillTask> = Vec::new();
+        for grp in
+            schema::restore_bulk_projection_groups_for_profile(&self.cfg.database, opts.profile)
+        {
+            heavy.push(BackfillTask {
+                label: sql_group_label(&grp).to_string(),
+                statements: grp,
+            });
+        }
+        for grp in wave1 {
+            let task = BackfillTask {
+                label: sql_group_label(&grp).to_string(),
+                statements: grp,
+            };
+            if is_heavy_backfill(&task.statements) {
+                heavy.push(task);
+            } else {
+                light.push(task);
+            }
+        }
+
+        if let Some(mut group) = spends_group {
+            let slices = max_height
+                .map(|h| {
+                    schema::spends_by_spent_outpoint_range_inserts(
+                        &self.cfg.database,
+                        h,
+                        schema::SPENDS_BACKFILL_SLICE_BLOCKS,
+                    )
+                })
+                .unwrap_or_default();
+            if slices.len() > 1 {
+                self.run_query(&group[0])?;
+                tracing::info!(
+                    slices = slices.len(),
+                    max_height,
+                    "sliced spends_by_spent_outpoint Wave 1 backfill"
+                );
+                heavy.extend(slices.into_iter().map(|sql| BackfillTask {
+                    label: sql_group_label(std::slice::from_ref(&sql)).to_string(),
+                    statements: vec![sql],
+                }));
+            } else {
+                group.truncate(2);
+                heavy.push(BackfillTask {
+                    label: sql_group_label(&group).to_string(),
+                    statements: group,
+                });
+            }
+        }
 
         if let Some(mut group) = address_history_group {
-            let max_height = self.max_any_base_height()?;
             let slices = max_height
                 .map(|h| {
                     schema::address_history_range_inserts(
@@ -647,40 +732,70 @@ impl ChLoader {
                     max_height,
                     "sliced address_history Wave 1 backfill"
                 );
-                stage1.extend(slices.into_iter().map(|sql| vec![sql]));
+                heavy.extend(slices.into_iter().map(|sql| BackfillTask {
+                    label: sql_group_label(std::slice::from_ref(&sql)).to_string(),
+                    statements: vec![sql],
+                }));
             } else {
                 // Empty/tiny chain or single slice: keep the original
                 // truncate+insert group atomic in one worker.
                 group.truncate(2);
-                stage1.push(group);
+                heavy.push(BackfillTask {
+                    label: sql_group_label(&group).to_string(),
+                    statements: group,
+                });
             }
         }
 
-        let stage1_count = stage1.len();
+        let stage1_count = light.len() + heavy.len();
         let t_wave1 = Instant::now();
-        run_parallel(stage1, Self::BACKFILL_CONCURRENCY, |grp| {
-            let t_grp = Instant::now();
-            let label = sql_group_label(&grp);
-            self.run_multiquery(&grp)?;
-            let elapsed_ms = t_grp.elapsed().as_millis() as u64;
-            tracing::info!(task = label, elapsed_ms, "completed Wave 1 ClickHouse projection/index backfill");
+        let run_task = |task: BackfillTask| {
+            let t_task = Instant::now();
+            self.run_multiquery(&task.statements)?;
+            let elapsed_ms = t_task.elapsed().as_millis() as u64;
+            tracing::info!(
+                task = task.label,
+                elapsed_ms,
+                "completed Wave 1 ClickHouse projection/index backfill"
+            );
             Ok(())
-        })?;
+        };
+        run_parallel(
+            light,
+            Self::BACKFILL_CONCURRENCY,
+            |task: &BackfillTask| task.label.clone(),
+            run_task,
+        )?;
+        run_parallel(
+            heavy,
+            Self::HEAVY_BACKFILL_CONCURRENCY,
+            |task: &BackfillTask| task.label.clone(),
+            run_task,
+        )?;
         let wave1_ms = t_wave1.elapsed().as_millis() as u64;
-        tracing::info!(tasks = stage1_count, wave1_ms, "ClickHouse Wave 1 backfills complete");
+        tracing::info!(
+            tasks = stage1_count,
+            wave1_ms,
+            "ClickHouse Wave 1 backfills complete"
+        );
 
         let wave2_count = wave2.len();
         let t_wave2 = Instant::now();
-        run_parallel(wave2, Self::BACKFILL_CONCURRENCY, |grp| {
-            let t_grp = Instant::now();
-            let label = sql_group_label(&grp);
+        run_parallel(
+            wave2,
+            Self::BACKFILL_CONCURRENCY,
+            |grp| sql_group_label(grp).to_string(),
+            |grp| {
             self.run_multiquery(&grp)?;
-            let elapsed_ms = t_grp.elapsed().as_millis() as u64;
-            tracing::info!(task = label, elapsed_ms, "completed Wave 2 ClickHouse aggregation backfill");
             Ok(())
-        })?;
+            },
+        )?;
         let wave2_ms = t_wave2.elapsed().as_millis() as u64;
-        tracing::info!(tasks = wave2_count, wave2_ms, "ClickHouse Wave 2 backfills complete");
+        tracing::info!(
+            tasks = wave2_count,
+            wave2_ms,
+            "ClickHouse Wave 2 backfills complete"
+        );
         Ok(())
     }
 
@@ -752,14 +867,23 @@ impl ChLoader {
         let t_base = Instant::now();
         match mode {
             LoadMode::ServerFile => {
-                run_parallel(entities, 6, |entity| {
+                run_parallel(
+                    entities,
+                    6,
+                    |entity| entity.to_string(),
+                    |entity| {
                     let t_ent = Instant::now();
                     tracing::info!(entity, "loading into ClickHouse");
                     self.load_entity(entity, parquet_dir)?;
                     let elapsed_ms = t_ent.elapsed().as_millis() as u64;
-                    tracing::info!(entity, elapsed_ms, "finished loading base entity into ClickHouse");
+                        tracing::info!(
+                            entity,
+                            elapsed_ms,
+                            "finished loading base entity into ClickHouse"
+                        );
                     Ok(())
-                })?;
+                    },
+                )?;
             }
             LoadMode::Upload => {
                 // Flatten `(entity, part_path)` across all entities so a pool
@@ -773,11 +897,18 @@ impl ChLoader {
                     }
                 }
                 let total_files = tasks.len();
-                run_parallel(tasks, Self::UPLOAD_CONCURRENCY, |(entity, path)| {
-                    self.upload_parquet_file(entity, &path)
-                })?;
+                run_parallel(
+                    tasks,
+                    Self::UPLOAD_CONCURRENCY,
+                    |(entity, path)| format!("{entity}/{}", path.display()),
+                    |(entity, path)| self.upload_parquet_file(entity, &path),
+                )?;
                 let upload_ms = t_base.elapsed().as_millis() as u64;
-                tracing::info!(total_files, upload_ms, "finished uploading Parquet part files");
+                tracing::info!(
+                    total_files,
+                    upload_ms,
+                    "finished uploading Parquet part files"
+                );
             }
         }
         let base_ms = t_base.elapsed().as_millis() as u64;
@@ -870,9 +1001,9 @@ impl ChLoader {
                 )?);
             }
             if let Some((_, ref mut stdin)) = sink {
-                stdin
-                    .write_all(buf)
-                    .map_err(|e| LoadError::Client(format!("write to utxos_by_address failed: {e}")))?;
+                stdin.write_all(buf).map_err(|e| {
+                    LoadError::Client(format!("write to utxos_by_address failed: {e}"))
+                })?;
             }
         } else {
             let sql = format!(
@@ -981,7 +1112,15 @@ impl ChLoader {
         let ch_write_ms = write_nanos / 1_000_000;
         let scan_encode_ms = total_ms.saturating_sub(ch_write_ms);
         let rows_per_sec = (count as f64 / t0.elapsed().as_secs_f64().max(1e-6)) as u64;
-        tracing::info!(live_utxos = count, flushes, scan_encode_ms, ch_write_ms, total_ms, rows_per_sec, "streamed live UTXO snapshot to ClickHouse utxos_by_address");
+        tracing::info!(
+            live_utxos = count,
+            flushes,
+            scan_encode_ms,
+            ch_write_ms,
+            total_ms,
+            rows_per_sec,
+            "streamed live UTXO snapshot to ClickHouse utxos_by_address"
+        );
         Ok(count)
     }
 
@@ -1199,8 +1338,20 @@ impl ChLoader {
         let compute_ms = state.compute_nanos / 1_000_000;
         let write_ms = state.write_nanos / 1_000_000;
         let stream_read_ms = total_ms.saturating_sub(query_open_ms + compute_ms + write_ms);
-        let rows_per_sec = (state.source_rows as f64 / t_total.elapsed().as_secs_f64().max(1e-6)) as u64;
-        tracing::info!(source_rows = state.source_rows, address_prefix_rows = state.addr_inserted, scripthash_map_rows = state.sh_inserted, query_open_ms, stream_read_ms, compute_ms, write_ms, total_ms, rows_per_sec, "completed fused binary address_prefix + scripthash_map rebuild");
+        let rows_per_sec =
+            (state.source_rows as f64 / t_total.elapsed().as_secs_f64().max(1e-6)) as u64;
+        tracing::info!(
+            source_rows = state.source_rows,
+            address_prefix_rows = state.addr_inserted,
+            scripthash_map_rows = state.sh_inserted,
+            query_open_ms,
+            stream_read_ms,
+            compute_ms,
+            write_ms,
+            total_ms,
+            rows_per_sec,
+            "completed fused binary address_prefix + scripthash_map rebuild"
+        );
         Ok((state.addr_inserted, state.sh_inserted))
     }
 
@@ -1326,10 +1477,15 @@ impl ChLoader {
 
 /// Run `items` across up to `concurrency` scoped worker threads, stopping early
 /// and returning the first error if any task fails.
-fn run_parallel<T, F>(items: Vec<T>, concurrency: usize, f: F) -> Result<(), LoadError>
+///
+/// `label` identifies the work item for logs. Completion and failure records
+/// come from the same worker that ran the item so a failure cannot be
+/// misattributed to whichever sibling happened to finish last.
+fn run_parallel<T, F, L>(items: Vec<T>, concurrency: usize, label: L, f: F) -> Result<(), LoadError>
 where
     T: Send,
     F: Fn(T) -> Result<(), LoadError> + Sync,
+    L: Fn(&T) -> String + Sync,
 {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
@@ -1350,7 +1506,12 @@ where
                     let Some(item) = next else {
                         return;
                     };
+                    let task = label(&item);
+                    let t_task = Instant::now();
+                    tracing::debug!(task, "starting parallel task");
                     if let Err(e) = f(item) {
+                        let elapsed_ms = t_task.elapsed().as_millis() as u64;
+                        tracing::error!(task, elapsed_ms, error = %e, "parallel task failed");
                         failed.store(true, Ordering::Relaxed);
                         let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
                         if slot.is_none() {
@@ -1382,6 +1543,23 @@ fn sql_group_label(grp: &[String]) -> &str {
         }
     }
     grp.first().map(|s| s.as_str()).unwrap_or("empty")
+}
+
+/// One independently executable Wave 1 unit, with a stable log label.
+struct BackfillTask {
+    label: String,
+    statements: Vec<String>,
+}
+
+/// Whether a backfill can build a large in-memory join/distinct/projection
+/// state. These tasks run serially; cheap metadata inserts may run in parallel.
+fn is_heavy_backfill(statements: &[String]) -> bool {
+    statements.iter().any(|sql| {
+        let upper = sql.to_ascii_uppercase();
+        upper.contains(" JOIN ")
+            || upper.contains(" DISTINCT")
+            || upper.contains("MATERIALIZE PROJECTION")
+    })
 }
 
 struct FusedRebuildState {
@@ -1557,6 +1735,32 @@ mod tests {
         assert_eq!(c.user, "default");
         assert!(c.password.is_none());
         assert_eq!(c.database, "bitcoin");
+    }
+
+    #[test]
+    fn backfill_tasks_are_classified_by_memory_risk() {
+        // Join/distinct/projection work is heavy and must not share the
+        // lightweight pool's concurrency.
+        assert!(is_heavy_backfill(&[
+            "SELECT * FROM a JOIN b USING (id)".into()
+        ]));
+        assert!(is_heavy_backfill(&[
+            "SELECT DISTINCT address FROM outputs".into()
+        ]));
+        assert!(is_heavy_backfill(&[
+            "ALTER TABLE db.outputs MATERIALIZE PROJECTION p SETTINGS mutations_sync = 1".into()
+        ]));
+        // Plain inserts/truncates/aggregations remain light.
+        assert!(!is_heavy_backfill(&[
+            "TRUNCATE TABLE db.t".into(),
+            "INSERT INTO db.t SELECT a, b FROM db.src".into(),
+        ]));
+        assert!(!is_heavy_backfill(&[
+            "INSERT INTO db.stats SELECT address_hash, count() FROM db.history GROUP BY address_hash"
+                .into()
+        ]));
+        assert_eq!(ChLoader::BACKFILL_CONCURRENCY, 2);
+        assert_eq!(ChLoader::HEAVY_BACKFILL_CONCURRENCY, 1);
     }
 
     #[test]
@@ -2079,7 +2283,9 @@ mod tests {
             "scripthash_map retraction missing: {log}"
         );
         assert!(
-            log.contains("ALTER TABLE db.witnesses DELETE WHERE height >= 30000 SETTINGS mutations_sync = 1"),
+            log.contains(
+                "ALTER TABLE db.witnesses DELETE WHERE height >= 30000 SETTINGS mutations_sync = 1"
+            ),
             "witness retraction missing: {log}"
         );
         let _ = std::fs::remove_file(&client);
@@ -2486,13 +2692,18 @@ mod tests {
 
     #[test]
     fn run_parallel_handles_empty_success_and_concurrent_errors() {
-        run_parallel(Vec::<usize>::new(), 4, |_| Ok(())).unwrap();
+        run_parallel(Vec::<usize>::new(), 4, |v| v.to_string(), |_| Ok(())).unwrap();
 
         let sum = std::sync::atomic::AtomicUsize::new(0);
-        run_parallel((1usize..=8).collect(), 3, |v| {
+        run_parallel(
+            (1usize..=8).collect(),
+            3,
+            |v| v.to_string(),
+            |v| {
             sum.fetch_add(v, std::sync::atomic::Ordering::Relaxed);
             Ok(())
-        })
+            },
+        )
         .unwrap();
         assert_eq!(sum.load(std::sync::atomic::Ordering::Relaxed), 36);
 
@@ -2500,7 +2711,11 @@ mod tests {
         // `slot.is_none()`) while worker 2 finishes `Ok(())` afterward and
         // observes `!failed.load(...) == false` on the next loop iteration.
         let barrier = std::sync::Barrier::new(3);
-        let err = run_parallel((0usize..16).collect(), 3, |i| {
+        let err = run_parallel(
+            (0usize..16).collect(),
+            3,
+            |i| i.to_string(),
+            |i| {
             if i < 3 {
                 barrier.wait();
             }
@@ -2509,7 +2724,8 @@ mod tests {
                 return Ok(());
             }
             Err(LoadError::Client(format!("boom-{i}")))
-        })
+            },
+        )
         .unwrap_err();
         assert!(matches!(err, LoadError::Client(m) if m.starts_with("boom-")));
     }
@@ -2711,10 +2927,14 @@ mod tests {
             .recreate_materialized_views(schema::IndexProfile::Serving)
             .unwrap();
         let mv_log = read_log(&client);
-        assert!(mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.address_history_fund_mv"));
+        assert!(
+            mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.address_history_fund_mv")
+        );
         assert!(mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.scripthash_map_mv"));
         assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.blocks_by_miner_mv"));
-        assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.inputs_by_prev_output_mv"));
+        assert!(
+            !mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.inputs_by_prev_output_mv")
+        );
         assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.outputs_by_address_mv"));
         assert!(!mv_log.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS db.spends_by_address_mv"));
         let _ = std::fs::remove_file(&client);
@@ -2725,8 +2945,7 @@ mod tests {
     /// the derived-wave slicing probe (`greatest(count())` then
     /// `greatest(max(height))`), while logging every query.
     fn slicing_client(tag: &str, max_height: u32) -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("bidx-slice-ch-{tag}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("bidx-slice-ch-{tag}-{}", std::process::id()));
         let body = format!(
             "#!/bin/sh\n\
              q=''\n\
@@ -2739,10 +2958,8 @@ mod tests {
              exit 0\n"
         );
         use std::os::unix::fs::PermissionsExt;
-        let tmp = std::env::temp_dir().join(format!(
-            "bidx-slice-ch-{tag}-{}-tmp",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("bidx-slice-ch-{tag}-{}-tmp", std::process::id()));
         std::fs::write(&tmp, body).unwrap();
         let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
         perms.set_mode(0o755);
@@ -2767,15 +2984,19 @@ mod tests {
         loader.build_derived_indexes(opts).unwrap();
         let log = read_log(&client);
 
-        // 9 disjoint slices for heights 0..=840123 at 100k blocks each.
-        // Slices run concurrently, so compare the set of ranges rather than
-        // their log order.
+        // 85 disjoint slices for heights 0..=840123 at 10k blocks each.
+        // Heavy backfills run serially, but compare the set of ranges rather
+        // than relying on incidental log ordering.
         let slice_lines: Vec<&str> = log
             .lines()
             .filter(|l| l.contains("INSERT INTO db.address_history "))
             .collect();
-        assert_eq!(slice_lines.len(), 9, "expected 9 slices, got {slice_lines:#?}");
-        for idx in 0..9u32 {
+        assert_eq!(
+            slice_lines.len(),
+            85,
+            "expected 85 slices, got {slice_lines:#?}"
+        );
+        for idx in 0..85u32 {
             let lo = idx * schema::ADDRESS_HISTORY_SLICE_BLOCKS;
             let hi = ((idx + 1) * schema::ADDRESS_HISTORY_SLICE_BLOCKS).min(840_124);
             let fund = format!("o.height >= {lo} AND o.height < {hi} AND ");
@@ -2785,6 +3006,29 @@ mod tests {
                 .find(|l| l.contains(&fund))
                 .unwrap_or_else(|| panic!("missing fund slice {fund} in {slice_lines:#?}"));
             assert!(line.contains(&spend), "{line}");
+        }
+        assert!(
+            slice_lines
+                .iter()
+                .all(|l| l.contains("grace_hash") && l.contains("max_bytes_before_external_join")),
+            "join backfills must be able to spill to disk"
+        );
+
+        // The other full-chain join is sliced too (9 ranges at 100k blocks).
+        let spend_slices: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("INSERT INTO db.spends_by_spent_outpoint "))
+            .collect();
+        assert_eq!(spend_slices.len(), 9, "{spend_slices:#?}");
+        for idx in 0..9u32 {
+            let lo = idx * schema::SPENDS_BACKFILL_SLICE_BLOCKS;
+            let hi = ((idx + 1) * schema::SPENDS_BACKFILL_SLICE_BLOCKS).min(840_124);
+            assert!(
+                spend_slices.iter().any(|l| l.contains(&format!(
+                    "i.height >= {lo} AND i.height < {hi} AND i.is_coinbase = 0"
+                ))),
+                "missing spends slice {lo}..{hi}"
+            );
         }
         // Barrier: the one TRUNCATE precedes every slice.
         let truncate_at = log
@@ -2866,9 +3110,7 @@ mod tests {
             })
             .unwrap();
         append_total += loader
-            .stream_utxos_by_address_append(|emit| {
-                emit(&[0x66; 32], 2, 3, 6, 3, &[0xEE; 32])
-            })
+            .stream_utxos_by_address_append(|emit| emit(&[0x66; 32], 2, 3, 6, 3, &[0xEE; 32]))
             .unwrap();
         assert_eq!(append_total, 3);
         let raw = std::fs::read(format!("{}.utxo.bin", ok_client.display())).unwrap();
@@ -3224,7 +3466,9 @@ mod tests {
                 Ok(Box::new(std::io::Cursor::new(self.stream_data.clone())))
             }
             fn insert_bytes(&self, sql: &str, payload: &[u8]) -> Result<(), LoadError> {
-                self.inserts.lock().push((sql.to_string(), payload.to_vec()));
+                self.inserts
+                    .lock()
+                    .push((sql.to_string(), payload.to_vec()));
                 Ok(())
             }
             // coverage-exempt — file uploads are covered in `driver::tests`.
