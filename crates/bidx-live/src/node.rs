@@ -278,9 +278,11 @@ impl NodeClient {
             .build()?;
         // `dumptxoutset` can take many minutes to write a full UTXO snapshot.
         // Keep the normal 120s timeout for every other RPC, but let this one
-        // run to completion. Built without `.timeout(...)`, reqwest's default
-        // is no request timeout.
-        let http_no_timeout = reqwest::blocking::Client::builder().build()?;
+        // run to completion. Reqwest's builder defaults to a 30s request
+        // timeout, so it must be explicitly disabled here.
+        let http_no_timeout = reqwest::blocking::Client::builder()
+            .timeout(None)
+            .build()?;
         Ok(NodeClient {
             transport: Box::new(HttpTransport {
                 http,
