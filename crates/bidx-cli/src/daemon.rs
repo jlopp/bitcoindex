@@ -721,18 +721,17 @@ where
                     };
                     let use_rev = rev_index.is_some();
                     let mut chain_idx = chain_idx;
-                    // `run_parse` only needs the dense height index; the
-                    // daemon's rev-coverage check above is done with it.
-                    chain_idx.drop_hash_index();
-                    let chain_idx = Arc::new(chain_idx);
                     let mut used_rev = false;
+                    // The snapshot handoff needs hash -> height to recognize
+                    // Core's snapshot base, so do it BEFORE dropping the hash
+                    // index for the bulk parser.
                     if use_rev && next_start == 0 {
                         match bootstrap_live_utxo_from_snapshot(
                             &make_node(&cfg.rpc)?,
                             &cfg.blocks_dir,
                             &cfg.utxo_dir,
                             cfg.network,
-                            chain_idx.as_ref(),
+                            &chain_idx,
                             disk_tip,
                         ) {
                             Ok(true) => used_rev = true,
@@ -742,6 +741,10 @@ where
                             ),
                         }
                     }
+                    // `run_parse` only needs the dense height index; the
+                    // daemon's rev-coverage and snapshot checks above are done.
+                    chain_idx.drop_hash_index();
+                    let chain_idx = Arc::new(chain_idx);
                     let parse_cfg = ParseConfig {
                         blocks_dir: cfg.blocks_dir.clone(),
                         out: PathBuf::new(),
@@ -2844,6 +2847,31 @@ mod tests {
             3
         );
         drop(store);
+
+        // Regression: the daemon must call the snapshot handoff before
+        // `drop_hash_index()`. Once the hash->height map is dropped the base
+        // lookup fails and the handoff silently falls back to the sharded path.
+        let mut dropped_chain = bidx_parser::build_chain_index(&blocks_dir).unwrap().0;
+        dropped_chain.drop_hash_index();
+        assert!(dropped_chain.hash_to_height.is_empty());
+        let dropped_dir = dir.join("utxo-dropped-hash-index");
+        let dropped_node = NodeClient::with_transport(Box::new(SnapshotNode {
+            snapshot_bytes: snapshot_bytes.clone(),
+            base_hash: b0_hash,
+            fail: false,
+            reject_legacy_call: false,
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }));
+        assert!(!bootstrap_live_utxo_from_snapshot(
+            &dropped_node,
+            &blocks_dir,
+            &dropped_dir,
+            Network::Mainnet,
+            &dropped_chain,
+            2,
+        )
+        .unwrap());
+        assert!(!dropped_dir.join("CURRENT").exists());
 
         // Unknown snapshot base -> clean fallback (false), staging removed.
         let unknown_dir = dir.join("utxo-unknown");
