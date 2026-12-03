@@ -258,11 +258,19 @@ impl NodeClient {
     /// Write a Bitcoin Core `dumptxoutset` v2 snapshot to `path`.
     ///
     /// `path` must not already exist; Core rejects overwriting a snapshot.
+    /// Core v29+ requires an explicit snapshot type, while older versions
+    /// reject it, so retry with `latest` only when Core asks for the type.
     pub fn dump_tx_outset(&self, path: &Path) -> Result<DumpTxOutSetResult, RpcError> {
-        self.call(
-            "dumptxoutset",
-            serde_json::json!([path.to_string_lossy().as_ref()]),
-        )
+        let path = path.to_string_lossy();
+        match self.call("dumptxoutset", serde_json::json!([path.as_ref()])) {
+            Err(RpcError::Rpc {
+                code: -8,
+                ref message,
+            }) if message.contains("Invalid snapshot type") => {
+                self.call("dumptxoutset", serde_json::json!([path.as_ref(), "latest"]))
+            }
+            result => result,
+        }
     }
 
     pub fn get_block_count(&self) -> Result<u32, RpcError> {
@@ -906,11 +914,28 @@ mod tests {
     }
     #[test]
     fn node_client_dump_tx_outset_roundtrip() {
-        struct Dump;
+        use std::sync::{Arc, Mutex};
+
+        struct Dump {
+            calls: Arc<Mutex<Vec<serde_json::Value>>>,
+            fail_first: bool,
+            error_code: i64,
+            error_message: String,
+        }
         impl RpcTransport for Dump {
             fn roundtrip(&self, body: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
                 assert_eq!(body["method"], "dumptxoutset");
-                assert_eq!(body["params"][0], "/tmp/utxo-snapshot.dat");
+                let call_index = {
+                    let mut calls = self.calls.lock().unwrap();
+                    calls.push(body["params"].clone());
+                    calls.len()
+                };
+                if self.fail_first && call_index == 1 {
+                    return Ok(serde_json::json!({
+                        "result": null,
+                        "error": {"code": self.error_code, "message": self.error_message}
+                    }));
+                }
                 Ok(serde_json::json!({
                     "result": {
                         "coins_written": 42,
@@ -923,7 +948,20 @@ mod tests {
                 }))
             }
         }
-        let c = NodeClient::with_transport(Box::new(Dump));
+
+        let new_dump = |fail_first, error_code, error_message: &str| {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let client = NodeClient::with_transport(Box::new(Dump {
+                calls: Arc::clone(&calls),
+                fail_first,
+                error_code,
+                error_message: error_message.into(),
+            }));
+            (client, calls)
+        };
+
+        // Legacy Core: one arg succeeds without a retry.
+        let (c, calls) = new_dump(false, 0, "");
         let r = c
             .dump_tx_outset(Path::new("/tmp/utxo-snapshot.dat"))
             .unwrap();
@@ -931,5 +969,32 @@ mod tests {
         assert_eq!(r.base_height, 7);
         assert_eq!(r.path, "/tmp/utxo-snapshot.dat");
         assert_eq!(r.txoutset_hash.as_deref(), Some("11".repeat(32).as_str()));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], serde_json::json!(["/tmp/utxo-snapshot.dat"]));
+        drop(calls);
+
+        // Core v29+: retry with explicit `latest` only after the type error.
+        let (c, calls) = new_dump(true, -8, "Invalid snapshot type");
+        assert!(c
+            .dump_tx_outset(Path::new("/tmp/utxo-snapshot.dat"))
+            .is_ok());
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], serde_json::json!(["/tmp/utxo-snapshot.dat"]));
+        assert_eq!(
+            calls[1],
+            serde_json::json!(["/tmp/utxo-snapshot.dat", "latest"])
+        );
+        drop(calls);
+
+        // Unrelated RPC errors must not trigger a retry.
+        let (c, calls) = new_dump(true, -8, "the utxo set was not dumped");
+        assert!(matches!(
+            c.dump_tx_outset(Path::new("/tmp/utxo-snapshot.dat"))
+                .unwrap_err(),
+            RpcError::Rpc { code: -8, .. }
+        ));
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 }

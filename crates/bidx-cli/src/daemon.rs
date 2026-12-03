@@ -2763,10 +2763,23 @@ mod tests {
             snapshot_bytes: Vec<u8>,
             base_hash: Hash32,
             fail: bool,
+            reject_legacy_call: bool,
+            calls: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
         }
         impl RpcTransport for SnapshotNode {
             fn roundtrip(&self, body: &Value) -> Result<Value, bidx_live::RpcError> {
                 assert_eq!(body["method"], "dumptxoutset");
+                let call_index = {
+                    let mut calls = self.calls.lock().unwrap();
+                    calls.push(body["params"].clone());
+                    calls.len()
+                };
+                if self.reject_legacy_call && call_index == 1 {
+                    return Ok(json!({
+                        "result": null,
+                        "error": {"code": -8, "message": "Invalid snapshot type"}
+                    }));
+                }
                 if self.fail {
                     return Ok(json!({
                         "result": null,
@@ -2787,10 +2800,13 @@ mod tests {
                 }))
             }
         }
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let node = NodeClient::with_transport(Box::new(SnapshotNode {
             snapshot_bytes: snapshot_bytes.clone(),
             base_hash: b0_hash,
             fail: false,
+            reject_legacy_call: true,
+            calls: std::sync::Arc::clone(&calls),
         }));
         assert!(bootstrap_live_utxo_from_snapshot(
             &node,
@@ -2801,6 +2817,11 @@ mod tests {
             2,
         )
         .unwrap());
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].as_array().unwrap().len(), 1);
+        assert_eq!(calls[1][1], "latest");
+        drop(calls);
         let store = UtxoStore::open_live(&utxo_dir).unwrap();
         assert_eq!(store.tip().unwrap().unwrap().height, 2);
         assert_eq!(store.tip().unwrap().unwrap().hash, b2_hash);
@@ -2818,6 +2839,8 @@ mod tests {
             snapshot_bytes: snapshot_bytes.clone(),
             base_hash: Hash32([0xAB; 32]),
             fail: false,
+            reject_legacy_call: false,
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }));
         assert!(!bootstrap_live_utxo_from_snapshot(
             &unknown,
@@ -2836,6 +2859,8 @@ mod tests {
             snapshot_bytes,
             base_hash: b0_hash,
             fail: true,
+            reject_legacy_call: false,
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }));
         assert!(bootstrap_live_utxo_from_snapshot(
             &fail,
