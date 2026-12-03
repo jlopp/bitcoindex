@@ -2737,6 +2737,10 @@ pub(crate) fn resolve_block_from_rev(
 /// Receives out-of-order parsed blocks, buffers until contiguous heights
 /// arrive, applies UTXO changes in 16-block lookahead windows, and hands each
 /// enriched block to a dedicated sink thread (Parquet or direct ClickHouse).
+///
+/// Test-only convenience wrapper; production uses [`consume_ordered_metered`]
+/// so workers and the consumer share the caller's in-flight byte permits.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn consume_ordered(
     rx: Receiver<WorkItem>,

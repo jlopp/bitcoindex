@@ -109,24 +109,53 @@ struct RpcErr {
 /// node. Implementations must be cheap to call (blocking is fine).
 pub trait RpcTransport: Send + Sync {
     fn roundtrip(&self, body: &serde_json::Value) -> Result<serde_json::Value, RpcError>;
+
+    /// Round trip without the normal RPC timeout.
+    ///
+    /// Reserved for long-running RPCs such as `dumptxoutset`, whose response
+    /// is not sent until Core finishes writing the complete UTXO snapshot.
+    /// Test transports may use the default implementation.
+    fn roundtrip_no_timeout(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, RpcError> {
+        self.roundtrip(body)
+    }
 }
 
 /// HTTP transport to the configured Bitcoin Core endpoint.
 pub struct HttpTransport {
     http: reqwest::blocking::Client,
+    http_no_timeout: reqwest::blocking::Client,
     url: String,
     auth_header: String,
 }
 
-impl RpcTransport for HttpTransport {
-    fn roundtrip(&self, body: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
-        let resp = self
-            .http
+impl HttpTransport {
+    fn post(
+        &self,
+        client: &reqwest::blocking::Client,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, RpcError> {
+        let resp = client
             .post(&self.url)
             .header("Authorization", &self.auth_header)
             .json(body)
             .send()?;
         Ok(resp.json()?)
+    }
+}
+
+impl RpcTransport for HttpTransport {
+    fn roundtrip(&self, body: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
+        self.post(&self.http, body)
+    }
+
+    fn roundtrip_no_timeout(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, RpcError> {
+        self.post(&self.http_no_timeout, body)
     }
 }
 
@@ -217,9 +246,15 @@ impl NodeClient {
         let http = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()?;
+        // `dumptxoutset` can take many minutes to write a full UTXO snapshot.
+        // Keep the normal 120s timeout for every other RPC, but let this one
+        // run to completion. Built without `.timeout(...)`, reqwest's default
+        // is no request timeout.
+        let http_no_timeout = reqwest::blocking::Client::builder().build()?;
         Ok(NodeClient {
             transport: Box::new(HttpTransport {
                 http,
+                http_no_timeout,
                 url: cfg.url,
                 auth_header,
             }),
@@ -231,10 +266,11 @@ impl NodeClient {
         NodeClient { transport }
     }
 
-    fn call<T: for<'de> Deserialize<'de>>(
+    fn call_with<T: for<'de> Deserialize<'de>>(
         &self,
         method: &str,
         params: serde_json::Value,
+        roundtrip: impl FnOnce(&dyn RpcTransport, &serde_json::Value) -> Result<serde_json::Value, RpcError>,
     ) -> Result<T, RpcError> {
         let body = serde_json::json!({
             "jsonrpc": "1.0",
@@ -242,7 +278,7 @@ impl NodeClient {
             "method": method,
             "params": params,
         });
-        let resp = self.transport.roundtrip(&body)?;
+        let resp = roundtrip(self.transport.as_ref(), &body)?;
         let parsed: RpcResp<T> = serde_json::from_value(resp)?;
         if let Some(e) = parsed.error {
             return Err(RpcError::Rpc {
@@ -255,19 +291,42 @@ impl NodeClient {
             .ok_or_else(|| RpcError::BadResponse(format!("{method}: null result")))
     }
 
+    fn call<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<T, RpcError> {
+        self.call_with(method, params, |transport, body| transport.roundtrip(body))
+    }
+
+    fn call_no_timeout<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<T, RpcError> {
+        self.call_with(method, params, |transport, body| {
+            transport.roundtrip_no_timeout(body)
+        })
+    }
+
     /// Write a Bitcoin Core `dumptxoutset` v2 snapshot to `path`.
     ///
     /// `path` must not already exist; Core rejects overwriting a snapshot.
     /// Core v29+ requires an explicit snapshot type, while older versions
     /// reject it, so retry with `latest` only when Core asks for the type.
+    /// This call has no HTTP timeout because a full-chain UTXO dump can take
+    /// many minutes; all other RPCs keep the normal 120s timeout.
     pub fn dump_tx_outset(&self, path: &Path) -> Result<DumpTxOutSetResult, RpcError> {
         let path = path.to_string_lossy();
-        match self.call("dumptxoutset", serde_json::json!([path.as_ref()])) {
+        match self.call_no_timeout("dumptxoutset", serde_json::json!([path.as_ref()])) {
             Err(RpcError::Rpc {
                 code: -8,
                 ref message,
             }) if message.contains("Invalid snapshot type") => {
-                self.call("dumptxoutset", serde_json::json!([path.as_ref(), "latest"]))
+                self.call_no_timeout(
+                    "dumptxoutset",
+                    serde_json::json!([path.as_ref(), "latest"]),
+                )
             }
             result => result,
         }
@@ -809,6 +868,61 @@ mod tests {
         .unwrap();
         assert_eq!(c.get_block_count().unwrap(), 123);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn dump_tx_outset_uses_no_timeout_transport_and_other_rpcs_do_not() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        #[derive(Default)]
+        struct SpyTransport {
+            timed: Arc<AtomicUsize>,
+            untimed: Arc<AtomicUsize>,
+        }
+        impl RpcTransport for SpyTransport {
+            fn roundtrip(&self, body: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
+                self.timed.fetch_add(1, Ordering::SeqCst);
+                match body["method"].as_str().unwrap() {
+                    "getblockcount" => Ok(serde_json::json!({"result": 1, "error": null})),
+                    _ => panic!("unexpected timed RPC {}", body["method"]),
+                }
+            }
+
+            fn roundtrip_no_timeout(
+                &self,
+                body: &serde_json::Value,
+            ) -> Result<serde_json::Value, RpcError> {
+                assert_eq!(body["method"], "dumptxoutset");
+                self.untimed.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({
+                    "result": {
+                        "coins_written": 0,
+                        "base_hash": "00".repeat(32),
+                        "base_height": 0,
+                        "path": body["params"][0],
+                        "txoutset_hash": null
+                    },
+                    "error": null
+                }))
+            }
+        }
+
+        let timed = Arc::new(AtomicUsize::new(0));
+        let untimed = Arc::new(AtomicUsize::new(0));
+        let c = NodeClient::with_transport(Box::new(SpyTransport {
+            timed: Arc::clone(&timed),
+            untimed: Arc::clone(&untimed),
+        }));
+
+        assert_eq!(c.get_block_count().unwrap(), 1);
+        assert_eq!(timed.load(Ordering::SeqCst), 1);
+        assert_eq!(untimed.load(Ordering::SeqCst), 0);
+
+        c.dump_tx_outset(Path::new("/tmp/utxo-snapshot.dat"))
+            .unwrap();
+        assert_eq!(timed.load(Ordering::SeqCst), 1);
+        assert_eq!(untimed.load(Ordering::SeqCst), 1);
     }
 
     #[test]
