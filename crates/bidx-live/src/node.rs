@@ -6,7 +6,9 @@
 use bidx_core::Hash32;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use thiserror::Error;
+use tracing::info;
 
 #[derive(Debug, Error)]
 pub enum RpcError {
@@ -218,6 +220,34 @@ pub fn resolve_rpc_auth(
     ))
 }
 
+fn elapsed_ms(elapsed: Duration) -> u128 {
+    elapsed.as_millis()
+}
+
+fn log_dumptxoutset_result(
+    path: &str,
+    elapsed: Duration,
+    result: &Result<DumpTxOutSetResult, RpcError>,
+) {
+    let elapsed_ms = elapsed_ms(elapsed);
+    match result {
+        Ok(meta) => info!(
+            snapshot_path = %path,
+            elapsed_ms,
+            base_height = meta.base_height,
+            base_hash = %meta.base_hash,
+            coins_written = meta.coins_written,
+            "Bitcoin Core dumptxoutset completed"
+        ),
+        Err(err) => info!(
+            snapshot_path = %path,
+            elapsed_ms,
+            error = %err,
+            "Bitcoin Core dumptxoutset failed"
+        ),
+    }
+}
+
 impl NodeClient {
     /// Build a client using HTTP transport against `cfg`.
     ///
@@ -318,17 +348,33 @@ impl NodeClient {
     /// many minutes; all other RPCs keep the normal 120s timeout.
     pub fn dump_tx_outset(&self, path: &Path) -> Result<DumpTxOutSetResult, RpcError> {
         let path = path.to_string_lossy();
+        info!(
+            snapshot_path = %path,
+            "calling Bitcoin Core dumptxoutset (no client timeout)"
+        );
+        let started = Instant::now();
         match self.call_no_timeout("dumptxoutset", serde_json::json!([path.as_ref()])) {
             Err(RpcError::Rpc {
                 code: -8,
                 ref message,
             }) if message.contains("Invalid snapshot type") => {
-                self.call_no_timeout(
+                info!(
+                    snapshot_path = %path,
+                    elapsed_ms = elapsed_ms(started.elapsed()),
+                    "Bitcoin Core dumptxoutset requires an explicit snapshot type; retrying with latest"
+                );
+                let retry_started = Instant::now();
+                let result = self.call_no_timeout(
                     "dumptxoutset",
                     serde_json::json!([path.as_ref(), "latest"]),
-                )
+                );
+                log_dumptxoutset_result(&path, retry_started.elapsed(), &result);
+                result
             }
-            result => result,
+            result => {
+                log_dumptxoutset_result(&path, started.elapsed(), &result);
+                result
+            }
         }
     }
 

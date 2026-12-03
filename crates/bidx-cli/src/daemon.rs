@@ -105,9 +105,21 @@ fn bootstrap_live_utxo_from_snapshot(
     let _ = std::fs::remove_dir_all(&staging_dir);
 
     let result = (|| -> Result<bool> {
+        info!(
+            snapshot_path = %snapshot_path.display(),
+            disk_tip,
+            "starting Bitcoin Core dumptxoutset for snapshot-assisted UTXO handoff"
+        );
         let meta = node
             .dump_tx_outset(&snapshot_path)
             .context("Bitcoin Core dumptxoutset failed")?;
+        info!(
+            snapshot_path = %snapshot_path.display(),
+            base_height = meta.base_height,
+            base_hash = %meta.base_hash,
+            coins_written = meta.coins_written,
+            "Bitcoin Core dumptxoutset returned snapshot metadata"
+        );
         let base_hash = bidx_core::Hash32::from_hex(&meta.base_hash)
             .map_err(|e| anyhow::anyhow!("snapshot base_hash is invalid hex: {e}"))?;
         let Some(&base_height) = chain.hash_to_height.get(&base_hash) else {
