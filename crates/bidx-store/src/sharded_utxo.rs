@@ -407,8 +407,10 @@ impl ShardedUtxoEngine {
         let num = num.min(denom);
         let mut freed = 0usize;
         let mut evicted: Vec<([u8; 36], UtxoValue)> = Vec::new();
+        let mut largest_shard = 0usize;
         for sh in &self.shards {
             let mut g = sh.lock();
+            largest_shard = largest_shard.max(g.budget_bytes);
             let target_bytes = (g.budget_bytes / denom * num).max(SHARD_ENTRY_BYTES);
             if target_bytes < g.budget_bytes {
                 freed += g.budget_bytes - target_bytes;
@@ -424,9 +426,21 @@ impl ShardedUtxoEngine {
                 None,
             )?;
         }
-        // The backing store's own recent cache is disabled, but its shared
-        // HyperClockCache is the other large RocksDB-side consumer.
-        freed += self.backing.relieve_pressure()?;
+        // Do not repeatedly halve the RocksDB block cache on every normal
+        // shard-cache relief step. In a 32 GiB sharded run this drove the
+        // block cache from 8.8 GiB to 889 MiB while the shard caches were
+        // already being cut, turning a transient pressure episode into a
+        // permanent L6 read-amplification cliff. Shed the block cache only
+        // when the shard tier is already at/below one entry per shard (the
+        // shard tier has no more meaningful capacity to give) or for the
+        // emergency 50% retention path.
+        let shard_floor = SHARD_ENTRY_BYTES;
+        let emergency = num * 2 <= denom;
+        if emergency || largest_shard <= shard_floor {
+            // Preserve the requested fraction: emergency 1/2 must actually
+            // halve the block cache, not fall back to the gentle 3/4 step.
+            freed += self.backing.relieve_pressure_fraction(num, denom)?;
+        }
         if freed > 0 {
             bidx_core::trim_allocator();
         }
@@ -443,9 +457,14 @@ impl ShardedUtxoEngine {
         if max_add_bytes == 0 {
             return 0;
         }
-        let mut added = 0usize;
+        // Split each step between the two cache tiers so a large shard-cache
+        // deficit cannot starve the backing RocksDB block cache of recovery
+        // headroom (or vice versa). Unused shard headroom rolls into the block
+        // cache, whose restoration is what prevents the next cold-L6 wave.
+        let shard_cap = max_add_bytes / 2;
+        let mut shard_added = 0usize;
         for sh in &self.shards {
-            if added >= max_add_bytes {
+            if shard_added >= shard_cap {
                 break;
             }
             let mut g = sh.lock();
@@ -457,14 +476,23 @@ impl ShardedUtxoEngine {
                 .budget_bytes
                 .saturating_add(step)
                 .min(g.max_budget_bytes)
-                .min(g.budget_bytes.saturating_add(max_add_bytes - added));
+                .min(g.budget_bytes.saturating_add(shard_cap - shard_added));
             if target > g.budget_bytes {
-                added += target - g.budget_bytes;
+                shard_added += target - g.budget_bytes;
                 g.budget_bytes = target;
                 g.grow_to(target / SHARD_ENTRY_BYTES);
             }
         }
-        added
+        let block_budget = max_add_bytes.saturating_sub(shard_added);
+        shard_added + self.backing.reclaim_headroom(block_budget)
+    }
+
+    /// Current backing-RocksDB block-cache capacity.
+    ///
+    /// Exposed so pressure-relief tests can prove normal sharded relief does
+    /// not silently collapse the warm L5/L6 block cache.
+    pub fn block_cache_capacity(&self) -> usize {
+        self.backing.block_cache_capacity()
     }
 
     /// Total byte budget currently assigned across all 64 shard caches.
@@ -478,6 +506,27 @@ impl ShardedUtxoEngine {
             .iter()
             .map(|sh| sh.lock().max_budget_bytes)
             .sum()
+    }
+
+    /// Lightweight point-in-time gauge combining the backing RocksDB state
+    /// with the 64 write-back shard caches.
+    ///
+    /// `UtxoStore::quick_gauge` on the backing store reports the *disabled*
+    /// monolithic recent cache, which made the periodic `ucache` line read
+    /// `0/0MB` for the sharded engine even while several GiB were resident.
+    pub fn quick_gauge(&self) -> crate::RocksDbGauge {
+        let mut gauge = self.backing.quick_gauge();
+        let mut entries = 0usize;
+        let mut budget_bytes = 0usize;
+        for sh in &self.shards {
+            let g = sh.lock();
+            entries += g.map.len();
+            budget_bytes += g.budget_bytes;
+        }
+        gauge.recent_cache_entries = entries;
+        gauge.recent_cache_bytes = entries.saturating_mul(SHARD_ENTRY_BYTES);
+        gauge.recent_cache_budget_bytes = budget_bytes;
+        gauge
     }
 
     /// Apply a contiguous window of blocks in parallel across all 64 shards,
@@ -1288,7 +1337,7 @@ mod tests {
         let per_shard = SHARD_ENTRY_BYTES * 4;
         let plan = bidx_core::MemoryPlan {
             ceiling_kb: 64 * 1024,
-            block_cache_bytes: 8 << 20,
+            block_cache_bytes: 256 << 20,
             recent_cache_bytes: NUM_UTXO_SHARDS * per_shard,
             memtable_budget_bytes: 8 << 20,
             file_cache_files: 1,
@@ -1297,6 +1346,11 @@ mod tests {
         let planned = engine.max_cache_budget_bytes();
         assert_eq!(planned, NUM_UTXO_SHARDS * per_shard);
         assert_eq!(engine.cache_budget_bytes(), planned);
+        assert_eq!(engine.block_cache_capacity(), 256 << 20);
+        let gauge = engine.quick_gauge();
+        assert_eq!(gauge.recent_cache_entries, 0);
+        assert_eq!(gauge.recent_cache_budget_bytes, planned);
+        assert_eq!(gauge.block_cache_capacity, (256 << 20) as u64);
 
         // Load 4 entries into every shard via one window of outputs.
         let mut row = BlockRow {
@@ -1348,14 +1402,25 @@ mod tests {
         assert_eq!(stats.missing, 0);
         let (entries, _, _) = engine.total_cached_entries_and_hits();
         assert_eq!(entries, NUM_UTXO_SHARDS * 4, "all outputs cached");
+        let gauge = engine.quick_gauge();
+        assert_eq!(gauge.recent_cache_entries, NUM_UTXO_SHARDS * 4);
+        assert_eq!(
+            gauge.recent_cache_bytes,
+            NUM_UTXO_SHARDS * 4 * SHARD_ENTRY_BYTES
+        );
 
-        // A 50% emergency shed halves every shard's budget, persists evicted
-        // entries to RocksDB, and reports the removed capacity.
-        let freed = engine.relieve_pressure(1, 2).unwrap();
-        assert_eq!(freed, planned / 2, "half of shard budgets freed");
-        assert_eq!(engine.cache_budget_bytes(), planned / 2);
+        // Normal pressure trims shard caches but protects the warm RocksDB block
+        // cache. This is the regression test for the mainnet 800k+ cliff.
+        let freed = engine.relieve_pressure(3, 4).unwrap();
+        assert_eq!(freed, planned / 4, "quarter of shard budgets freed");
+        assert_eq!(engine.cache_budget_bytes(), planned * 3 / 4);
+        assert_eq!(
+            engine.block_cache_capacity(),
+            256 << 20,
+            "normal sharded relief must not shrink the L5/L6 block cache"
+        );
         let (entries_after, _, _) = engine.total_cached_entries_and_hits();
-        assert_eq!(entries_after, NUM_UTXO_SHARDS * 2);
+        assert_eq!(entries_after, NUM_UTXO_SHARDS * 3);
         // Evicted entries are not lost: every one is readable from the backing.
         for s in 0..NUM_UTXO_SHARDS {
             let mut txid = [0u8; 32];
@@ -1372,15 +1437,15 @@ mod tests {
                     found += 1;
                 }
             }
-            assert_eq!(found, 2, "shard {s}: 2 evicted entries must be in RocksDB");
+            assert_eq!(found, 1, "shard {s}: one evicted entry must be in RocksDB");
         }
 
-        // Further shedding continues below 50%: 75%-retain on the remaining
-        // half removes another 1/8 of the planned budget. (The backing block
-        // cache is at its 64 MiB floor here, so it contributes nothing.)
-        let freed2 = engine.relieve_pressure(3, 4).unwrap();
-        assert_eq!(freed2, planned / 8);
+        // The emergency 50% path is allowed to shrink both cache tiers: shard
+        // budgets 3/4 -> 3/8 of planned, block cache 256 -> 128 MiB.
+        let freed2 = engine.relieve_pressure(1, 2).unwrap();
+        assert_eq!(freed2, planned * 3 / 8 + (128 << 20));
         assert_eq!(engine.cache_budget_bytes(), planned * 3 / 8);
+        assert_eq!(engine.block_cache_capacity(), 128 << 20);
 
         // Reclaim restores capacity in bounded steps and never exceeds the
         // planned cap, even with a huge headroom estimate.

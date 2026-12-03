@@ -383,10 +383,14 @@ pub(crate) enum UtxoBackend {
 }
 
 impl UtxoBackend {
-    fn as_utxo_store(&self) -> Option<&UtxoStore> {
+    /// Combined RocksDB + write-back-cache gauge for interval telemetry.
+    ///
+    /// The sharded engine's 64 caches are outside the backing store, so the
+    /// plain `UtxoStore::quick_gauge` path would report `ucache 0/0MB`.
+    fn quick_gauge(&self) -> Option<bidx_store::RocksDbGauge> {
         match self {
-            Self::Single(s) => Some(s.as_ref()),
-            Self::Sharded(s) => Some(s.backing()),
+            Self::Single(s) => Some(s.quick_gauge()),
+            Self::Sharded(s) => Some(s.quick_gauge()),
             Self::Flat(_) | Self::RevResolved => None,
         }
     }
@@ -2983,7 +2987,7 @@ fn consume_ordered_metered(
             let sink_delta = cur_sink_ns.saturating_sub(prev_sink_nanos);
             prev_sink_nanos = cur_sink_ns;
             interval_stats.record_blocks(drained_n as u64, sink_delta);
-            interval_stats.maybe_emit(next, utxo_backend.as_utxo_store(), progress);
+            interval_stats.maybe_emit_gauge(next, utxo_backend.quick_gauge(), progress);
             if next >= end {
                 break 'consume;
             }
@@ -6912,6 +6916,18 @@ mod tests {
         }
         assert!(!should_export_live_utxos(0, &rev, None));
         assert!(!should_export_live_utxos(0, &rev, Some(&orphans)));
+
+        // Interval telemetry gauge: Single/Sharded report their store and
+        // write-back caches; Flat/RevResolved have no RocksDB gauge.
+        assert!(single.quick_gauge().is_some());
+        let shard_gauge = sharded.quick_gauge().expect("sharded gauge");
+        let expected_budget = match &sharded {
+            UtxoBackend::Sharded(engine) => engine.cache_budget_bytes(),
+            _ => 0,
+        };
+        assert_eq!(shard_gauge.recent_cache_budget_bytes, expected_budget);
+        assert!(flat.quick_gauge().is_none());
+        assert!(rev.quick_gauge().is_none());
         let _ = fs::remove_dir_all(&base);
     }
 

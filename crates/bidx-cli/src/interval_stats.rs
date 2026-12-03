@@ -260,10 +260,24 @@ impl IntervalStatsTracker {
         utxo: Option<&UtxoStore>,
         progress: &ProgressBar,
     ) {
+        self.maybe_emit_gauge(next_height, utxo.map(UtxoStore::quick_gauge), progress);
+    }
+
+    /// Sharded-engine variant: the 64 write-back caches live outside the
+    /// backing `UtxoStore`, so the caller supplies an already-combined gauge
+    /// (`ShardedUtxoEngine::quick_gauge`). Keeps the regular `UtxoStore` path
+    /// allocation-free and avoids probing RocksDB twice.
+    #[inline]
+    pub fn maybe_emit_gauge(
+        &mut self,
+        next_height: u32,
+        gauge: Option<RocksDbGauge>,
+        progress: &ProgressBar,
+    ) {
         if self.interval == 0 || next_height < self.next_emit_height {
             return;
         }
-        let report = self.snapshot_and_reset(next_height, utxo);
+        let report = self.snapshot_and_reset(next_height, gauge);
         let msg = report.format_lines();
         progress.suspend(|| {
             eprintln!("{msg}");
@@ -274,7 +288,7 @@ impl IntervalStatsTracker {
     fn snapshot_and_reset(
         &mut self,
         height_end: u32,
-        utxo: Option<&UtxoStore>,
+        gauge: Option<RocksDbGauge>,
     ) -> CheckpointReport {
         let now = Instant::now();
         let wall_secs = now
@@ -306,7 +320,7 @@ impl IntervalStatsTracker {
         let rss_mb = ResourceSample::now().rss_kb as f64 / 1024.0;
         let peak_rss_mb = peak_rss_kb() as f64 / 1024.0;
         let swap_mb = vm_swap_kb() as f64 / 1024.0;
-        let gauge: RocksDbGauge = utxo.map(UtxoStore::quick_gauge).unwrap_or_default();
+        let gauge = gauge.unwrap_or_default();
         const MIB: f64 = 1024.0 * 1024.0;
 
         let report = CheckpointReport {

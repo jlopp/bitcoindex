@@ -1604,6 +1604,21 @@ fn rss_trips(rss_kb: u64, max_rss_kb: u64) -> bool {
 /// been forced out to swap.
 const SWAP_PRESSURE_KB: u64 = 512 * 1024; // 512 MiB
 
+/// Swap budget that still permits cache recovery.
+///
+/// `VmSwap` is cumulative and can remain nonzero long after the pressure event
+/// that caused it. Requiring exactly zero left the 32 GiB run at 89–196 MiB of
+/// swap for hours, which permanently blocked cache regrowth even though RSS was
+/// far below the recovery threshold. Use half the pressure threshold so the
+/// observed residual plateau can recover, while still blocking growth when
+/// swap is approaching the level that latches pressure.
+const SWAP_RECOVERY_KB: u64 = SWAP_PRESSURE_KB / 2; // 256 MiB
+
+#[inline]
+fn swap_allows_recovery(swap_kb: u64) -> bool {
+    swap_kb <= SWAP_RECOVERY_KB
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn poll_watchdog_sample(
@@ -1625,7 +1640,7 @@ fn poll_watchdog_sample(
         if footprint_kb < recover_kb {
             pressured.store(false, Ordering::SeqCst);
         }
-        if footprint_kb < grow_kb && swap_kb == 0 {
+        if footprint_kb < grow_kb && swap_allows_recovery(swap_kb) {
             let avail = bidx_core::mem::mem_available_kb();
             let hb = compute_headroom_bytes(footprint_kb, max_rss_kb, avail, host_total_kb);
             headroom_bytes.store(hb, Ordering::Relaxed);
@@ -1670,7 +1685,7 @@ fn poll_watchdog_live(
         if footprint_kb < recover_kb {
             pressured.store(false, Ordering::SeqCst);
         }
-        if footprint_kb < grow_kb && swap_kb == 0 {
+        if footprint_kb < grow_kb && swap_allows_recovery(swap_kb) {
             let hb =
                 compute_headroom_bytes(footprint_kb, static_ceiling_kb, host_available_kb, host_total_kb);
             headroom_bytes.store(hb, Ordering::Relaxed);
@@ -3663,6 +3678,84 @@ mod tests {
             &p,
             &h,
         ));
+    }
+
+    #[test]
+    fn watchdog_swap_recovery_allows_residual_pages_but_blocks_growth() {
+        let ceiling_kb = 26 * 1024 * 1024;
+        let total_kb = 32 * 1024 * 1024;
+        let soft_kb = soft_rss_kb(ceiling_kb);
+        let recover_kb = recover_rss_kb(ceiling_kb);
+        let grow_kb = grow_rss_kb(ceiling_kb);
+
+        // Unit-level threshold: residual swap (≤256 MiB) permits recovery;
+        // active swap (>256 MiB) does not. The 89–196 MiB plateau observed
+        // in the 32 GiB run must be inside the recovery budget.
+        assert!(swap_allows_recovery(0));
+        assert!(swap_allows_recovery(196 * 1024));
+        assert!(swap_allows_recovery(SWAP_RECOVERY_KB));
+        assert!(!swap_allows_recovery(SWAP_RECOVERY_KB + 1));
+        assert!(!swap_allows_recovery(SWAP_PRESSURE_KB));
+
+        // The LIVE watchdog path uses the same residual-swap rule. This is
+        // the regression test for the 32 GiB run: 89–196 MiB of residual swap
+        // left `headroom_bytes` at 0 for hours because the production path
+        // required `swap_kb == 0` even though the test-only sample path had
+        // already been relaxed.
+        let p = std::sync::atomic::AtomicBool::new(false);
+        let h = std::sync::atomic::AtomicUsize::new(0);
+        // Keep rss + swap strictly under `grow_kb` so the live-path headroom
+        // gate fires rather than being masked by the pressure branch.
+        let rss_kb = grow_kb / 2;
+        let residual_swap = SWAP_RECOVERY_KB / 2;
+        assert!(!poll_watchdog_live(
+            rss_kb,
+            residual_swap,
+            ceiling_kb,
+            soft_kb,
+            recover_kb,
+            grow_kb,
+            16 * 1024 * 1024,
+            total_kb,
+            &p,
+            &h,
+        ));
+        assert!(!p.load(Ordering::SeqCst));
+        assert!(
+            h.load(Ordering::Relaxed) > 0,
+            "residual swap must not permanently block cache regrowth"
+        );
+
+        // Same low footprint but swap above the recovery budget: still no
+        // cache growth, and above the pressure threshold it latches pressure.
+        h.store(0, Ordering::Relaxed);
+        assert!(!poll_watchdog_live(
+            rss_kb,
+            SWAP_RECOVERY_KB + 1024,
+            ceiling_kb,
+            soft_kb,
+            recover_kb,
+            grow_kb,
+            16 * 1024 * 1024,
+            total_kb,
+            &p,
+            &h,
+        ));
+        assert_eq!(h.load(Ordering::Relaxed), 0);
+        assert!(!poll_watchdog_live(
+            rss_kb,
+            SWAP_PRESSURE_KB + 1024,
+            ceiling_kb,
+            soft_kb,
+            recover_kb,
+            grow_kb,
+            16 * 1024 * 1024,
+            total_kb,
+            &p,
+            &h,
+        ));
+        assert!(p.load(Ordering::SeqCst));
+        assert_eq!(h.load(Ordering::Relaxed), 0);
     }
 
     #[test]
