@@ -151,6 +151,8 @@ Key operational settings:
 | `cache.enabled` | `true` | In-process response cache plus `Cache-Control` headers. |
 | `auth.required` | `false` | Require an API key on the API surface. |
 | `node.rpc_url` | *(none)* | Optional; enables the readiness lag metric and `verify`'s node check. |
+| `max_lag_blocks` | `0` (disabled) | `/readyz` returns 503 when the index trails the node by more than this many blocks. Env: `BIDX_MAX_LAG_BLOCKS`. |
+| `schema_expected` | current `SCHEMA_VERSION` | `/readyz` returns 503 when ClickHouse's `meta_schema` version differs. `0` disables the gate. Env: `BIDX_SCHEMA_EXPECTED`. |
 
 `api_addr` and `metrics_addr` must differ, and the service refuses to start
 otherwise. Prefer `BIDX_CLICKHOUSE__PASSWORD` over a password in the file so
@@ -166,8 +168,18 @@ the secret is not on disk.
 
 `/readyz` requires a verified ClickHouse connection **and** a non-zero indexed
 tip: a freshly `init-db`'d but unloaded database is *not* ready to serve. It
-also returns 503 from SIGTERM onward while the process drains. Wire it into your orchestrator's readiness probe (not liveness) so
-traffic does not reach an empty index.
+also returns 503 when:
+
+- `meta_schema` reports a version other than `schema_expected` (pending or
+  future migration; `schema_ok: false`),
+- the index trails the configured `node` by more than `max_lag_blocks` (when
+  that gate is enabled; `lag_ok: false`), or
+- the process is draining after SIGTERM.
+
+The per-check JSON body reports `clickhouse`, `index_has_tip`, `lag_ok`,
+`schema_ok`, and `draining`. Wire `/readyz` into your orchestrator's readiness
+probe (not liveness, which is `/healthz`) so traffic does not reach an empty,
+stale, or draining index.
 
 Key metrics for dashboards and alerts:
 

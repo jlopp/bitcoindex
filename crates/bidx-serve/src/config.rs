@@ -53,6 +53,13 @@ pub struct Config {
     /// Optional local Bitcoin Core `blocks/` directory (`blkNNNNN.dat`) for
     /// zero-RPC positional `pread` serving of raw transactions and blocks.
     pub blocks_dir: Option<String>,
+    /// Maximum tolerated lag behind the configured Bitcoin Core node, in
+    /// blocks, for `/readyz`. `0` disables the lag gate (default). Only
+    /// enforced when `node` is configured and its height is known.
+    pub max_lag_blocks: u32,
+    /// Expected ClickHouse schema version for `/readyz`. `0` disables the
+    /// schema gate. Defaults to the binary's current schema version.
+    pub schema_expected: u32,
 }
 
 /// Stateful Electrum 1.4 server configuration (TCP, TLS, WebSocket, push subscriptions).
@@ -316,6 +323,8 @@ impl Default for Config {
             rate_limit: RateLimitConfig::default(),
             electrum_server: ElectrumServerConfig::default(),
             blocks_dir: None,
+            max_lag_blocks: 0,
+            schema_expected: bidx_loader::schema::SCHEMA_VERSION,
         }
     }
 }
@@ -378,6 +387,16 @@ impl Config {
         }
         if let Some(v) = get("BIDX_BLOCKS_DIR") {
             self.blocks_dir = (!v.trim().is_empty()).then(|| v.trim().to_string());
+        }
+        if let Some(v) = get("BIDX_MAX_LAG_BLOCKS") {
+            self.max_lag_blocks = v
+                .parse()
+                .map_err(|_| ConfigError::Invalid(format!("bad max_lag_blocks '{v}'")))?;
+        }
+        if let Some(v) = get("BIDX_SCHEMA_EXPECTED") {
+            self.schema_expected = v
+                .parse()
+                .map_err(|_| ConfigError::Invalid(format!("bad schema_expected '{v}'")))?;
         }
         // Nested ClickHouse settings use the `__` separator.
         if let Some(v) = get("BIDX_CLICKHOUSE__HOST") {
@@ -703,6 +722,8 @@ struct FileConfig {
     auth: Option<FileAuth>,
     rate_limit: Option<FileRateLimit>,
     electrum_server: Option<FileElectrumServer>,
+    max_lag_blocks: Option<u32>,
+    schema_expected: Option<u32>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -906,6 +927,8 @@ impl FileConfig {
         if let Some(v) = self.blocks_dir {
             cfg.blocks_dir = (!v.trim().is_empty()).then_some(v);
         }
+        set(&mut cfg.max_lag_blocks, self.max_lag_blocks);
+        set(&mut cfg.schema_expected, self.schema_expected);
         if let Some(ch) = self.clickhouse {
             if let Some(v) = ch.host {
                 cfg.clickhouse.host = v;
@@ -966,6 +989,8 @@ mod tests {
         assert_eq!(c.clickhouse.port, 9000);
         assert_eq!(c.clickhouse.http_port, 8123);
         assert!(c.esplora_enabled && c.electrum_enabled);
+        assert_eq!(c.max_lag_blocks, 0, "lag gate is opt-in");
+        assert_eq!(c.schema_expected, bidx_loader::schema::SCHEMA_VERSION);
     }
 
     #[test]
@@ -993,7 +1018,36 @@ mod tests {
         assert_eq!(c.clickhouse.database, "btc");
         assert_eq!(c.clickhouse.timeout_secs, 5);
         assert_eq!(c.node.as_ref().unwrap().rpc_url, "http://127.0.0.1:48332");
+        assert_eq!(c.max_lag_blocks, 0);
+        assert_eq!(c.schema_expected, bidx_loader::schema::SCHEMA_VERSION);
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn readiness_gates_load_from_toml_and_env() {
+        let c = Config::from_toml_str("max_lag_blocks = 6\nschema_expected = 3").unwrap();
+        assert_eq!(c.max_lag_blocks, 6);
+        assert_eq!(c.schema_expected, 3);
+
+        let mut c = Config::default();
+        c.apply_env(env_from(&[
+            ("BIDX_MAX_LAG_BLOCKS", "12"),
+            ("BIDX_SCHEMA_EXPECTED", "4"),
+        ]))
+        .unwrap();
+        assert_eq!(c.max_lag_blocks, 12);
+        assert_eq!(c.schema_expected, 4);
+
+        // Invalid values are rejected with context.
+        let mut c = Config::default();
+        let e = c
+            .apply_env(env_from(&[("BIDX_MAX_LAG_BLOCKS", "soon")]))
+            .unwrap_err();
+        assert!(matches!(e, ConfigError::Invalid(_)));
+        let mut c = Config::default();
+        assert!(c
+            .apply_env(env_from(&[("BIDX_SCHEMA_EXPECTED", "x")]))
+            .is_err());
     }
 
     #[test]

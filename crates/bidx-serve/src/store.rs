@@ -1207,6 +1207,23 @@ impl Store {
         }
     }
 
+    /// Highest applied schema version from `meta_schema` (0 when the table
+    /// is absent or empty). Used by `/readyz` to gate traffic until migrations
+    /// are current.
+    pub fn schema_version(&self) -> Result<u32, StoreError> {
+        #[derive(Deserialize)]
+        struct Row {
+            #[serde(deserialize_with = "de_u32_str")]
+            version: u32,
+        }
+        let sql = format!(
+            "SELECT ifNull(max(version), 0) AS version FROM {}.meta_schema",
+            self.db
+        );
+        let rows: Vec<Row> = self.query(&sql)?;
+        Ok(rows.first().map_or(0, |r| r.version))
+    }
+
     /// Highest indexed block height, or `None` when the index is empty.
     /// Concurrent callers coalesce via singleflight (`sf_tip`).
     pub fn tip_height(&self) -> Result<Option<u32>, StoreError> {
@@ -2332,6 +2349,17 @@ mod tests {
         // null height → max() of empty set; we treat a null as no rows.
         // (ClickHouse returns 0 for max() of an empty set, not null, but guard both.)
         assert!(s.tip_height().is_err() || s.tip_height().unwrap().is_some());
+    }
+
+    #[test]
+    fn schema_version_reads_meta_schema_and_handles_empty() {
+        let (s, t) = store_with(r#"{"data":[{"version":"7"}],"rows":1}"#);
+        assert_eq!(s.schema_version().unwrap(), 7);
+        assert!(t.sql().contains("FROM bitcoin.meta_schema"));
+        assert!(t.sql().contains("max(version)"));
+
+        let (s, _) = store_with(r#"{"data":[],"rows":0}"#);
+        assert_eq!(s.schema_version().unwrap(), 0);
     }
 
     #[test]

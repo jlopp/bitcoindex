@@ -11,6 +11,7 @@ description = "Serving API (Esplora REST + Electrum JSON-RPC), metrics, and heal
 [dependencies]
 bidx-core.workspace = true
 bidx-live.workspace = true
+bidx-loader.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true

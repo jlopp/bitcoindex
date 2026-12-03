@@ -462,6 +462,7 @@ dependencies = [
  "base64",
  "bidx-core",
  "bidx-live",
+ "bidx-loader",
  "bidx-store",
  "crossbeam-channel",
  "flate2",

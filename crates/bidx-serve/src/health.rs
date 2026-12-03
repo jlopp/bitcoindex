@@ -2,8 +2,18 @@
 //!
 //! `/healthz` answers "is the process alive" and is always 200 once the
 //! server is up. `/readyz` answers "should I send it traffic" and returns 503
-//! until the ClickHouse connection has been verified and the index has a
-//! non-zero tip (a fresh, empty database is not ready to serve).
+//! until every dependency check passes:
+//!
+//! - ClickHouse is reachable and answers queries.
+//! - The index has a non-zero tip.
+//! - The applied schema version matches the binary's expected version (when
+//!   the caller configured one).
+//! - The index is not too far behind its upstream node (when both heights
+//!   are known and a lag budget is configured).
+//! - The process is not draining.
+//!
+//! Splitting liveness from readiness keeps a process restart loop from
+//! flapping while ClickHouse is unavailable or a migration is pending.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -15,6 +25,14 @@ pub struct Health {
     indexed_height: AtomicU32,
     node_height: AtomicU32,
     draining: AtomicBool,
+    /// Expected schema version, or `0` when the check is disabled.
+    schema_expected: AtomicU32,
+    /// Last observed applied schema version.
+    schema_actual: AtomicU32,
+    /// Whether a schema version has been observed at all.
+    schema_known: AtomicBool,
+    /// Maximum tolerated lag in blocks, or `0` when the check is disabled.
+    max_lag_blocks: AtomicU32,
 }
 
 impl Health {
@@ -46,7 +64,62 @@ impl Health {
         self.node_height.store(height, Ordering::Relaxed);
     }
 
-    /// Liveness: the process is up and serving.
+    pub fn clickhouse_ok(&self) -> bool {
+        self.ch_ok.load(Ordering::Relaxed)
+    }
+
+    /// Configure the expected schema version. `0` disables the check.
+    pub fn set_schema_expected(&self, version: u32) {
+        self.schema_expected.store(version, Ordering::Relaxed);
+    }
+
+    /// Record the schema version observed in ClickHouse.
+    pub fn set_schema_actual(&self, version: u32) {
+        self.schema_actual.store(version, Ordering::Relaxed);
+        self.schema_known.store(true, Ordering::Relaxed);
+    }
+
+    /// Configure the maximum tolerated lag behind the configured node.
+    /// `0` disables the check.
+    pub fn set_max_lag_blocks(&self, blocks: u32) {
+        self.max_lag_blocks.store(blocks, Ordering::Relaxed);
+    }
+
+    pub fn schema_expected(&self) -> u32 {
+        self.schema_expected.load(Ordering::Relaxed)
+    }
+
+    pub fn schema_actual(&self) -> u32 {
+        self.schema_actual.load(Ordering::Relaxed)
+    }
+
+    /// Whether the observed schema matches the expected version (or the check
+    /// is disabled / no observation has been made yet).
+    pub fn schema_ok(&self) -> bool {
+        let expected = self.schema_expected();
+        if expected == 0 || !self.schema_known.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.schema_actual() == expected
+    }
+
+    /// Whether the index is within the configured lag budget of the node.
+    /// Unknown node height (0) never fails this check.
+    pub fn lag_ok(&self) -> bool {
+        let max_lag = self.max_lag_blocks.load(Ordering::Relaxed);
+        if max_lag == 0 {
+            return true;
+        }
+        let node = self.node_height.load(Ordering::Relaxed);
+        if node == 0 {
+            return true;
+        }
+        self.lag() <= max_lag
+    }
+
+    /// Liveness: the process is up and serving. Deliberately independent of
+    /// every dependency so orchestrators do not restart a healthy process
+    /// while a dependency is down.
     pub fn live(&self) -> bool {
         true
     }
@@ -61,11 +134,12 @@ impl Health {
         self.draining.load(Ordering::Relaxed)
     }
 
-    /// Readiness: ClickHouse reachable, the index has a tip, and we are not
-    /// draining.
+    /// Readiness: all dependency checks pass and we are not draining.
     pub fn ready(&self) -> bool {
         self.ch_ok.load(Ordering::Relaxed)
             && self.has_tip.load(Ordering::Relaxed)
+            && self.schema_ok()
+            && self.lag_ok()
             && !self.draining()
     }
 
@@ -89,12 +163,16 @@ impl Health {
     pub fn ready_json(&self) -> String {
         let ready = self.ready();
         format!(
-            "{{\"ready\":{ready},\"checks\":{{\"clickhouse\":{},\"index_has_tip\":{},\"indexed_height\":{},\"node_height\":{},\"lag_blocks\":{},\"draining\":{}}}}}",
+            "{{\"ready\":{ready},\"checks\":{{\"clickhouse\":{},\"index_has_tip\":{},\"indexed_height\":{},\"node_height\":{},\"lag_blocks\":{},\"lag_ok\":{},\"schema_ok\":{},\"schema_expected\":{},\"schema_actual\":{},\"draining\":{}}}}}",
             self.ch_ok.load(Ordering::Relaxed),
             self.has_tip.load(Ordering::Relaxed),
             self.indexed_height(),
             self.node_height(),
             self.lag(),
+            self.lag_ok(),
+            self.schema_ok(),
+            self.schema_expected(),
+            self.schema_actual(),
             self.draining(),
         )
     }
@@ -161,6 +239,44 @@ mod tests {
     }
 
     #[test]
+    fn schema_and_lag_gates_are_opt_in_and_reported() {
+        let h = Health::new();
+        h.set_clickhouse_ok(true);
+        h.set_indexed_height(Some(100));
+        h.set_node_height(110);
+        // Disabled by default.
+        assert!(h.schema_ok() && h.lag_ok());
+
+        h.set_max_lag_blocks(5);
+        assert!(!h.lag_ok());
+        assert!(!h.ready());
+        h.set_max_lag_blocks(10);
+        assert!(h.lag_ok() && h.ready());
+
+        h.set_schema_expected(5);
+        assert!(h.schema_ok(), "unobserved schema must not block startup");
+        h.set_schema_actual(4);
+        assert!(!h.schema_ok() && !h.ready());
+        h.set_schema_actual(5);
+        assert!(h.schema_ok() && h.ready());
+
+        let v: serde_json::Value = serde_json::from_str(&h.ready_json()).unwrap();
+        assert_eq!(v["checks"]["schema_expected"], 5);
+        assert_eq!(v["checks"]["schema_actual"], 5);
+        assert_eq!(v["checks"]["lag_ok"], true);
+    }
+
+    #[test]
+    fn unknown_node_height_never_fails_lag_gate() {
+        let h = Health::new();
+        h.set_clickhouse_ok(true);
+        h.set_indexed_height(Some(1));
+        h.set_max_lag_blocks(1);
+        assert_eq!(h.node_height(), 0);
+        assert!(h.lag_ok());
+    }
+
+    #[test]
     fn ready_json_reports_each_check() {
         let h = Health::new();
         h.set_clickhouse_ok(true);
@@ -173,6 +289,8 @@ mod tests {
         assert!(json.contains("\"indexed_height\":840000"));
         assert!(json.contains("\"node_height\":840005"));
         assert!(json.contains("\"lag_blocks\":5"));
+        assert!(json.contains("\"schema_ok\":true"));
+        assert!(json.contains("\"lag_ok\":true"));
         // Must be valid JSON.
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["ready"], true);

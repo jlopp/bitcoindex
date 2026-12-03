@@ -307,6 +307,8 @@ impl Service {
             .blocks_dir
             .as_deref()
             .map(|d| Arc::new(crate::raw_chain::RawChainReader::open(d)));
+        health.set_schema_expected(cfg.schema_expected);
+        health.set_max_lag_blocks(cfg.max_lag_blocks);
         Service {
             store,
             cfg,
@@ -454,6 +456,18 @@ impl Service {
             Err(_) => {
                 self.health.set_clickhouse_ok(false);
                 self.health.set_indexed_height(None);
+            }
+        }
+        // The schema probe is a separate query: a reachable cluster with a
+        // missing `meta_schema` table must be reported as an unknown schema
+        // (not ready), not as a dead ClickHouse.
+        if self.health.clickhouse_ok() {
+            match self.store.schema_version() {
+                Ok(v) => self.health.set_schema_actual(v),
+                // Reachable ClickHouse with no readable `meta_schema` is
+                // schema v0: explicitly fail the gate instead of leaving the
+                // version "unobserved" (which startup does not block on).
+                Err(_) => self.health.set_schema_actual(0),
             }
         }
         if let Some(node) = &self.cfg.node {
@@ -984,6 +998,16 @@ mod tests {
         ))
     }
 
+    /// Register the `meta_schema` response `refresh_health` expects. Without
+    /// it the mock's empty response decodes as schema v0 and the default
+    /// schema gate (v5) would mark the service not ready.
+    fn with_current_schema(routes: &mut Vec<(&str, &str)>) {
+        routes.push((
+            "meta_schema",
+            r#"{"data":[{"version":"5"}],"rows":1}"#,
+        ));
+    }
+
     #[test]
     fn split_query_and_request_params() {
         let (p, q) = split_query("/a/b?x=1&y=2");
@@ -1316,11 +1340,58 @@ mod tests {
 
     #[test]
     fn refresh_health_sets_ready_and_metrics() {
-        let svc = service_with(&[("max(height)", r#"{"data":[{"height":42}],"rows":1}"#)]);
+        let mut routes = vec![("max(height)", r#"{"data":[{"height":42}],"rows":1}"#)];
+        with_current_schema(&mut routes);
+        let svc = service_with(&routes);
         svc.refresh_health();
         assert!(svc.health.ready());
+        assert_eq!(svc.health.schema_actual(), 5);
         let text = svc.metrics.registry.render();
         assert!(text.contains("bidx_indexed_height 42\n"));
+    }
+
+    #[test]
+    fn refresh_health_blocks_ready_when_schema_is_stale() {
+        let mut routes = vec![("max(height)", r#"{"data":[{"height":42}],"rows":1}"#)];
+        routes.push((
+            "meta_schema",
+            r#"{"data":[{"version":"4"}],"rows":1}"#,
+        ));
+        let svc = service_with(&routes);
+        svc.refresh_health();
+        assert_eq!(svc.health.schema_actual(), 4);
+        assert!(!svc.health.schema_ok());
+        assert!(!svc.health.ready());
+        // ClickHouse itself is healthy; only the schema gate fails.
+        assert!(svc.health.clickhouse_ok());
+    }
+
+    #[test]
+    fn refresh_health_missing_meta_schema_fails_schema_gate() {
+        struct Partial;
+        impl crate::store::Transport for Partial {
+            fn query(&self, sql: &str) -> Result<String, crate::store::StoreError> {
+                if sql.contains("max(height)") {
+                    Ok(r#"{"data":[{"height":42}],"rows":1}"#.to_string())
+                } else {
+                    Err(crate::store::StoreError::Transport(
+                        "meta_schema missing".into(),
+                    ))
+                }
+            }
+        }
+        let s = Arc::new(Store::new(Box::new(Partial), "bitcoin"));
+        let svc = Arc::new(Service::new(
+            s,
+            Arc::new(Config::default()),
+            Arc::new(Metrics::new()),
+            Arc::new(Health::new()),
+        ));
+        svc.refresh_health();
+        assert!(svc.health.clickhouse_ok());
+        assert_eq!(svc.health.schema_actual(), 0);
+        assert!(!svc.health.schema_ok());
+        assert!(!svc.health.ready());
     }
 
     #[test]
@@ -1347,10 +1418,9 @@ mod tests {
         // With a node configured, refresh_health must attempt the RPC. The
         // node here is unreachable, so the height stays unknown (lag 0) but
         // the attempt is exercised.
-        let (s, _) = mock_store(
-            &[("max(height)", r#"{"data":[{"height":10}],"rows":1}"#)],
-            r#"{"data":[],"rows":0}"#,
-        );
+        let mut routes = vec![("max(height)", r#"{"data":[{"height":10}],"rows":1}"#)];
+        with_current_schema(&mut routes);
+        let (s, _) = mock_store(&routes, r#"{"data":[],"rows":0}"#);
         let cfg = Config {
             node: Some(crate::config::NodeConfig {
                 rpc_url: "http://127.0.0.1:1".into(),
@@ -1396,10 +1466,9 @@ mod tests {
     #[test]
     fn refresh_health_records_node_height_and_lag() {
         let url = mock_node(120);
-        let (s, _) = mock_store(
-            &[("max(height)", r#"{"data":[{"height":100}],"rows":1}"#)],
-            r#"{"data":[],"rows":0}"#,
-        );
+        let mut routes = vec![("max(height)", r#"{"data":[{"height":100}],"rows":1}"#)];
+        with_current_schema(&mut routes);
+        let (s, _) = mock_store(&routes, r#"{"data":[],"rows":0}"#);
         let cfg = Config {
             node: Some(crate::config::NodeConfig {
                 rpc_url: url,
