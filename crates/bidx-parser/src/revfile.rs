@@ -126,9 +126,12 @@ impl RevFile {
                     path: path.to_path_buf(),
                     source,
                 })?;
-                xor_decode_slice(&mut raw, &key);
-                let end = walk_rev_records_end(&raw);
+                // Walk the *raw* bytes so preallocated zero regions are
+                // recognizable. Decoding first turns them into the repeating
+                // `xor.dat` key pattern, which looks like corrupt magic.
+                let end = walk_rev_records_end(&raw, Some(&key));
                 raw.truncate(end);
+                xor_decode_slice(&mut raw, &key);
                 RevData::Decoded(raw)
             }
             None => {
@@ -143,7 +146,7 @@ impl RevFile {
                 })?;
                 #[cfg(unix)]
                 let _ = mmap.advise(memmap2::Advice::Sequential);
-                let data_end = walk_rev_records_end(&mmap);
+                let data_end = walk_rev_records_end(&mmap, None);
                 RevData::Mmap { mmap, data_end }
             }
         };
@@ -240,28 +243,76 @@ fn xor_decode_slice(buf: &mut [u8], key: &[u8; 8]) {
     }
 }
 
-fn walk_rev_records_end(data: &[u8]) -> usize {
+#[inline]
+fn rev_u32_at(data: &[u8], pos: usize, xor_key: Option<&[u8; 8]>) -> u32 {
+    let mut bytes = [data[pos], data[pos + 1], data[pos + 2], data[pos + 3]];
+    if let Some(key) = xor_key {
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b ^= key[(pos + i) & 7];
+        }
+    }
+    u32::from_le_bytes(bytes)
+}
+
+/// True when `data[start..]` is Bitcoin Core's preallocated-but-unwritten tail.
+///
+/// Depending on how the file was extended, that region is either raw zeroes
+/// (filesystem preallocation) or zeroes written through the XOR stream (the
+/// repeating `xor.dat` key pattern on disk).
+fn rev_tail_is_preallocated(data: &[u8], start: usize, xor_key: Option<&[u8; 8]>) -> bool {
+    let tail = &data[start..];
+    if tail.iter().all(|&b| b == 0) {
+        return true;
+    }
+    match xor_key {
+        Some(key) => tail
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == key[(start + i) & 7]),
+        None => false,
+    }
+}
+
+/// Find the end of the complete `CBlockUndo` record prefix.
+///
+/// `xor_key` is applied while reading framing words so preallocation can be
+/// recognized in its on-disk form. A trailing partial record or non-zero
+/// garbage is preserved (returns the full length) so `record_locations()`
+/// reports the real corruption instead of silently dropping records.
+fn walk_rev_records_end(data: &[u8], xor_key: Option<&[u8; 8]>) -> usize {
     let mut pos = 0usize;
+    let mut end = 0usize;
     while pos + 8 <= data.len() {
-        let magic = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-        let len = u32::from_le_bytes([data[pos + 4], data[pos + 4 + 1], data[pos + 6], data[pos + 7]])
-            as usize;
+        let magic = rev_u32_at(data, pos, xor_key);
+        let len = rev_u32_at(data, pos + 4, xor_key) as usize;
         if magic == 0 && len == 0 {
             break;
         }
         if !is_known_network_magic(magic) {
-            // Preserve non-zero corrupt byte so `record_locations()` surfaces `Corrupt`.
-            return data.len();
+            break;
         }
         match (pos + 8).checked_add(len).and_then(|p| p.checked_add(32)) {
-            Some(next) if next <= data.len() => pos = next,
-            _ => return data.len(),
+            Some(next) if next <= data.len() => {
+                pos = next;
+                end = pos;
+            }
+            _ => break,
         }
     }
-    if pos < data.len() && data[pos..].iter().any(|&b| b != 0) {
+    if end == 0 {
+        // Empty/preallocated file is valid; a non-zero malformed first record
+        // must remain visible to `record_locations()`.
+        return if data.is_empty() || rev_tail_is_preallocated(data, 0, xor_key) {
+            0
+        } else {
+            data.len()
+        };
+    }
+    if end < data.len() && !rev_tail_is_preallocated(data, end, xor_key) {
+        // Preserve a partial/corrupt trailing record for diagnosis.
         return data.len();
     }
-    pos
+    end
 }
 
 /// Discover all `revNNNNN.dat` files in `blocks_dir`, sorted by `file_id`.
@@ -1126,6 +1177,54 @@ mod tests {
         std::fs::write(dir.join("rev00000.dat"), &rev_raw2).unwrap();
         let rev_idx2 = build_rev_height_index(&dir, &chain).unwrap();
         assert!(rev_idx2[1].is_some());
+
+        // Bitcoin Core preallocates the active rev file. Under `-blocksxor=1` the
+        // unwritten zero region decodes to the repeating `xor.dat` key pattern,
+        // which used to look like corrupt magic and abort the whole rev index.
+        let mut rev_raw3 = Vec::new();
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &Hash32::ZERO, &[], &mut rev_raw3);
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &hash0, &[], &mut rev_raw3);
+        let valid_len = rev_raw3.len();
+        // Raw on-disk zeroes after the encoded records (filesystem
+        // preallocation). These decode to the repeating key pattern.
+        let mut preallocated = rev_raw3.clone();
+        xor_decode_slice(&mut preallocated, &key);
+        preallocated.resize(valid_len + 256 * 1024, 0);
+        std::fs::write(dir.join("rev00000.dat"), &preallocated).unwrap();
+        let rf_prealloc = RevFile::open_with_key(&dir.join("rev00000.dat"), 0, Some(key)).unwrap();
+        assert_eq!(rf_prealloc.data().len(), valid_len);
+        assert_eq!(rf_prealloc.record_locations().unwrap().len(), 2);
+        let rev_idx3 = build_rev_height_index(&dir, &chain).unwrap();
+        assert!(rev_idx3[1].is_some(), "preallocated tail must not abort rev index");
+
+        // Same preallocation written through the XOR stream: raw bytes are the
+        // repeating key pattern rather than zeroes.
+        let mut xor_preallocated = rev_raw3.clone();
+        xor_preallocated.resize(valid_len + 256 * 1024, 0);
+        xor_decode_slice(&mut xor_preallocated, &key);
+        for (i, b) in xor_preallocated[valid_len..].iter_mut().enumerate() {
+            *b = key[(valid_len + i) & 7];
+        }
+        std::fs::write(dir.join("rev00000.dat"), &xor_preallocated).unwrap();
+        let rf_xor_prealloc =
+            RevFile::open_with_key(&dir.join("rev00000.dat"), 0, Some(key)).unwrap();
+        assert_eq!(rf_xor_prealloc.data().len(), valid_len);
+        assert_eq!(rf_xor_prealloc.record_locations().unwrap().len(), 2);
+
+        // A genuinely partial trailing record (non-preallocated) is still
+        // diagnosed as corruption rather than silently truncated.
+        let mut partial = rev_raw3.clone();
+        partial.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+        partial.extend_from_slice(&500u32.to_le_bytes());
+        partial.extend_from_slice(&[0xCD; 40]);
+        xor_decode_slice(&mut partial, &key);
+        std::fs::write(dir.join("rev00000.dat"), &partial).unwrap();
+        let rf_partial = RevFile::open_with_key(&dir.join("rev00000.dat"), 0, Some(key)).unwrap();
+        assert_eq!(rf_partial.data().len(), partial.len());
+        assert!(matches!(
+            rf_partial.record_locations(),
+            Err(RevError::Corrupt { .. })
+        ));
 
         // Missing rev file yields `None` entries cleanly without failing.
         std::fs::remove_file(dir.join("rev00000.dat")).unwrap();
