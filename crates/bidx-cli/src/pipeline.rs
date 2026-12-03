@@ -85,6 +85,136 @@ pub const PART_CHANNEL_DEPTH: usize = 4;
 pub const RECYCLE_POOL_DEPTH: usize =
     CHANNEL_DEPTH + REORDER_HIGH + SINK_CHANNEL_DEPTH + DEFAULT_UTXO_WINDOW_BLOCKS;
 
+/// Default byte budget for parsed blocks in flight between workers and the
+/// ordered consumer. Count-based channel bounds are insufficient because a
+/// dense recent block can be ~4 MB while an early block is a few hundred
+/// bytes; 512 MiB bounds the worst case while keeping a full 64-block window
+/// of large blocks in flight.
+pub const INFLIGHT_BYTE_BUDGET: usize = 512 << 20;
+
+/// Shared byte budget for in-flight parse work.
+///
+/// A worker reserves an estimated block size *before* parsing and carries the
+/// permit through the channel. The consumer drops the permit after applying
+/// the block, releasing the reservation. This bounds queue memory by bytes
+/// even when block sizes vary by orders of magnitude.
+#[derive(Debug)]
+pub(crate) struct ByteBudget {
+    capacity: usize,
+    in_use: AtomicUsize,
+    /// Cumulative bytes admitted; useful for metrics and tests.
+    admitted: AtomicU64,
+}
+
+impl ByteBudget {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            in_use: AtomicUsize::new(0),
+            admitted: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_use(&self) -> usize {
+        self.in_use.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admitted(&self) -> u64 {
+        self.admitted.load(Ordering::Relaxed)
+    }
+
+    /// Reserve `bytes`, blocking until the budget has room. A single oversized
+    /// request is admitted once the queue is empty so a block larger than the
+    /// whole budget cannot deadlock the pipeline.
+    #[cfg(test)]
+    pub(crate) fn reserve(self: &Arc<Self>, bytes: usize) -> BytePermit {
+        self.reserve_inner(bytes, None)
+    }
+
+    /// Reserve for the worker holding `height`. The consumer's current
+    /// frontier height is always admitted, even over capacity: otherwise
+    /// higher, out-of-order workers could consume the whole budget and
+    /// deadlock the one block the consumer is waiting for. The frontier is
+    /// re-checked after every wait, so a worker that becomes critical while
+    /// sleeping is admitted too.
+    pub(crate) fn reserve_for(
+        self: &Arc<Self>,
+        bytes: usize,
+        height: u32,
+        frontier: &AtomicU32,
+    ) -> BytePermit {
+        self.reserve_inner(bytes, Some((height, frontier)))
+    }
+
+    fn reserve_inner(
+        self: &Arc<Self>,
+        bytes: usize,
+        frontier: Option<(u32, &AtomicU32)>,
+    ) -> BytePermit {
+        let bytes = bytes.min(self.capacity);
+        loop {
+            let critical = frontier
+                .map(|(height, f)| height == f.load(Ordering::Acquire))
+                .unwrap_or(false);
+            let cur = self.in_use.load(Ordering::Acquire);
+            let fits = cur.saturating_add(bytes) <= self.capacity;
+            let empty_oversized = cur == 0 && bytes == self.capacity;
+            if fits || empty_oversized || critical {
+                if self
+                    .in_use
+                    .compare_exchange_weak(cur, cur + bytes, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.admitted.fetch_add(bytes as u64, Ordering::Relaxed);
+                    return BytePermit {
+                        budget: Some(Arc::clone(self)),
+                        bytes,
+                    };
+                }
+            } else {
+                std::thread::park_timeout(std::time::Duration::from_micros(200));
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        let prev = self.in_use.fetch_sub(bytes, Ordering::AcqRel);
+        debug_assert!(prev >= bytes, "byte budget underflow");
+        // Wake one waiter; all waiters also poll, so a missed unpark only
+        // costs one 200 µs timeout.
+    }
+}
+
+/// RAII reservation returned by [`ByteBudget::reserve`]. Dropping it returns
+/// the bytes to the shared budget.
+#[derive(Debug)]
+pub(crate) struct BytePermit {
+    budget: Option<Arc<ByteBudget>>,
+    bytes: usize,
+}
+
+impl Drop for BytePermit {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.release(self.bytes);
+        }
+    }
+}
+
+/// Conservative in-memory cost estimate for a parsed block. Raw serialized
+/// size is a lower bound; parsed row vectors add fixed overhead per
+/// transaction/input/output, so include both.
+pub(crate) fn estimated_block_cost(raw_bytes: usize) -> usize {
+    // Fixed per-block row overhead plus a parsed-row inflation factor.
+    raw_bytes.saturating_add(4096).saturating_mul(3) / 2
+}
+
 /// Transport strategy for ClickHouse bulk ingestion during `bidx parse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamChMode {
@@ -383,6 +513,19 @@ pub(crate) fn should_export_live_utxos(
 pub(crate) enum WorkItem {
     Block { height: u32, block: FullBlock },
     Skipped { height: u32 },
+}
+
+/// In-flight byte permits keyed by block height.
+///
+/// Workers insert a permit before sending the parsed block; the ordered
+/// consumer removes it once the block is applied. Keeping permits outside
+/// [`WorkItem`] preserves the hot-path enum layout and leaves bench/tests that
+/// construct `WorkItem` directly unaffected. The map holds at most the
+/// channel-count bound of entries and is only locked for O(1) insert/remove.
+pub(crate) type InflightPermits = Arc<parking_lot::Mutex<FxHashMap<u32, BytePermit>>>;
+
+pub(crate) fn new_inflight_permits() -> InflightPermits {
+    Arc::new(parking_lot::Mutex::new(FxHashMap::default()))
 }
 
 pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
@@ -763,6 +906,19 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     // Bound it to keep memory in check if the consumer (RocksDB) lags.
     let (tx, rx) = bounded::<WorkItem>(CHANNEL_DEPTH);
     let (block_recycle_tx, block_recycle_rx) = bounded::<FullBlock>(RECYCLE_POOL_DEPTH);
+    // Bound in-flight parsed data by bytes as well as by channel count. The
+    // budget scales with the host memory plan but never drops below a full
+    // 64-block window of worst-case 4 MB blocks.
+    let inflight_budget = Arc::new(ByteBudget::new(
+        (planned.recent_cache_bytes / 4)
+            .max(DEFAULT_UTXO_WINDOW_BLOCKS * 4 * 1024 * 1024)
+            .min(INFLIGHT_BYTE_BUDGET),
+    ));
+    let inflight_permits = new_inflight_permits();
+    info!(
+        inflight_budget_mib = inflight_budget.capacity() / (1 << 20),
+        "bounded in-flight parse queue"
+    );
 
     // Progress and ETA are driven by raw blockchain bytes parsed rather than
     // block height so early empty blocks do not wildly underestimate remaining
@@ -826,9 +982,10 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
         let rev_cache_c = rev_cache.clone();
         let stats_interval = cfg.stats_interval;
         let consumer_done = Arc::clone(&consumer_done);
+        let inflight_permits = Arc::clone(&inflight_permits);
         move || -> Result<()> {
             let _done = DoneGuard(&consumer_done);
-            consume_ordered(
+            consume_ordered_metered(
                 rx,
                 start,
                 end,
@@ -847,6 +1004,7 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                 Some(index_for_consumer.as_ref()),
                 Some(block_recycle_tx),
                 stats_interval,
+                &inflight_permits,
             )
         }
     });
@@ -865,6 +1023,8 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     };
     let watchdog_w = Arc::clone(&watchdog);
     let consumer_done_w = Arc::clone(&consumer_done);
+    let inflight_budget_w = Arc::clone(&inflight_budget);
+    let inflight_permits_w = Arc::clone(&inflight_permits);
 
     let num_workers = pool.current_num_threads();
     let worker_wait_nanos = Arc::new(AtomicU64::new(0));
@@ -920,6 +1080,14 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
                         let bytes = cache.block_bytes(loc)?;
                         local_io_ns += tio.elapsed().as_nanos() as u64;
 
+                        // Reserve byte budget before parsing so dense blocks
+                        // cannot overfill the channel by count alone.
+                        let permit = inflight_budget_w.reserve_for(
+                            estimated_block_cost(bytes.len()),
+                            height,
+                            &next_height_w,
+                        );
+                        inflight_permits_w.lock().insert(height, permit);
                         let tp = std::time::Instant::now();
                         let mut header_raw = [0u8; 80];
                         header_raw.copy_from_slice(&bytes[..80]);
@@ -2586,6 +2754,55 @@ fn consume_ordered(
     block_recycle_tx: Option<Sender<FullBlock>>,
     stats_interval: u32,
 ) -> Result<()> {
+    let permits = new_inflight_permits();
+    consume_ordered_metered(
+        rx,
+        start,
+        end,
+        sink_backend,
+        utxo_backend,
+        progress,
+        parsed,
+        missing_utxos,
+        recorder,
+        reorder_depth,
+        next_height,
+        watchdog,
+        file_cache,
+        rev_cache,
+        file_cache_start,
+        chain_index,
+        block_recycle_tx,
+        stats_interval,
+        &permits,
+    )
+}
+
+/// [`consume_ordered`] with the caller's in-flight byte-permit map. `run_parse`
+/// uses this so workers and the consumer share reservations; tests and `bidx
+/// bench` use the wrapper above, which creates a private map.
+#[allow(clippy::too_many_arguments)]
+fn consume_ordered_metered(
+    rx: Receiver<WorkItem>,
+    start: u32,
+    end: u32,
+    sink_backend: SinkBackend,
+    utxo_backend: &UtxoBackend,
+    progress: &ProgressBar,
+    parsed: Option<&AtomicU64>,
+    missing_utxos: &AtomicU64,
+    recorder: &DiskRecorder,
+    reorder_depth: &AtomicUsize,
+    next_height: &AtomicU32,
+    watchdog: Option<&crate::bench::OomWatchdog>,
+    file_cache: &ThreadFileCache,
+    rev_cache: Option<&ThreadRevCache>,
+    file_cache_start: usize,
+    chain_index: Option<&bidx_core::ChainIndex>,
+    block_recycle_tx: Option<Sender<FullBlock>>,
+    stats_interval: u32,
+    inflight_permits: &InflightPermits,
+) -> Result<()> {
     let mut buffer: BTreeMap<u32, FullBlock> = BTreeMap::new();
     let mut skipped_queue: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut next = start;
@@ -2753,6 +2970,9 @@ fn consume_ordered(
                     return Err(reap_dead_sink(sink_handle));
                 }
                 let _ = recorder.on_block_applied(h)?;
+                // The block is now owned by the sink; release its in-flight
+                // byte reservation so workers can admit more parse work.
+                inflight_permits.lock().remove(&h);
                 next = h + 1;
                 next_height.store(next, Ordering::Relaxed);
             }
@@ -3209,6 +3429,105 @@ mod tests {
         );
         // An explicit 0 disables the recent cache rather than falling back.
         assert_eq!(resolve_cache_bytes(None, Some(0), budget).1, 0);
+    }
+
+    #[test]
+    fn byte_budget_bounds_inflight_and_releases_on_drop() {
+        let budget = Arc::new(ByteBudget::new(100));
+        assert_eq!(budget.capacity(), 100);
+        assert_eq!(budget.in_use(), 0);
+
+        // Zero capacity is clamped to 1 so a misconfiguration cannot deadlock.
+        assert_eq!(ByteBudget::new(0).capacity(), 1);
+
+        let a = budget.reserve(60);
+        assert_eq!(budget.in_use(), 60);
+        let b = budget.reserve(40);
+        assert_eq!(budget.in_use(), 100);
+        assert_eq!(budget.admitted(), 100);
+
+        // A third reservation must block until a permit is dropped.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let budget = Arc::clone(&budget);
+            std::thread::spawn(move || {
+                let permit = budget.reserve(20);
+                tx.send(()).unwrap();
+                drop(permit);
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "oversubscribed reserve must block"
+        );
+        drop(a);
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("dropping a permit must unblock the waiter");
+        waiter.join().unwrap();
+        assert_eq!(budget.in_use(), 40);
+        drop(b);
+        assert_eq!(budget.in_use(), 0);
+
+        // A permit larger than the whole budget is admitted once the queue is
+        // empty instead of deadlocking.
+        let huge = budget.reserve(usize::MAX);
+        assert_eq!(budget.in_use(), 100);
+        drop(huge);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    #[test]
+    fn byte_budget_frontier_height_is_always_admitted() {
+        let budget = Arc::new(ByteBudget::new(100));
+        let frontier = AtomicU32::new(5);
+        // Higher, non-frontier workers fill the whole budget.
+        let a = budget.reserve_for(60, 7, &frontier);
+        let b = budget.reserve_for(40, 6, &frontier);
+        assert_eq!(budget.in_use(), 100);
+
+        // The worker holding the consumer's frontier height must not block,
+        // even though the budget is full, and may exceed capacity temporarily.
+        let critical = budget.reserve_for(50, 5, &frontier);
+        assert_eq!(budget.in_use(), 150);
+        drop(critical);
+        assert_eq!(budget.in_use(), 100);
+
+        // Once the frontier advances, the next blocked height is admitted.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let budget = Arc::clone(&budget);
+            let frontier = &frontier as *const AtomicU32 as usize;
+            std::thread::spawn(move || {
+                // SAFETY: the test joins before `frontier` is dropped.
+                let frontier = unsafe { &*(frontier as *const AtomicU32) };
+                let permit = budget.reserve_for(30, 6, frontier);
+                tx.send(()).unwrap();
+                drop(permit);
+            })
+        };
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err());
+        frontier.store(6, Ordering::Release);
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("frontier advance must admit the waiting worker");
+        waiter.join().unwrap();
+        drop(a);
+        drop(b);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    #[test]
+    fn estimated_block_cost_grows_with_raw_size() {
+        assert_eq!(estimated_block_cost(0), 6144);
+        assert!(estimated_block_cost(4 << 20) > 4 << 20);
+        assert!(estimated_block_cost(usize::MAX) >= usize::MAX / 2);
+    }
+
+    #[test]
+    fn inflight_permit_map_starts_empty() {
+        assert!(new_inflight_permits().lock().is_empty());
     }
 
     #[test]
