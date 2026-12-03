@@ -91,6 +91,7 @@ mod bench;
 mod clickhouse;
 mod daemon;
 mod diskguard;
+mod doctor;
 mod interval_stats;
 mod live;
 mod pipeline;
@@ -541,6 +542,43 @@ enum Cmd {
         /// Explicit compose file for `--start-clickhouse` (forces the Docker Compose backend).
         #[arg(long)]
         clickhouse_compose_file: Option<PathBuf>,
+        #[command(flatten)]
+        ch: ChArgs,
+    },
+
+    /// Run non-destructive configuration and dependency diagnostics:
+    /// blocks/rev pairing, XOR handling, UTXO writability, disk headroom,
+    /// Bitcoin Core RPC/ZMQ, ClickHouse schema state, serve TOML, and bind
+    /// ports. Prints a corrective command for every failed check.
+    Doctor {
+        /// Bitcoin Core blocks directory (auto-resolved from `bitcoin.conf`).
+        #[arg(long)]
+        blocks_dir: Option<PathBuf>,
+        /// Path to `bitcoin.conf` (defaults to `~/.bitcoin/bitcoin.conf`).
+        #[arg(long)]
+        bitcoin_conf: Option<PathBuf>,
+        /// Chain network hint (defaults to the resolved bitcoin.conf network).
+        #[arg(long, value_enum)]
+        network: Option<NetworkArg>,
+        /// RocksDB UTXO directory to check for writability/locks.
+        #[arg(long, env = "BIDX_LIVE__UTXO")]
+        utxo: Option<PathBuf>,
+        /// Parquet output directory to include in the disk-headroom check.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Bitcoin Core RPC URL (auto-resolved from bitcoin.conf).
+        #[arg(long, env = "BIDX_NODE__RPC_URL")]
+        rpc_url: Option<String>,
+        /// Node `.cookie` file (used when rpc user/password are absent).
+        #[arg(long, env = "BIDX_NODE__COOKIE")]
+        rpc_cookie: Option<PathBuf>,
+        #[arg(long, env = "BIDX_NODE__USER")]
+        rpc_user: Option<String>,
+        #[arg(long, env = "BIDX_NODE__PASSWORD", hide_env_values = true)]
+        rpc_password: Option<String>,
+        /// Serve TOML file to validate (same format as `bidx serve --config`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[command(flatten)]
         ch: ChArgs,
     },
@@ -1043,6 +1081,80 @@ fn run(cli: Cli) -> Result<()> {
                 mempool_poll_interval: std::time::Duration::from_millis(mempool_poll_ms.max(10)),
                 max_live_ticks: None,
                 clickhouse_autostart: autostart,
+            })?;
+        }
+
+        Cmd::Doctor {
+            blocks_dir,
+            bitcoin_conf,
+            network,
+            utxo,
+            out,
+            rpc_url,
+            rpc_cookie,
+            rpc_user,
+            rpc_password,
+            config,
+            ch,
+        } => {
+            let net: Network = network.map(Into::into).unwrap_or(Network::Mainnet);
+            let params = resolve_bitcoin_params(
+                bitcoin_conf.as_deref(),
+                Some(net),
+                def_dir.as_deref(),
+                home.as_deref(),
+            )?;
+            let net = network.map(Into::into).unwrap_or(params.network);
+            let blocks_dir = Some(resolve_blocks_dir(blocks_dir, &params));
+            let rpc_url = rpc_url.or_else(|| {
+                (bitcoin_conf.is_some() || rpc_cookie.is_some()).then(|| params.rpc_url.clone())
+            });
+            let rpc_cookie = rpc_cookie.or_else(|| {
+                bidx_core::discover_cookie_path(
+                    None,
+                    bitcoin_conf.as_deref(),
+                    Some(net),
+                    def_dir.as_deref(),
+                    home.as_deref(),
+                )
+            });
+            let rpc = rpc_url.map(|url| {
+                doctor::rpc_config(
+                    url,
+                    rpc_cookie,
+                    rpc_user.or(params.rpc_user),
+                    rpc_password.or(params.rpc_password),
+                )
+            });
+            // When a serve config is supplied, use its bind addresses for
+            // the port checks; otherwise the check is skipped.
+            let (api_addr, metrics_addr, tcp_addr, tls_addr, ws_addr) =
+                match &config {
+                    Some(path) => match bidx_serve::config::Config::load(Some(path)) {
+                        Ok(cfg) => (
+                            Some(cfg.api_addr),
+                            Some(cfg.metrics_addr),
+                            cfg.electrum_server.tcp_addr,
+                            cfg.electrum_server.tls_addr,
+                            cfg.electrum_server.ws_addr,
+                        ),
+                        Err(_) => (None, None, None, None, None),
+                    },
+                    None => (None, None, None, None, None),
+                };
+            doctor::run_doctor_cli(doctor::DoctorArgs {
+                blocks_dir,
+                utxo_dir: utxo,
+                out_dir: out,
+                network: net,
+                clickhouse: Some(ch.into()),
+                rpc,
+                api_addr,
+                metrics_addr,
+                electrum_tcp_addr: tcp_addr,
+                electrum_tls_addr: tls_addr,
+                electrum_ws_addr: ws_addr,
+                serve_config: config,
             })?;
         }
 
