@@ -171,12 +171,21 @@ pub fn discover_native_binary(explicit: Option<&Path>, path_env: Option<&std::ff
 ///
 /// Performance tuning baked in:
 /// - Loopback-only (`127.0.0.1`) direct kernel sockets — zero NAT/proxy overhead.
-/// - `max_open_files = 262144` & `max_concurrent_queries = 512`.
-/// - `mark_cache_size = 5 GiB` & `uncompressed_cache_size = 2 GiB` for fast
-///   Esplora/Electrum point lookups.
+/// - `max_open_files = 262144` & `max_concurrent_queries = 128`.
+/// - `max_server_memory_usage_to_ram_ratio = 0.25` so the native server cannot
+///   claim the whole 32 GiB host while bitcoind and bidx are resident. The
+///   previous `0.8` allowed ~25 GiB for ClickHouse alone.
+/// - `mark_cache_size = 1 GiB` & `uncompressed_cache_size = 512 MiB`.
 /// - Heavy background telemetry system tables (`metric_log`, `asynchronous_metric_log`,
 ///   `trace_log`, `query_thread_log`, `processors_profile_log`) disabled so background
 ///   merges & disk IOPS are dedicated 100% to Bitcoin chain tables.
+pub const MAX_SERVER_MEMORY_USAGE_TO_RAM_RATIO: &str = "0.25";
+pub const MARK_CACHE_SIZE_BYTES: u64 = 1 << 30;
+pub const UNCOMPRESSED_CACHE_SIZE_BYTES: u64 = 512 << 20;
+pub const MAX_CONCURRENT_QUERIES: u32 = 128;
+pub const MAX_MEMORY_USAGE_BYTES: u64 = 8 << 30;
+pub const MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY: u64 = 4 << 30;
+pub const MAX_BYTES_BEFORE_EXTERNAL_SORT: u64 = 4 << 30;
 pub fn write_native_config(
     base_dir: &Path,
     http_port: u16,
@@ -205,7 +214,11 @@ pub fn write_native_config(
         r#"<clickhouse>
     <profiles>
         <default>
-            <max_memory_usage>0</max_memory_usage>
+            <!-- Finite per-query and external-sort/group caps: unbounded
+                 queries on a co-resident host can OOM the whole machine. -->
+            <max_memory_usage>{MAX_MEMORY_USAGE_BYTES}</max_memory_usage>
+            <max_bytes_before_external_group_by>{MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY}</max_bytes_before_external_group_by>
+            <max_bytes_before_external_sort>{MAX_BYTES_BEFORE_EXTERNAL_SORT}</max_bytes_before_external_sort>
             <load_balancing>random</load_balancing>
             <background_pool_size>32</background_pool_size>
         </default>
@@ -250,11 +263,11 @@ pub fn write_native_config(
     <http_port>{http_port}</http_port>
     <tcp_port>{tcp_port}</tcp_port>
     <listen_host>127.0.0.1</listen_host>
-    <max_concurrent_queries>512</max_concurrent_queries>
-    <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
+    <max_concurrent_queries>{MAX_CONCURRENT_QUERIES}</max_concurrent_queries>
+    <max_server_memory_usage_to_ram_ratio>{MAX_SERVER_MEMORY_USAGE_TO_RAM_RATIO}</max_server_memory_usage_to_ram_ratio>
     <max_open_files>262144</max_open_files>
-    <mark_cache_size>5368709120</mark_cache_size>
-    <uncompressed_cache_size>2147483648</uncompressed_cache_size>
+    <mark_cache_size>{MARK_CACHE_SIZE_BYTES}</mark_cache_size>
+    <uncompressed_cache_size>{UNCOMPRESSED_CACHE_SIZE_BYTES}</uncompressed_cache_size>
     <path>{esc_base}/data/</path>
     <tmp_path>{esc_base}/tmp/</tmp_path>
     <user_files_path>{esc_base}/user_files/</user_files_path>
@@ -544,7 +557,20 @@ mod tests {
         let cfg_text = std::fs::read_to_string(&cfg_xml).unwrap();
         assert!(cfg_text.contains("<http_port>18123</http_port>"));
         assert!(cfg_text.contains("<tcp_port>19000</tcp_port>"));
+        // Co-resident memory caps: native ClickHouse must not claim the host.
+        assert!(cfg_text.contains(
+            "<max_server_memory_usage_to_ram_ratio>0.25</max_server_memory_usage_to_ram_ratio>"
+        ));
+        assert!(cfg_text.contains("<mark_cache_size>1073741824</mark_cache_size>"));
+        assert!(cfg_text.contains("<uncompressed_cache_size>536870912</uncompressed_cache_size>"));
+        assert!(cfg_text.contains("<max_concurrent_queries>128</max_concurrent_queries>"));
         let users_text = std::fs::read_to_string(data_dir.join("users.xml")).unwrap();
+        assert!(users_text.contains("<max_memory_usage>8589934592</max_memory_usage>"));
+        assert!(users_text.contains(
+            "<max_bytes_before_external_group_by>4294967296</max_bytes_before_external_group_by>"
+        ));
+        assert!(users_text
+            .contains("<max_bytes_before_external_sort>4294967296</max_bytes_before_external_sort>"));
         assert!(users_text.contains("p@ss&lt;&amp;&gt;&quot;&apos;"));
 
         // `native_daemon_args` includes `server` for `clickhouse`, omits it for `clickhouse-server`.

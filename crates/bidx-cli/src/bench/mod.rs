@@ -1553,15 +1553,38 @@ pub(crate) fn compute_headroom_bytes(
 /// still has ample free RAM (the height-839000 failure mode). The live ceiling
 /// `rss + MemAvailable - reserve` tracks the actual distance to OOM, so the
 /// watchdog aborts only when continuing would genuinely risk the kernel OOM
-/// killer. The result is floored at the static plan so a transient
-/// `MemAvailable` dip cannot make the watchdog more aggressive than the plan's
-/// own accounting, and at [`MIN_DYNAMIC_CEILING_KB`] so a genuinely OOM host
-/// fails with a sane message rather than a near-zero limit.
+/// killer.
+///
+/// The static plan is the upper bound, not a floor: the ceiling falls when a
+/// co-resident `bitcoind`/`clickhouse` process grows and consumes RAM, and can
+/// recover toward the static cap as `MemAvailable` improves. The previous
+/// `dynamic.max(static_ceiling_kb)` meant the ceiling could never drop below
+/// the startup plan — exactly the failure mode where bidx kept its 23 GiB
+/// budget while bitcoind and ClickHouse grew into the remaining RAM and the
+/// kernel OOM killer fired first. It never drops below
+/// `MIN_DYNAMIC_CEILING_KB`.
+#[cfg(test)]
 pub(crate) fn effective_ceiling_kb(
     rss_kb: u64,
     static_ceiling_kb: u64,
     host_available_kb: u64,
     host_total_kb: u64,
+) -> u64 {
+    effective_ceiling_kb_with_co_resident(
+        rss_kb,
+        static_ceiling_kb,
+        host_available_kb,
+        host_total_kb,
+        0,
+    )
+}
+
+pub(crate) fn effective_ceiling_kb_with_co_resident(
+    rss_kb: u64,
+    static_ceiling_kb: u64,
+    host_available_kb: u64,
+    host_total_kb: u64,
+    co_resident_rss_kb: u64,
 ) -> u64 {
     // Sub-floor ceilings are synthetic test limits, not production plans: the
     // planner never emits one (`MIN_CEILING_KB`). Keep them fully deterministic
@@ -1570,10 +1593,15 @@ pub(crate) fn effective_ceiling_kb(
     if static_ceiling_kb < MIN_DYNAMIC_CEILING_KB {
         return static_ceiling_kb;
     }
-    let dynamic = bidx_core::mem::dynamic_ceiling_kb(rss_kb, host_available_kb, host_total_kb);
-    dynamic
-        .max(static_ceiling_kb)
-        .max(MIN_DYNAMIC_CEILING_KB)
+    let dynamic = bidx_core::mem::dynamic_ceiling_kb_with_co_resident(
+        rss_kb,
+        host_available_kb,
+        host_total_kb,
+        co_resident_rss_kb,
+    );
+    // The static plan is a cap, not a floor: external consumers of RAM lower
+    // the effective ceiling. The only hard floor is the absolute minimum.
+    dynamic.min(static_ceiling_kb).max(MIN_DYNAMIC_CEILING_KB)
 }
 
 /// Decide whether an RSS sample exceeds the ceiling, logging the trip once at
@@ -1674,6 +1702,7 @@ fn poll_watchdog_live(
     grow_kb: u64,
     host_available_kb: u64,
     host_total_kb: u64,
+    co_resident_rss_kb: u64,
     pressured: &std::sync::atomic::AtomicBool,
     headroom_bytes: &std::sync::atomic::AtomicUsize,
 ) -> bool {
@@ -1686,18 +1715,33 @@ fn poll_watchdog_live(
             pressured.store(false, Ordering::SeqCst);
         }
         if footprint_kb < grow_kb && swap_allows_recovery(swap_kb) {
-            let hb =
-                compute_headroom_bytes(footprint_kb, static_ceiling_kb, host_available_kb, host_total_kb);
+            // Growth is capped by the same co-resident-aware ceiling; a
+            // static-budget headroom calculation would let caches regrow into
+            // memory that bitcoind/ClickHouse now owns.
+            let live_ceiling = effective_ceiling_kb_with_co_resident(
+                rss_kb,
+                static_ceiling_kb,
+                host_available_kb,
+                host_total_kb,
+                co_resident_rss_kb,
+            );
+            let hb = compute_headroom_bytes(
+                footprint_kb,
+                live_ceiling,
+                host_available_kb,
+                host_total_kb,
+            );
             headroom_bytes.store(hb, Ordering::Relaxed);
         } else {
             headroom_bytes.store(0, Ordering::Relaxed);
         }
     }
-    let ceiling = effective_ceiling_kb(
+    let ceiling = effective_ceiling_kb_with_co_resident(
         rss_kb,
         static_ceiling_kb,
         host_available_kb,
         host_total_kb,
+        co_resident_rss_kb,
     );
     rss_trips(rss_kb, ceiling)
 }
@@ -1724,6 +1768,11 @@ impl OomWatchdog {
             // Read `MemAvailable` once per poll: the live ceiling and the
             // growth-headroom estimate must come from the same sample.
             let avail = bidx_core::mem::mem_available_kb();
+            // Co-resident bitcoind/ClickHouse RSS is sampled every poll so the
+            // ceiling tracks their growth (bitcoind dbcache warmup, ClickHouse
+            // merges) rather than only bidx's own footprint.
+            let co_resident = bidx_core::mem::detect_process_rss_kb("bitcoind")
+                .saturating_add(bidx_core::mem::detect_process_rss_kb("clickhouse"));
             if poll_watchdog_live(
                 rss,
                 swap,
@@ -1733,6 +1782,7 @@ impl OomWatchdog {
                 grow_kb,
                 avail,
                 host_total_kb,
+                co_resident,
                 &p2,
                 &h2,
             ) {
@@ -1791,11 +1841,14 @@ impl OomWatchdog {
         let rss = crate::bench::metrics::ResourceSample::now().rss_kb;
         let avail = bidx_core::mem::mem_available_kb();
         let total = bidx_core::mem::mem_total_kb();
-        emergency_rss_kb(effective_ceiling_kb(
+        let co_resident = bidx_core::mem::detect_process_rss_kb("bitcoind")
+            .saturating_add(bidx_core::mem::detect_process_rss_kb("clickhouse"));
+        emergency_rss_kb(effective_ceiling_kb_with_co_resident(
             rss,
             self.max_rss_kb,
             avail,
             total,
+            co_resident,
         ))
     }
 
@@ -3717,6 +3770,7 @@ mod tests {
             grow_kb,
             16 * 1024 * 1024,
             total_kb,
+            0,
             &p,
             &h,
         ));
@@ -3738,6 +3792,7 @@ mod tests {
             grow_kb,
             16 * 1024 * 1024,
             total_kb,
+            0,
             &p,
             &h,
         ));
@@ -3751,11 +3806,47 @@ mod tests {
             grow_kb,
             16 * 1024 * 1024,
             total_kb,
+            0,
             &p,
             &h,
         ));
         assert!(p.load(Ordering::SeqCst));
         assert_eq!(h.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn effective_ceiling_is_two_way_and_tracks_co_resident_growth() {
+        let total = 32 * 1024 * 1024;
+        let static_ceiling = 23 * 1024 * 1024;
+        let rss = 10 * 1024 * 1024;
+
+        // Reclaimable page cache returns the live ceiling to the static startup
+        // cap, never above it.
+        let roomy = effective_ceiling_kb(rss, static_ceiling, 20 * 1024 * 1024, total);
+        assert_eq!(roomy, static_ceiling);
+
+        // Once bitcoind + ClickHouse hold 12 GiB, the effective ceiling must
+        // fall below the static plan instead of being floored at it.
+        let co_resident = 12 * 1024 * 1024;
+        let crowded = effective_ceiling_kb_with_co_resident(
+            rss,
+            static_ceiling,
+            8 * 1024 * 1024,
+            total,
+            co_resident,
+        );
+        assert!(crowded < static_ceiling);
+        assert!(crowded >= MIN_DYNAMIC_CEILING_KB);
+
+        // Sub-floor synthetic test limits stay deterministic.
+        assert_eq!(
+            effective_ceiling_kb(rss, 1, total, total),
+            1
+        );
+        assert_eq!(
+            effective_ceiling_kb_with_co_resident(rss, 1, total, total, co_resident),
+            1
+        );
     }
 
     #[test]

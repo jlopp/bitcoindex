@@ -299,6 +299,9 @@ pub struct DaemonConfig {
     pub threads: Option<usize>,
     pub block_cache_mb: Option<usize>,
     pub utxo_cache_mb: Option<usize>,
+    /// Hard total memory budget for this `bidx run` process in MiB, overriding
+    /// the auto co-resident profile (bitcoind + ClickHouse reserve).
+    pub memory_budget_mb: Option<u64>,
     pub capture_witness: bool,
     pub max_reorg_depth: u32,
     pub skip_preflight: bool,
@@ -779,6 +782,7 @@ where
                         capture_witness: cfg.capture_witness,
                         block_cache_mb: cfg.block_cache_mb,
                         utxo_cache_mb: cfg.utxo_cache_mb,
+                        memory_budget_mb: cfg.memory_budget_mb,
                         stats_interval: 100_000,
                         stream_clickhouse: Some(StreamClickHouseConfig {
                             loader: loader.clone(),
@@ -2116,6 +2120,7 @@ mod tests {
             threads: Some(2),
             block_cache_mb: Some(16),
             utxo_cache_mb: Some(8),
+            memory_budget_mb: None,
             capture_witness: true,
             max_reorg_depth: 10,
             skip_preflight: true,
@@ -2225,6 +2230,7 @@ mod tests {
             threads: Some(2),
             block_cache_mb: Some(16),
             utxo_cache_mb: Some(8),
+            memory_budget_mb: None,
             capture_witness: true,
             max_reorg_depth: 10,
             // Exercise the connectivity pre-flight branch (all other daemon
@@ -2308,6 +2314,7 @@ mod tests {
             threads: Some(1),
             block_cache_mb: None,
             utxo_cache_mb: None,
+            memory_budget_mb: None,
             capture_witness: false,
             max_reorg_depth: 10,
             skip_preflight: false,
@@ -2408,6 +2415,7 @@ mod tests {
             threads: Some(2),
             block_cache_mb: Some(16),
             utxo_cache_mb: Some(8),
+            memory_budget_mb: None,
             capture_witness: true,
             max_reorg_depth: 10,
             skip_preflight: true,
@@ -2468,6 +2476,7 @@ mod tests {
             threads: Some(1),
             block_cache_mb: None,
             utxo_cache_mb: None,
+            memory_budget_mb: None,
             capture_witness: false,
             max_reorg_depth: 10,
             skip_preflight: true,

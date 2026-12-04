@@ -228,6 +228,12 @@ enum Cmd {
         #[arg(long)]
         utxo_cache_mb: Option<usize>,
 
+        /// Hard total memory budget for this `bidx parse` process in MiB.
+        /// Overrides the auto profile that reserves RAM for a co-resident
+        /// bitcoind + ClickHouse.
+        #[arg(long)]
+        memory_budget_mb: Option<u64>,
+
         /// Stream completed Parquet part files into ClickHouse in the
         /// background while parsing continues, then build derived indexes and
         /// materialized views at completion (eliminating a separate `bidx load`
@@ -510,6 +516,11 @@ enum Cmd {
         /// In-memory UTXO cache size in MiB during bulk catch-up.
         #[arg(long)]
         utxo_cache_mb: Option<usize>,
+        /// Hard total memory budget for the `bidx run` process in MiB. The
+        /// default auto profile reserves RAM for co-resident bitcoind and
+        /// ClickHouse; set this on dedicated hosts or to enforce a hard cap.
+        #[arg(long, env = "BIDX_MEMORY_BUDGET_MB")]
+        memory_budget_mb: Option<u64>,
         /// Capture raw witness stack elements.
         #[arg(long)]
         capture_witness: bool,
@@ -726,6 +737,7 @@ fn run(cli: Cli) -> Result<()> {
             capture_witness,
             block_cache_mb,
             utxo_cache_mb,
+            memory_budget_mb,
             stream_clickhouse,
             direct_clickhouse,
             index_profile,
@@ -817,6 +829,7 @@ fn run(cli: Cli) -> Result<()> {
                 capture_witness,
                 block_cache_mb,
                 utxo_cache_mb,
+                memory_budget_mb,
                 stats_interval,
                 stream_clickhouse: stream_ch,
                 use_rev_files,
@@ -1008,6 +1021,7 @@ fn run(cli: Cli) -> Result<()> {
             threads,
             block_cache_mb,
             utxo_cache_mb,
+            memory_budget_mb,
             capture_witness,
             max_reorg_depth,
             mempool_poll_ms,
@@ -1074,6 +1088,7 @@ fn run(cli: Cli) -> Result<()> {
                 threads,
                 block_cache_mb,
                 utxo_cache_mb,
+                memory_budget_mb,
                 capture_witness,
                 max_reorg_depth,
                 skip_preflight,

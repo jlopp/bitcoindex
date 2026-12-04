@@ -326,6 +326,10 @@ pub struct ParseConfig {
     /// when `--use-rev-files` is enabled (`None` auto-selects `min(num_cpus, 8)`, `Some(1)`
     /// forces single-consumer ordered mode).
     pub partition_workers: Option<usize>,
+    /// Explicit total memory budget for this bidx process, in MiB. Overrides the
+    /// auto co-resident profile (bitcoind + ClickHouse reserve) for operators
+    /// who know the host is dedicated or who want a hard cap.
+    pub memory_budget_mb: Option<u64>,
     /// Optional prebuilt live UTXO store used for direct `utxos_by_address`
     /// export when `use_rev_files` supplied the ClickHouse rows. The daemon
     /// sets this after snapshot+tail replay so the rev-only path still avoids
@@ -696,20 +700,24 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     // Group block locations by file so each worker opens each file once.
     // We keep per-thread file caches instead: simpler and lets height order
     // interleave across files naturally.
-    // Plan the whole memory layout from the host's memory unless the caller
-    // pinned the caches. The apply path is one point lookup per spent input,
-    // and on a mainnet-sized UTXO set most of those miss the block cache and
-    // fault a data block off disk — which is the dominant cost of a bulk index.
-    // A 32 GiB box otherwise leaves ~29 GiB idle while it thrashes NVMe.
     //
-    // Crucially this is *one* plan: the caches, the memtable cap, the decoded-
-    // file LRU, and the watchdog ceiling all derive from the same number, so
-    // `caches + memtables + file LRU + fixed reserve` cannot exceed the ceiling
-    // the watchdog aborts at. Sizing the caches and the ceiling independently
-    // (the previous behaviour) let the total reach the ceiling, so the watchdog
-    // tripped exactly where a RocksDB allocation could fail — and RocksDB
-    // segfaults on allocation failure instead of returning an error.
-    let mut planned = bidx_core::plan_memory_for_host();
+    // Memory plan. Rev-file mode never opens RocksDB, so it uses a dedicated
+    // plan that zeroes the UTXO block/recent caches and memtable reserve and
+    // budgets only the decoded file LRUs + fixed runtime. All other modes use
+    // the full plan, which is now co-resident aware by default: `bidx run`
+    // shares the host with bitcoind and ClickHouse, and treating MemAvailable
+    // as if bidx were alone is what let the kernel OOM killer fire.
+    let budget = cfg
+        .memory_budget_mb
+        .map(bidx_core::mem::MemoryBudget::AbsoluteMb)
+        .unwrap_or(bidx_core::mem::DEFAULT_MEMORY_BUDGET);
+    let mut planned = if cfg.use_rev_files {
+        let avail = bidx_core::mem::mem_available_kb();
+        let total = bidx_core::mem::mem_total_kb();
+        bidx_core::mem::plan_memory_for_rev_files_with_budget(avail, total, budget)
+    } else {
+        bidx_core::mem::plan_memory_for_host_with_budget(budget)
+    };
     let (block_cache_bytes, recent_cache_bytes) =
         resolve_cache_bytes(cfg.block_cache_mb, cfg.utxo_cache_mb, planned.caches());
     // An explicit cache override replaces the plan's cache sizes but *not* its
@@ -746,9 +754,21 @@ pub fn run_parse(mut cfg: ParseConfig) -> Result<()> {
     let last_part = (end - 1) / blocks_per_part;
     let num_parts = (last_part - first_part + 1) as usize;
     let resolved_part_workers = cfg.partition_workers.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4)
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        if cfg.use_rev_files {
+            // Auto concurrency is bounded by RAM remaining after the
+            // co-resident reserve, not just CPU count. 8 workers each holding
+            // blk+rev buffers plus a 17 GiB RocksDB plan was the OOM shape.
+            bidx_core::mem::auto_partition_workers(
+                bidx_core::mem::mem_available_kb(),
+                bidx_core::mem::mem_total_kb(),
+                cpus,
+            )
+        } else {
+            cpus.min(8)
+        }
     });
     if cfg.use_rev_files && resolved_part_workers > 1 && num_parts > 1 {
         return run_parse_parallel_partitions(
@@ -1291,22 +1311,35 @@ fn run_parse_parallel_partitions(
             built
         }
     };
+    // The shared file/rev LRUs are bounded by the plan, not multiplied by
+    // worker count. `part_workers * 2` previously meant 8 workers reserved 16
+    // blk + 16 rev decoded buffers (~4 GiB) *in addition* to the buffers each
+    // worker held while parsing — on top of a 17 GiB RocksDB plan that was the
+    // swap-exhaustion shape. Each worker still keeps its in-use file outside
+    // the LRU; the shared cache only needs to cover cross-worker reuse.
     let file_cache = ThreadFileCache::with_capacity_and_hints(
         &cfg.blocks_dir,
-        planned.file_cache_files.max(part_workers * 2),
+        planned.file_cache_files,
         &index.file_data_end,
     );
-    let rev_cache = ThreadRevCache::new(
-        &cfg.blocks_dir,
-        planned.file_cache_files.max(part_workers * 2),
-    );
+    let rev_cache = ThreadRevCache::new(&cfg.blocks_dir, planned.file_cache_files);
     let watchdog = Arc::new(crate::bench::OomWatchdog::start(planned.ceiling_kb));
     let recorder = Arc::new(DiskRecorder::new(disk_cfg));
+    // Shared soft-pressure coordinator. The partition loop has no RocksDB
+    // UTXO cache to shed, so it relieves pressure through the blk/rev LRUs and
+    // `malloc_trim`, and backs off parsing when the watchdog reports pressure.
+    let pressure = Arc::new(parking_lot::Mutex::new(PressureState::with_rev_cache(
+        planned.file_cache_files,
+        planned.file_cache_files,
+    )));
 
     info!(
         part_workers,
         num_parts = parts.len(),
         blocks_per_part,
+        file_cache_files = planned.file_cache_files,
+        rev_cache_files = planned.file_cache_files,
+        ceiling_mb = planned.ceiling_kb / 1024,
         "starting zero-reorder parallel partition ingestion (--use-rev-files)"
     );
 
@@ -1456,9 +1489,31 @@ fn run_parse_parallel_partitions(
                 }
             };
 
-            for h in p_start..p_end {
+            for (local_idx, h) in (p_start..p_end).enumerate() {
                 if watchdog.is_tripped() {
                     return Err(watchdog.tripped_error());
+                }
+                // Soft-pressure relief: the rev path has no RocksDB UTXO
+                // cache to shed, so it participates through the shared blk/rev
+                // LRUs + allocator trim. Poll every 16 blocks to keep the
+                // coordinator lock off the per-block hot path, and whenever
+                // the watchdog is already reporting pressure (the 200 ms
+                // watchdog thread is the authoritative sampler).
+                let pressured = watchdog.is_pressured();
+                if pressured || local_idx % 16 == 0 {
+                    let mut p = pressure.lock();
+                    p.poll_with_rev(
+                        pressured,
+                        watchdog.headroom_bytes(),
+                        watchdog.emergency_rss_kb(),
+                        std::time::Instant::now(),
+                        None,
+                        &file_cache,
+                        Some(&rev_cache),
+                    )?;
+                }
+                if pressured {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 let hash = index.block_hashes[h as usize];
                 if let Some(orphans) = &orphan_blocks {
@@ -2292,11 +2347,17 @@ type RevFileLru =
 
 /// Thread-safe shared LRU cache of opened [`RevFile`] instances (`revNNNNN.dat`)
 /// for parallel spend resolution when `--use-rev-files` is enabled (Project 5).
+///
+/// Like [`ThreadFileCache`], its resident-file bound is a shared `AtomicUsize`
+/// so the parallel partition coordinator can shrink it under memory pressure
+/// and grow it back after headroom returns. Previously the bound was a plain
+/// `usize`, so the only memory lever the rev path had was the hard watchdog
+/// abort — which fired at the same point RocksDB would have segfaulted.
 #[derive(Clone)]
 pub(crate) struct ThreadRevCache {
     blocks_dir: PathBuf,
     xor_key: Option<[u8; 8]>,
-    capacity: usize,
+    capacity: Arc<AtomicUsize>,
     inner: RevFileLru,
 }
 
@@ -2307,11 +2368,44 @@ impl ThreadRevCache {
         Self {
             blocks_dir: blocks_dir.to_path_buf(),
             xor_key,
-            capacity,
+            capacity: Arc::new(AtomicUsize::new(capacity)),
             inner: Arc::new(parking_lot::Mutex::new((
                 std::collections::VecDeque::with_capacity(capacity),
                 FxHashMap::default(),
             ))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed)
+    }
+
+    /// Lower the resident-file bound and evict down to it.
+    pub(crate) fn shrink_to(&self, capacity: usize) {
+        let capacity = capacity.max(1);
+        let cur = self.capacity.load(Ordering::Relaxed);
+        if capacity >= cur {
+            return;
+        }
+        self.capacity.store(capacity, Ordering::Relaxed);
+        let mut evicted = Vec::new();
+        {
+            let mut g = self.inner.lock();
+            while g.0.len() > capacity {
+                if let Some(old_id) = g.0.pop_front() {
+                    evicted.extend(g.1.remove(&old_id));
+                }
+            }
+        }
+        drop(evicted);
+    }
+
+    /// Raise the resident-file bound back toward the planned cap.
+    pub(crate) fn grow_to(&self, capacity: usize) {
+        let cur = self.capacity.load(Ordering::Relaxed);
+        if capacity > cur {
+            self.capacity.store(capacity, Ordering::Relaxed);
         }
     }
 
@@ -2342,7 +2436,8 @@ impl ThreadRevCache {
             if let Some(existing) = g.1.get(&file_id) {
                 return Ok(Arc::clone(existing));
             }
-            while g.0.len() >= self.capacity {
+            let capacity = self.capacity.load(Ordering::Relaxed);
+            while g.0.len() >= capacity {
                 if let Some(old_id) = g.0.pop_front() {
                     evicted.extend(g.1.remove(&old_id));
                 }
@@ -2550,17 +2645,26 @@ pub(crate) struct PressureState {
     gentle_step_taken: bool,
     pub(crate) file_cache_bound: usize,
     file_cache_max: usize,
+    rev_cache_bound: usize,
+    rev_cache_max: usize,
 }
 
 impl PressureState {
     pub(crate) fn new(file_cache_start: usize) -> Self {
+        Self::with_rev_cache(file_cache_start, 1)
+    }
+
+    pub(crate) fn with_rev_cache(file_cache_start: usize, rev_cache_start: usize) -> Self {
         let cap = file_cache_start.max(1);
+        let rev_cap = rev_cache_start.max(1);
         Self {
             last_relief: None,
             headroom_since: None,
             gentle_step_taken: false,
             file_cache_bound: cap,
             file_cache_max: cap,
+            rev_cache_bound: rev_cap,
+            rev_cache_max: rev_cap,
         }
     }
 
@@ -2572,6 +2676,20 @@ impl PressureState {
         now: std::time::Instant,
         utxo: Option<&dyn PressureRelief>,
         file_cache: &ThreadFileCache,
+    ) -> Result<usize> {
+        self.poll_with_rev(pressured, headroom_bytes, emergency_kb, now, utxo, file_cache, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn poll_with_rev(
+        &mut self,
+        pressured: bool,
+        headroom_bytes: usize,
+        emergency_kb: u64,
+        now: std::time::Instant,
+        utxo: Option<&dyn PressureRelief>,
+        file_cache: &ThreadFileCache,
+        rev_cache: Option<&ThreadRevCache>,
     ) -> Result<usize> {
         if !pressured {
             self.last_relief = None;
@@ -2590,12 +2708,29 @@ impl PressureState {
                 grown += u.reclaim_capacity(headroom_bytes);
             }
             let file_step_bytes = (bidx_core::mem::DECODED_FILE_KB as usize) << 10;
-            let grew_files = self.file_cache_bound < self.file_cache_max
-                && headroom_bytes.saturating_sub(grown) >= file_step_bytes;
-            if grew_files {
+            // `spent` tracks all growth (UTXO + file LRUs) against the same
+            // headroom snapshot; `grown` remains the UTXO-only byte count used
+            // by the caller and telemetry.
+            let mut spent = grown;
+            let mut grew_files = false;
+            if self.file_cache_bound < self.file_cache_max
+                && headroom_bytes.saturating_sub(spent) >= file_step_bytes
+            {
                 let next_bound = (self.file_cache_bound + 1).min(self.file_cache_max);
                 file_cache.grow_to(next_bound);
                 self.file_cache_bound = next_bound;
+                spent = spent.saturating_add(file_step_bytes);
+                grew_files = true;
+            }
+            if let Some(rc) = rev_cache {
+                if self.rev_cache_bound < self.rev_cache_max
+                    && headroom_bytes.saturating_sub(spent) >= file_step_bytes
+                {
+                    let next_bound = (self.rev_cache_bound + 1).min(self.rev_cache_max);
+                    rc.grow_to(next_bound);
+                    self.rev_cache_bound = next_bound;
+                    grew_files = true;
+                }
             }
             if grown > 0 || grew_files {
                 // coverage-exempt: the `tracing::info!` field expressions are only
@@ -2645,18 +2780,40 @@ impl PressureState {
             file_cache.shrink_to(next_bound);
             self.file_cache_bound = next_bound;
         }
+        // Only track the rev bound when a rev cache is actually supplied. The
+        // non-rev `poll` path passes `None`; shrinking the bookkeeping there
+        // would make a later-attached rev cache look pre-shrunk and skip
+        // relief it still needs.
+        let shrank_rev = if let Some(rc) = rev_cache {
+            let next_rev = if self.rev_cache_bound > 1 {
+                (self.rev_cache_bound * num / denom)
+                    .min(self.rev_cache_bound - 1)
+                    .max(1)
+            } else {
+                1
+            };
+            let shrank = next_rev < self.rev_cache_bound;
+            if shrank {
+                rc.shrink_to(next_rev);
+                self.rev_cache_bound = next_rev;
+            }
+            shrank
+        } else {
+            false
+        };
 
-        // Stage 0: on the first rising edge when `file_cache_bound > 1`, try
-        // shrinking the file LRU + `malloc_trim(0)` first before evicting dirty
-        // UTXOs or dropping warm L6 SST blocks. Never taken in the emergency
-        // band — there the cache shrink is the point.
-        if !emergency && !self.gentle_step_taken && shrank_files {
+        // Stage 0: on the first rising edge when a file bound can shrink, try
+        // shrinking the decoded blk/rev LRUs + `malloc_trim(0)` first before
+        // evicting dirty UTXOs or dropping warm L6 SST blocks. Never taken in
+        // the emergency band — there the cache shrink is the point.
+        if !emergency && !self.gentle_step_taken && (shrank_files || shrank_rev) {
             self.gentle_step_taken = true;
             bidx_core::trim_allocator();
             // coverage-exempt: `tracing::warn!` fields only evaluate with a subscriber.
             tracing::warn!(
                 file_cache_files = self.file_cache_bound,
-                "watchdog: RSS crossed soft threshold; trimmed allocator and file cache first"
+                rev_cache_files = self.rev_cache_bound,
+                "watchdog: RSS crossed soft threshold; trimmed allocator and file caches first"
             );
             return Ok(0);
         }
@@ -2668,16 +2825,17 @@ impl PressureState {
                 .relieve_fraction(num, denom)
                 .context("flush UTXO cache during memory pressure relief")?;
         }
-        if shrank_files && freed == 0 {
+        if (shrank_files || shrank_rev) && freed == 0 {
             bidx_core::trim_allocator();
         }
-        if freed > 0 || shrank_files {
+        if freed > 0 || shrank_files || shrank_rev {
             // coverage-exempt: the `tracing::warn!` field expressions are only
             // evaluated when a subscriber is installed; the unit tests run
             // without one, so only the macro's target line is instrumented.
             tracing::warn!(
                 freed_mb = freed / (1 << 20),
                 file_cache_files = self.file_cache_bound,
+                rev_cache_files = self.rev_cache_bound,
                 emergency,
                 "watchdog: RSS over soft threshold; shedding cache memory"
             );
@@ -3602,6 +3760,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -3688,6 +3847,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -3745,6 +3905,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -3791,6 +3952,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -3842,6 +4004,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -3879,6 +4042,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -4328,6 +4492,45 @@ mod tests {
     }
 
     #[test]
+    fn thread_rev_cache_is_bounded_and_dynamically_resizable() {
+        let dir = std::env::temp_dir().join(format!(
+            "bidx-rev-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // `RevFile::open_in_dir` only requires the file to exist for the
+        // open/caching path; parse validity is exercised elsewhere.
+        for file_id in 0..4u32 {
+            fs::write(dir.join(format!("rev{file_id:05}.dat")), b"rev").unwrap();
+        }
+        let cache = ThreadRevCache::new(&dir, 3);
+        assert_eq!(cache.capacity(), 3);
+        // Opening three distinct files keeps all of them resident.
+        for file_id in 0..3u32 {
+            let _ = cache.get_file(file_id).unwrap();
+        }
+        assert_eq!(cache.inner.lock().0.len(), 3);
+        // Shrinking evicts the oldest and lowers the shared bound.
+        cache.shrink_to(1);
+        assert_eq!(cache.capacity(), 1);
+        assert_eq!(cache.inner.lock().0.len(), 1);
+        // Re-growing only changes the bound; the next open fills it.
+        cache.grow_to(4);
+        assert_eq!(cache.capacity(), 4);
+        let _ = cache.get_file(3).unwrap();
+        assert_eq!(cache.inner.lock().0.len(), 2);
+        // Explicit eviction removes a specific file.
+        cache.evict_file(3);
+        assert!(!cache.inner.lock().1.contains_key(&3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pressure_state_sheds_progressively_and_recovers_toward_planned_caps() {
         // Relief must fire immediately on the rising edge (25% trim), suppress
         // per-block shedding during the 2s cooldown, fire additional steps if
@@ -4508,6 +4711,96 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&file_dir);
+    }
+
+    #[test]
+    fn pressure_state_rev_cache_relief_shrinks_trims_and_recovers() {
+        let rev_dir = std::env::temp_dir().join(format!(
+            "bidx-rev-pressure-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&rev_dir);
+        fs::create_dir_all(&rev_dir).unwrap();
+        for file_id in 0..8u32 {
+            fs::write(rev_dir.join(format!("rev{file_id:05}.dat")), b"rev").unwrap();
+        }
+        let file_dir = make_many_blk_files(8);
+        let file_cache = ThreadFileCache::with_capacity(&file_dir, 4);
+        let rev_cache = ThreadRevCache::new(&rev_dir, 4);
+        for file_id in 0..4u32 {
+            let _ = rev_cache.get_file(file_id).unwrap();
+        }
+        assert_eq!(rev_cache.inner.lock().0.len(), 4);
+
+        let mut state = PressureState::with_rev_cache(4, 4);
+        let t0 = std::time::Instant::now();
+        // Rising edge with only the file cache supplied: file bound shrinks,
+        // rev cache is untouched (proves the `None` arm).
+        assert_eq!(
+            state
+                .poll_with_rev(true, 0, u64::MAX, t0, None, &file_cache, None)
+                .unwrap(),
+            0
+        );
+        assert_eq!(state.rev_cache_bound, 4);
+
+        // With the rev cache supplied, the rising edge shrinks both LRUs.
+        state = PressureState::with_rev_cache(4, 4);
+        assert_eq!(
+            state
+                .poll_with_rev(true, 0, u64::MAX, t0, None, &file_cache, Some(&rev_cache))
+                .unwrap(),
+            0
+        );
+        assert_eq!(state.file_cache_bound, 3);
+        assert_eq!(state.rev_cache_bound, 3);
+        assert_eq!(rev_cache.capacity(), 3);
+        assert_eq!(rev_cache.inner.lock().0.len(), 3);
+
+        // Sustained pressure past the cooldown continues shrinking.
+        let t1 = t0 + PRESSURE_RELIEF_COOLDOWN;
+        assert_eq!(
+            state
+                .poll_with_rev(true, 0, u64::MAX, t1, None, &file_cache, Some(&rev_cache))
+                .unwrap(),
+            0
+        );
+        assert_eq!(state.file_cache_bound, 2);
+        assert_eq!(state.rev_cache_bound, 2);
+        assert_eq!(rev_cache.capacity(), 2);
+
+        // Sustained headroom grows both bounds back toward the planned cap.
+        let mut t = t1;
+        assert_eq!(
+            state
+                .poll_with_rev(false, 2 << 30, u64::MAX, t, None, &file_cache, Some(&rev_cache))
+                .unwrap(),
+            0
+        );
+        for _ in 0..4 {
+            t += PRESSURE_GROW_COOLDOWN;
+            let _ = state
+                .poll_with_rev(
+                    false,
+                    2 << 30,
+                    u64::MAX,
+                    t,
+                    None,
+                    &file_cache,
+                    Some(&rev_cache),
+                )
+                .unwrap();
+        }
+        assert_eq!(state.file_cache_bound, 4);
+        assert_eq!(state.rev_cache_bound, 4);
+        assert_eq!(rev_cache.capacity(), 4);
+
+        let _ = fs::remove_dir_all(&rev_dir);
+        let _ = fs::remove_dir_all(&file_dir);
     }
 
     #[test]
@@ -4987,6 +5280,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5057,6 +5351,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5104,6 +5399,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5172,6 +5468,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5259,6 +5556,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5312,6 +5610,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5406,6 +5705,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5480,6 +5780,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5595,6 +5896,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5677,6 +5979,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5742,6 +6045,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5790,6 +6094,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5844,6 +6149,7 @@ mod tests {
                 sharded_utxo: false,
                 flat_utxo: false,
                 partition_workers: None,
+            memory_budget_mb: None,
                 prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5898,6 +6204,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5945,6 +6252,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -5992,6 +6300,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -6041,6 +6350,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -6192,6 +6502,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -6560,6 +6871,7 @@ mod tests {
             sharded_utxo: true,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -6617,6 +6929,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -6654,6 +6967,7 @@ mod tests {
             sharded_utxo: true,
             flat_utxo: false,
             partition_workers: None,
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -6688,6 +7002,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: Some(3),
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,
@@ -6741,6 +7056,7 @@ mod tests {
             sharded_utxo: false,
             flat_utxo: false,
             partition_workers: Some(2),
+            memory_budget_mb: None,
             prebuilt_utxo_export: None,
             prebuilt_chain_index: None,
             prebuilt_rev_index: None,

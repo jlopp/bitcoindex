@@ -532,7 +532,7 @@ impl LiveChWriter {
         let total_bytes = tx_b + out_b + in_b + wit_b + ap_b + blk_b;
         // coverage-exempt — `tracing::info!` field expressions evaluate only when a subscriber is active
         tracing::info!(
-            total_mb = total_bytes / (1024 * 1024),
+            total_flushed_mb = total_bytes / (1024 * 1024),
             txs_mb = tx_b / (1024 * 1024),
             txs_flushes = tx_f,
             txs_ms = tx_ms,
