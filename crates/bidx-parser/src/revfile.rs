@@ -344,12 +344,12 @@ pub fn discover_rev_files(blocks_dir: &Path) -> Result<Vec<(u32, PathBuf)>, BlkE
 
 /// Build a dense `height -> Option<RevRecordLoc>` index matching `ChainIndex::by_height`.
 ///
-/// In Bitcoin Core, non-genesis blocks in `blkNNNNN.dat` have corresponding
-/// `CBlockUndo` records in `revNNNNN.dat` at the same ordinal record index
-/// (excluding genesis block 0, which has no undo record in `rev00000.dat` if
-/// genesis has 0 non-coinbase txs, OR Bitcoin Core writes a 0-tx `CBlockUndo`
-/// for genesis when `rev00000.dat` has equal record count to `blk00000.dat`).
-/// Handles both conventions seamlessly by comparing `blk` vs `rev` record counts per file.
+/// `blkNNNNN.dat` records are written in arrival order, but `revNNNNN.dat`
+/// undo records are written in connection (height) order. The two cannot be
+/// paired by ordinal index. Instead, map canonical heights into rev-append
+/// order and, where record counts differ (stale/replaced blocks), use Core's
+/// `SHA256d(prev_block_hash || undo)` checksum to identify and skip records
+/// that belong to non-canonical blocks.
 pub fn build_rev_height_index(
     blocks_dir: &Path,
     chain: &bidx_core::ChainIndex,
@@ -361,63 +361,146 @@ pub fn build_rev_height_index(
     let rev_files = discover_rev_files(blocks_dir)?;
     let rev_by_file: rustc_hash::FxHashMap<u32, PathBuf> = rev_files.into_iter().collect();
 
-    // Collect distinct file_ids referenced by the canonical chain.
-    let mut file_ids: Vec<u32> = chain.by_height.iter().map(|loc| loc.file_id).collect();
+    // `ChainIndex::by_height` records which blk file holds each canonical
+    // block. Iterating heights leaves each per-file vector sorted, matching
+    // Core's rev append (connection) order.
+    let mut heights_by_file: rustc_hash::FxHashMap<u32, Vec<u32>> =
+        rustc_hash::FxHashMap::default();
+    for (h, loc) in chain.by_height.iter().enumerate() {
+        heights_by_file
+            .entry(loc.file_id)
+            .or_default()
+            .push(h as u32);
+    }
+    let mut file_ids: Vec<u32> = heights_by_file.keys().copied().collect();
     file_ids.sort_unstable();
-    file_ids.dedup();
 
-    // Parallel scan of `(blk_offsets, rev_locs)` per file_id.
-    type FileMapping = (u32, rustc_hash::FxHashMap<u64, RevRecordLoc>);
+    type FileMapping = Vec<(u32, RevRecordLoc)>;
     let mappings: Vec<FileMapping> = file_ids
         .par_iter()
         .map(|&fid| -> Result<FileMapping, RevError> {
             let Some(rev_path) = rev_by_file.get(&fid) else {
-                return Ok((fid, rustc_hash::FxHashMap::default()));
+                return Ok(Vec::new());
             };
-            let blk_path = blocks_dir.join(format!("blk{fid:05}.dat"));
-            let mut blk_offsets: Vec<(u64, Hash32)> = Vec::new();
-            scan_blk_headers(&blk_path, fid, xor_key, |rec| {
-                blk_offsets.push((rec.location.offset, rec.hash));
-            })?;
+            let canonical_heights = heights_by_file.get(&fid).cloned().unwrap_or_default();
             let rev_file = RevFile::open_with_key(rev_path, fid, xor_key)?;
             let rev_locs = rev_file.record_locations()?;
 
-            let mut map =
-                rustc_hash::FxHashMap::with_capacity_and_hasher(rev_locs.len(), Default::default());
-            if rev_locs.len() == blk_offsets.len() {
-                for ((blk_off, _), rloc) in blk_offsets.into_iter().zip(rev_locs) {
-                    map.insert(blk_off, rloc);
+            // Fast path. bidx already scans blk record headers for the chain
+            // index; scanning them here costs ~88 B/record. If the blk records
+            // are exactly the canonical blocks in canonical order, Core cannot
+            // have written a stale undo for this file (undo is appended only
+            // on connect, keyed by blk file), so count-based mapping is exact
+            // and no undo payload is read or hashed.
+            let blk_path = blocks_dir.join(format!("blk{fid:05}.dat"));
+            let mut blk_hashes: Vec<Hash32> = Vec::new();
+            scan_blk_headers(&blk_path, fid, xor_key, |rec| blk_hashes.push(rec.hash))?;
+            let canonical_hashes: Vec<Hash32> = canonical_heights
+                .iter()
+                .map(|&h| chain.block_hashes[h as usize])
+                .collect();
+            if blk_hashes == canonical_hashes {
+                if rev_locs.len() == canonical_heights.len() {
+                    // Includes the genesis-undo convention for blk00000.
+                    return Ok(canonical_heights.into_iter().zip(rev_locs).collect());
                 }
-            } else if blk_offsets.len() == rev_locs.len() + 1 {
-                // Genesis block (prev == 0) has no `CBlockUndo` entry in `rev00000.dat`.
-                let genesis_hash = chain.block_hashes.first().copied().unwrap_or(Hash32::ZERO);
-                let mut rev_iter = rev_locs.into_iter();
-                for (blk_off, bhash) in blk_offsets {
-                    if bhash == genesis_hash {
-                        continue;
-                    }
-                    if let Some(rloc) = rev_iter.next() {
-                        map.insert(blk_off, rloc);
-                    }
+                if fid == 0
+                    && canonical_heights.first() == Some(&0)
+                    && rev_locs.len() + 1 == canonical_heights.len()
+                {
+                    // Normal convention: genesis has no undo record.
+                    return Ok(canonical_heights[1..]
+                        .iter()
+                        .copied()
+                        .zip(rev_locs)
+                        .collect());
                 }
+                // Missing undo records (e.g. incomplete assumeutxo
+                // background sync): let the checksum aligner leave holes.
             }
-            Ok((fid, map))
+            align_rev_records(chain, &rev_file, canonical_heights, rev_locs)
         })
         .collect::<Result<Vec<_>, RevError>>()?;
 
-    let by_fid: rustc_hash::FxHashMap<u32, rustc_hash::FxHashMap<u64, RevRecordLoc>> =
-        mappings.into_iter().collect();
-
-    let mut out = Vec::with_capacity(chain.by_height.len());
-    for (h, loc) in chain.by_height.iter().enumerate() {
-        if h == 0 {
-            out.push(None);
-            continue;
+    let mut out: Vec<Option<RevRecordLoc>> = vec![None; chain.by_height.len()];
+    for mapping in mappings {
+        for (h, rloc) in mapping {
+            out[h as usize] = Some(rloc);
         }
-        let found = by_fid
-            .get(&loc.file_id)
-            .and_then(|m| m.get(&loc.offset).copied());
-        out.push(found);
+    }
+    Ok(out)
+}
+
+/// Align one file's canonical heights with its rev records.
+///
+/// Rev records are appended in connection/height order, while `blk*.dat`
+/// records are in arrival order, so ordinal pairing is invalid. The common
+/// clean case is an exact count match. Otherwise walk both ordered sequences
+/// and use Core's `SHA256d(prev_block_hash || undo)` checksum as the identity:
+/// skip rev records that belong to stale/replaced blocks, and leave a
+/// canonical height unmapped if its undo record is absent.
+fn align_rev_records(
+    chain: &bidx_core::ChainIndex,
+    rev_file: &RevFile,
+    canonical_heights: Vec<u32>,
+    rev_locs: Vec<RevRecordLoc>,
+) -> Result<Vec<(u32, RevRecordLoc)>, RevError> {
+    if rev_locs.is_empty() || canonical_heights.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prev_hash_for = |h: u32| -> Hash32 {
+        if h == 0 {
+            Hash32::ZERO
+        } else {
+            chain.block_hashes[(h - 1) as usize]
+        }
+    };
+    let record_matches = |h: u32, rloc: &RevRecordLoc| -> Result<bool, RevError> {
+        let (undo, checksum) = rev_file.undo_slice(rloc)?;
+        Ok(RevFile::verify_checksum(&prev_hash_for(h), undo, &checksum))
+    };
+
+    // Fast path: exact count match and every checksum lines up.
+    if canonical_heights.len() == rev_locs.len() {
+        let mut all_match = true;
+        for (&h, rloc) in canonical_heights.iter().zip(rev_locs.iter()) {
+            if !record_matches(h, rloc)? {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            return Ok(canonical_heights.into_iter().zip(rev_locs).collect());
+        }
+    }
+
+    // General alignment. `rev_idx` is the next unconsumed record. For each
+    // canonical height, skip records that do not match; a record that matches
+    // the next height is left in place so a missing undo record for `h` does
+    // not consume its successor's undo.
+    let mut out = Vec::with_capacity(canonical_heights.len());
+    let mut rev_idx = 0usize;
+    for (i, &h) in canonical_heights.iter().enumerate() {
+        while rev_idx < rev_locs.len() {
+            if record_matches(h, &rev_locs[rev_idx])? {
+                out.push((h, rev_locs[rev_idx]));
+                rev_idx += 1;
+                break;
+            }
+            if h == 0 {
+                // Genesis normally has no undo record.
+                break;
+            }
+            // If this record belongs to the next canonical height, `h` has
+            // no undo record; leave it for the next iteration.
+            if i + 1 < canonical_heights.len()
+                && record_matches(canonical_heights[i + 1], &rev_locs[rev_idx])?
+            {
+                break;
+            }
+            // Otherwise it belongs to a stale/replaced block.
+            rev_idx += 1;
+        }
     }
     Ok(out)
 }
@@ -1230,6 +1313,149 @@ mod tests {
         std::fs::remove_file(dir.join("rev00000.dat")).unwrap();
         let rev_idx_missing = build_rev_height_index(&dir, &chain).unwrap();
         assert!(rev_idx_missing[1].is_none());
+
+        // Regression: `blk*.dat` records are in arrival order while
+        // `rev*.dat` undo records are in connection/height order. Reproduce
+        // the mainnet height-170 failure by writing canonical blocks to the
+        // blk file out of order while keeping rev records in height order.
+        let dir2 = std::env::temp_dir().join(format!("bidx-rev-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut headers = Vec::new();
+        let mut hashes = Vec::new();
+        let mut prev = Hash32::ZERO;
+        for height in 0..4u8 {
+            let mut h = [0u8; 80];
+            h[0] = 1;
+            h[4..36].copy_from_slice(&prev.0);
+            h[72..76].copy_from_slice(&0x207f_ffffu32.to_le_bytes());
+            h[76] = height;
+            let hash = dsha256(&h);
+            headers.push(h);
+            hashes.push(hash);
+            prev = hash;
+        }
+        // Arrival order: genesis, height 2, height 1, height 3. Under the old
+        // ordinal zip, rev[1] (height 1's undo) would be assigned to height 2.
+        let mut blk_raw = Vec::new();
+        for idx in [0usize, 2, 1, 3] {
+            blk_raw.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+            blk_raw.extend_from_slice(&81u32.to_le_bytes());
+            blk_raw.extend_from_slice(&headers[idx]);
+            blk_raw.push(0);
+        }
+        xor_decode_slice(&mut blk_raw, &key);
+        std::fs::write(dir2.join("blk00000.dat"), &blk_raw).unwrap();
+        std::fs::write(dir2.join("xor.dat"), key).unwrap();
+        // Rev order is connection order: height 1, 2, 3 (genesis has no undo).
+        let mut rev_raw = Vec::new();
+        for h in 1..4usize {
+            encode_rev_record(
+                bidx_core::BLOCK_MAGIC,
+                &hashes[h - 1],
+                &[],
+                &mut rev_raw,
+            );
+        }
+        xor_decode_slice(&mut rev_raw, &key);
+        std::fs::write(dir2.join("rev00000.dat"), &rev_raw).unwrap();
+        let (chain2, _) = crate::build_chain_index(&dir2).unwrap();
+        assert_eq!(chain2.tip_height(), Some(3));
+        let rev_idx2 = build_rev_height_index(&dir2, &chain2).unwrap();
+        for h in 1..4usize {
+            let loc = rev_idx2[h].expect("canonical undo must be mapped");
+            let rf = RevFile::open_in_dir(&dir2, 0, Some(key)).unwrap();
+            let (undo, csum) = rf.undo_slice(&loc).unwrap();
+            assert!(
+                RevFile::verify_checksum(&hashes[h - 1], undo, &csum),
+                "height {h} mapped to the wrong undo record"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // A stale (never-canonical) block whose undo was written before a
+        // reorg must not shift the mapping. Core writes both the stale blk
+        // record and its undo record, so the fixture must include both.
+        let dir3 = std::env::temp_dir().join(format!("bidx-rev-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir3);
+        std::fs::create_dir_all(&dir3).unwrap();
+        let mut stale_hdr = [0u8; 80];
+        stale_hdr[0] = 2;
+        stale_hdr[4..36].copy_from_slice(&hashes[1].0);
+        stale_hdr[72..76].copy_from_slice(&0x207f_ffffu32.to_le_bytes());
+        stale_hdr[76] = 9;
+        let stale_hash = dsha256(&stale_hdr);
+        let mut blk_raw = Vec::new();
+        for (i, hdr) in headers.iter().enumerate() {
+            blk_raw.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+            blk_raw.extend_from_slice(&81u32.to_le_bytes());
+            blk_raw.extend_from_slice(hdr);
+            blk_raw.push(0);
+            if i == 1 {
+                blk_raw.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+                blk_raw.extend_from_slice(&81u32.to_le_bytes());
+                blk_raw.extend_from_slice(&stale_hdr);
+                blk_raw.push(0);
+            }
+        }
+        xor_decode_slice(&mut blk_raw, &key);
+        std::fs::write(dir3.join("blk00000.dat"), &blk_raw).unwrap();
+        std::fs::write(dir3.join("xor.dat"), key).unwrap();
+        // Connection order: height 1, height 2, stale (connected then
+        // reorged out), height 3 (connected after the reorg). Undo records
+        // follow connection order, not blk arrival order.
+        let mut rev_raw = Vec::new();
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &hashes[0], &[], &mut rev_raw);
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &hashes[1], &[], &mut rev_raw);
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &stale_hash, &[], &mut rev_raw);
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &hashes[2], &[], &mut rev_raw);
+        xor_decode_slice(&mut rev_raw, &key);
+        std::fs::write(dir3.join("rev00000.dat"), &rev_raw).unwrap();
+        let (chain3, _) = crate::build_chain_index(&dir3).unwrap();
+        let rev_idx3 = build_rev_height_index(&dir3, &chain3).unwrap();
+        let rf3 = RevFile::open_in_dir(&dir3, 0, Some(key)).unwrap();
+        for h in 1..4usize {
+            let loc = rev_idx3[h].expect("canonical undo must survive stale record");
+            let (undo, csum) = rf3.undo_slice(&loc).unwrap();
+            assert!(
+                RevFile::verify_checksum(&hashes[h - 1], undo, &csum),
+                "height {h} mismatched with a stale record present"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir3);
+
+        // If a canonical block has no undo record at all (count differs, but
+        // the next record belongs to the *next* height), alignment must leave
+        // the current height unmapped without consuming the next height's undo.
+        let dir4 = std::env::temp_dir().join(format!("bidx-rev-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir4);
+        std::fs::create_dir_all(&dir4).unwrap();
+        let mut blk_raw = Vec::new();
+        for hdr in &headers {
+            blk_raw.extend_from_slice(&bidx_core::BLOCK_MAGIC.to_le_bytes());
+            blk_raw.extend_from_slice(&81u32.to_le_bytes());
+            blk_raw.extend_from_slice(hdr);
+            blk_raw.push(0);
+        }
+        xor_decode_slice(&mut blk_raw, &key);
+        std::fs::write(dir4.join("blk00000.dat"), &blk_raw).unwrap();
+        std::fs::write(dir4.join("xor.dat"), key).unwrap();
+        // Only heights 1 and 3 have undo records; height 2 is missing.
+        let mut rev_raw = Vec::new();
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &hashes[0], &[], &mut rev_raw);
+        encode_rev_record(bidx_core::BLOCK_MAGIC, &hashes[2], &[], &mut rev_raw);
+        xor_decode_slice(&mut rev_raw, &key);
+        std::fs::write(dir4.join("rev00000.dat"), &rev_raw).unwrap();
+        let (chain4, _) = crate::build_chain_index(&dir4).unwrap();
+        let rev_idx4 = build_rev_height_index(&dir4, &chain4).unwrap();
+        let rf4 = RevFile::open_in_dir(&dir4, 0, Some(key)).unwrap();
+        assert!(rev_idx4[2].is_none(), "height 2 has no undo record");
+        for h in [1usize, 3] {
+            let loc = rev_idx4[h].expect("present undo must map");
+            let (undo, csum) = rf4.undo_slice(&loc).unwrap();
+            assert!(RevFile::verify_checksum(&hashes[h - 1], undo, &csum));
+        }
+        let _ = std::fs::remove_dir_all(&dir4);
 
         // Corrupt rev file cases: bad magic, truncated header, truncated payload, out-of-bounds slice.
         std::fs::remove_file(dir.join("xor.dat")).unwrap();
